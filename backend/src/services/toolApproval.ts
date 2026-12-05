@@ -4,10 +4,21 @@ export interface PendingToolApproval {
   conversationId: string;
   callId: string;
   toolName: string;
+  eventPayload: Record<string, any>;
   resolve: (decision: ApprovalDecision) => void;
 }
 
 const pendingApprovals = new Map<string, PendingToolApproval>();
+
+export function getPendingApprovals(conversationId?: string): Record<string, any>[] {
+  const results: Record<string, any>[] = [];
+  for (const entry of pendingApprovals.values()) {
+    if (!conversationId || entry.conversationId === conversationId) {
+      results.push(entry.eventPayload);
+    }
+  }
+  return results;
+}
 
 export function resolveToolApproval(
   callId: string,
@@ -40,7 +51,8 @@ export async function requestToolApproval(params: {
     return "rejected";
   }
 
-  params.emitEvent("tool_execution", {
+  const eventPayload = {
+    type: "tool_execution",
     callId,
     toolName: params.toolName,
     args: params.args,
@@ -50,7 +62,7 @@ export async function requestToolApproval(params: {
     commandPreview: params.commandPreview,
     cwd: params.cwd,
     message: params.message || "Waiting for user approval...",
-  });
+  };
 
   return new Promise<ApprovalDecision>((resolve) => {
     let settled = false;
@@ -78,7 +90,20 @@ export async function requestToolApproval(params: {
       conversationId,
       callId,
       toolName: params.toolName,
+      eventPayload,
       resolve: finish,
+    });
+
+    params.emitEvent!("tool_execution", {
+      callId,
+      toolName: params.toolName,
+      args: params.args,
+      cacheable: false,
+      status: "awaiting_approval",
+      diffPreview: params.diffPreview,
+      commandPreview: params.commandPreview,
+      cwd: params.cwd,
+      message: params.message || "Waiting for user approval...",
     });
   });
 }

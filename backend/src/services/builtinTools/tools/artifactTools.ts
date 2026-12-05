@@ -65,10 +65,19 @@ function resolveFile(convId: string, filename: string, ctx: BuiltInToolContext):
   return null;
 }
 
+function isChatArtifactFileToolAvailable(ctx?: BuiltInToolContext): boolean {
+  // When a local project workspace is attached with write access enabled, hide chat-only
+  // artifact file tools so both the router and primary LLM unambiguously use workspace_*
+  // tools (whose writes/edits automatically register as live Artifacts in the UI).
+  return !(ctx?.workspacePath && ctx?.workspaceWriteEnabled);
+}
+
 export const createArtifactToolDef: BuiltInToolDefinition = {
   name: "create_artifact",
   category: "artifact",
-  description: "Create a new rendered artifact file (HTML page, SVG graphic, Markdown document, script, etc.).",
+  description:
+    "Create a new chat-only sandbox artifact file (HTML page, SVG graphic, Markdown document, script, etc.). Not for attached local project workspaces (use workspace_write when a local workspace is attached).",
+  isAvailable: isChatArtifactFileToolAvailable,
   parameters: {
     type: "object",
     properties: {
@@ -125,6 +134,7 @@ export const createArtifactToolDef: BuiltInToolDefinition = {
       if (!fs.existsSync(artifactsDir)) fs.mkdirSync(artifactsDir, { recursive: true });
 
       const filePath = resolveSandboxedPath(artifactsDir, filename);
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
       fs.writeFileSync(filePath, content, "utf-8");
       const stat = fs.statSync(filePath);
       const now = Date.now();
@@ -196,7 +206,9 @@ export const presentArtifactToolDef: BuiltInToolDefinition = {
 export const listFilesToolDef: BuiltInToolDefinition = {
   name: "list_files",
   category: "artifact",
-  description: "List all artifacts and user-uploaded attachments in the current conversation workspace. Use this to find filenames if you are unsure.",
+  description:
+    "List chat-only sandbox artifacts and user-uploaded chat attachments (NOT attached local project directory files; use workspace_list for local project files).",
+  isAvailable: isChatArtifactFileToolAvailable,
   parameters: { type: "object", properties: {}, required: [] },
   execute: async (args, ctx) => {
     const convId = ctx.conversationId;
@@ -205,7 +217,7 @@ export const listFilesToolDef: BuiltInToolDefinition = {
     const artifacts = db.prepare("SELECT filename, title, language, size_bytes FROM artifacts WHERE conversation_id = ?").all(convId) as any[];
     const attachments = db.prepare("SELECT original_name, mime_type, size_bytes FROM attachments WHERE conversation_id = ?").all(convId) as any[];
 
-    let result = "Workspace Files:\n\n";
+    let result = "Chat Artifacts & Uploads:\n\n";
     if (artifacts.length > 0) {
       result += "Artifacts (read/write):\n";
       for (const a of artifacts) result += `- ${a.filename} (${a.language}, ${a.size_bytes} bytes) - "${a.title}"\n`;
@@ -214,7 +226,7 @@ export const listFilesToolDef: BuiltInToolDefinition = {
       result += "\nUser Uploads (read-only):\n";
       for (const a of attachments) result += `- ${a.original_name} (${a.mime_type}, ${a.size_bytes} bytes)\n`;
     }
-    if (artifacts.length === 0 && attachments.length === 0) result += "(No files in workspace)";
+    if (artifacts.length === 0 && attachments.length === 0) result += "(No chat artifacts or uploads)";
 
     return { content: result };
   },
@@ -223,7 +235,9 @@ export const listFilesToolDef: BuiltInToolDefinition = {
 export const readFileToolDef: BuiltInToolDefinition = {
   name: "read_file",
   category: "artifact",
-  description: "Read full text content of an artifact or user-uploaded file. Prepends line numbers for context.",
+  description:
+    "Read full text content of a chat-only artifact or user-uploaded chat attachment (NOT attached local project files; use workspace_read for project files). Prepends line numbers for context.",
+  isAvailable: isChatArtifactFileToolAvailable,
   parameters: {
     type: "object",
     properties: {
@@ -303,7 +317,9 @@ function isBinaryUploadForTextEdit(diskPath: string, mimeType?: string): boolean
 export const writeFileToolDef: BuiltInToolDefinition = {
   name: "write_file",
   category: "artifact",
-  description: "Overwrite the ENTIRE content of an existing artifact or text/code attachment. Use edit_file for partial changes.",
+  description:
+    "Overwrite the ENTIRE content of an existing chat-only artifact or uploaded text attachment (NOT attached local project workspace files; use workspace_write for project files). Use edit_file for partial changes.",
+  isAvailable: isChatArtifactFileToolAvailable,
   parameters: {
     type: "object",
     properties: {
@@ -371,7 +387,9 @@ export const writeFileToolDef: BuiltInToolDefinition = {
 export const editFileToolDef: BuiltInToolDefinition = {
   name: "edit_file",
   category: "artifact",
-  description: "Replace a specific block of text in an existing artifact or text/code attachment. The old_text must match exactly.",
+  description:
+    "Replace a specific block of text in an existing chat-only artifact or uploaded text attachment (NOT attached local project workspace files; use workspace_edit for project files). The old_text must match exactly.",
+  isAvailable: isChatArtifactFileToolAvailable,
   parameters: {
     type: "object",
     properties: {
@@ -469,7 +487,9 @@ export const editFileToolDef: BuiltInToolDefinition = {
 export const findInFileToolDef: BuiltInToolDefinition = {
   name: "find_in_file",
   category: "artifact",
-  description: "Search for a substring or regex pattern in an artifact or user-uploaded file.",
+  description:
+    "Search for a substring or regex pattern in a chat-only artifact or user-uploaded chat attachment (NOT attached local project workspace files; use workspace_search for project files).",
+  isAvailable: isChatArtifactFileToolAvailable,
   parameters: {
     type: "object",
     properties: {

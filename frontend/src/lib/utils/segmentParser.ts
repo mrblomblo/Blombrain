@@ -227,9 +227,8 @@ export function parseMessageSegments(
         exec.status === "awaiting_approval" ||
         exec.status === "polling";
       const matchingClosed = closedToolSegments.find((c) => c.callId === exec.callId);
-      // Only skip if this exact callId already closed for the same tool AND is no longer active.
-      // If a backend reused callId across rounds, an active executing/awaiting_approval event must still render!
-      if (matchingClosed && (!isActiveStatus || matchingClosed.toolName === exec.toolName && !isActiveStatus)) {
+      // Skip if this exact callId already closed and either is no longer active or matches the same tool.
+      if (matchingClosed && (!isActiveStatus || matchingClosed.toolName === exec.toolName)) {
         continue;
       }
       segments.push({

@@ -90,7 +90,7 @@ export const openAIAdapter: ApiAdapter = {
           if (!trimmed.startsWith("data:")) continue;
           const payload = trimmed.slice(5).trim();
           if (payload === "[DONE]") {
-            events.push({ isDone: true });
+            events.push({ isDone: true, streamEnded: true });
             continue;
           }
 

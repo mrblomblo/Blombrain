@@ -59,6 +59,8 @@ export interface StreamEvent {
   error?: string;
   usage?: StreamUsage;
   isDone?: boolean;
+  /** True only when the upstream SSE/NDJSON protocol explicitly signals the final end of the stream (e.g. OpenAI `data: [DONE]` or Ollama `done: true`). */
+  streamEnded?: boolean;
   /** Function/tool calls requested by the assistant, if any. Not all backends support this. */
   toolCalls?: ToolCall[];
   /** Base64-encoded images returned by multimodal models, if any. */

@@ -812,6 +812,7 @@ export async function conversationsRoutes(app: FastifyInstance) {
         files: [],
         effectiveWorkspacePath: null,
         workspaceWriteEnabled: false,
+        workspaceApprovalMode: "auto" as const,
         workspaceSource: null,
       };
     }
@@ -826,6 +827,7 @@ export async function conversationsRoutes(app: FastifyInstance) {
         files: entries.filter((e) => e.type === "file").map((e) => e.path),
         effectiveWorkspacePath: eff.path,
         workspaceWriteEnabled: eff.writeEnabled,
+        workspaceApprovalMode: eff.approvalMode,
         workspaceSource: eff.source,
       };
     } catch (err: any) {

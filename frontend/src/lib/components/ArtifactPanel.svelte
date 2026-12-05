@@ -20,14 +20,17 @@
     Pencil,
     Save,
     GitCompare,
+    MoreHorizontal,
   } from "@lucide/svelte";
   import Markdown from "./Markdown.svelte";
+  import { formatShortLanguageBadge } from "../markdown";
   import ToggleSwitch from "./ui/ToggleSwitch.svelte";
   import Dropdown from "./ui/Dropdown.svelte";
   import WindowControls from "./WindowControls.svelte";
   import { confirmStore } from "../stores/confirmStore.svelte";
   import { desktopWindow } from "../stores/window.svelte";
   import {
+    createArtifactPreviewToken,
     fetchWorkspaceCheckpoints,
     saveBytesDownload,
     saveConversationWorkspaceFile,
@@ -39,6 +42,24 @@
   let copied = $state(false);
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let showDownloadMenu = $state(false);
+  let headerWidth = $state(0);
+
+  // Progressive header responsiveness:
+  // 1. Switch Preview/Code/Diff and Edit/Copy to icon-only early so the artifact title/dropdown
+  //    always keeps plenty of readable width (even in Tauri where WindowControls takes ~97px).
+  // 2. Collapse secondary actions into a `...` menu on slim panels so WindowControls are never pushed off-screen.
+  let showViewLabels = $derived(
+    headerWidth >= (desktopWindow.isTauri ? 840 : 720),
+  );
+  let showActionLabels = $derived(
+    headerWidth >= (desktopWindow.isTauri ? 740 : 620),
+  );
+  let isCompactHeader = $derived(
+    headerWidth > 0 && headerWidth < (desktopWindow.isTauri ? 560 : 450),
+  );
+  let isUltraSlimHeader = $derived(
+    headerWidth > 0 && headerWidth < (desktopWindow.isTauri ? 430 : 330),
+  );
 
   // Direct inline editing state
   let isEditingCode = $state(false);
@@ -164,6 +185,7 @@
         }
       }
       isEditingCode = false;
+      editSaveCounter += 1;
       editSavedNotice = true;
       if (editSavedTimer) clearTimeout(editSavedTimer);
       editSavedTimer = setTimeout(() => {
@@ -215,24 +237,79 @@
     return () => clearTimeout(timer);
   });
 
+  // Scoped read-only preview token base path (/api/preview/<token>/) so sandboxed HTML/SVG
+  // previews can load sibling CSS, JS, JSON, image, and font files from both attached
+  // workspaces and regular conversation artifacts without sharing session cookies.
+  let previewBasePath = $state<string>("");
+  let previewBasePathKey = $state<string>("");
+  let editSaveCounter = $state<number>(0);
+
+  $effect(() => {
+    const convId = artifactStore.conversationId ?? chatStore.activeConversationId;
+    const wsPath = chatStore.effectiveWorkspacePath;
+    const _activeId = artifactStore.activeId;
+    const nextKey = `${convId || ""}|${wsPath || ""}`;
+    if (!convId && !wsPath) {
+      previewBasePath = "";
+      previewBasePathKey = "";
+      return;
+    }
+    if (previewBasePathKey !== nextKey) {
+      previewBasePath = "";
+    }
+    let cancelled = false;
+    createArtifactPreviewToken({
+      conversationId: convId,
+      workspacePath: wsPath,
+    })
+      .then((res) => {
+        if (!cancelled && res?.basePath) {
+          previewBasePath = res.basePath;
+          previewBasePathKey = nextKey;
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          previewBasePath = "";
+          previewBasePathKey = "";
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  // Track sibling artifact updates so editing styles.css / script.js refreshes an open HTML preview
+  let siblingRevisionKey = $derived(
+    artifactStore.conversationArtifacts
+      .map((a) => `${a.id}:${a.updatedAt}:${a.sizeBytes}`)
+      .join("|"),
+  );
+
   let srcDoc = $derived.by(() => {
     const code = debouncedCode;
-    const convId = chatStore.activeConversationId;
-    const hasWorkspace = Boolean(convId && chatStore.effectiveWorkspacePath);
+    const _rev = siblingRevisionKey;
     const origin = typeof window !== "undefined" ? window.location.origin : "";
     const rawFilename = (artifactStore.filename || "").replace(/\\/g, "/").replace(/^\/+/, "");
     const lastSlash = rawFilename.lastIndexOf("/");
-    const dirPrefix = lastSlash >= 0 ? `${rawFilename.slice(0, lastSlash + 1)}` : "";
-    const workspaceBaseHref =
-      hasWorkspace && origin && convId
-        ? `${origin}/api/conversations/${encodeURIComponent(convId)}/workspace/raw/${dirPrefix}`
+    const dirPrefix =
+      lastSlash >= 0
+        ? `${rawFilename
+            .slice(0, lastSlash)
+            .split("/")
+            .map((seg) => encodeURIComponent(seg))
+            .join("/")}/`
         : "";
-    const BASE_TAG = workspaceBaseHref ? `<base href="${workspaceBaseHref}">` : "";
-    const originAllow = workspaceBaseHref && origin ? ` ${origin}` : "";
+    const assetBaseHref =
+      previewBasePath && origin ? `${origin}${previewBasePath}${dirPrefix}` : "";
+    const previewScopeOrigin =
+      previewBasePath && origin ? `${origin}${previewBasePath}` : "";
+    const BASE_TAG = assetBaseHref ? `<base href="${assetBaseHref}">` : "";
+    const scopeAllow = previewScopeOrigin ? ` ${previewScopeOrigin}` : "";
 
     const CSP_META = artifactStore.networkAccess
-      ? `<meta http-equiv="Content-Security-Policy" content="default-src * 'unsafe-inline' 'unsafe-eval' data: blob:; script-src * 'unsafe-inline' 'unsafe-eval' data: blob:; style-src * 'unsafe-inline' data: blob:; img-src * data: blob:; font-src * data: blob:; connect-src * data: blob:; base-uri ${workspaceBaseHref ? origin : "'none'"}; form-action 'none';">`
-      : `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'${originAllow}; style-src 'unsafe-inline'${originAllow}; img-src data: https:${originAllow}; font-src data: https:${originAllow}; connect-src ${originAllow || "'none'"}; base-uri ${workspaceBaseHref ? origin : "'none'"}; form-action 'none';">`;
+      ? `<meta http-equiv="Content-Security-Policy" content="default-src * 'unsafe-inline' 'unsafe-eval' data: blob:; script-src * 'unsafe-inline' 'unsafe-eval' data: blob:; style-src * 'unsafe-inline' data: blob:; img-src * data: blob:; font-src * data: blob:; media-src * data: blob:; connect-src * data: blob:; base-uri ${assetBaseHref ? origin : "'none'"}; form-action 'none';">`
+      : `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'${scopeAllow}; style-src 'unsafe-inline'${scopeAllow}; img-src data: blob: https:${scopeAllow}; font-src data: blob: https:${scopeAllow}; media-src data: blob:${scopeAllow}; connect-src ${previewScopeOrigin || "'none'"}; base-uri ${assetBaseHref ? origin : "'none'"}; form-action 'none';">`;
     const INTERCEPTOR_SCRIPT = `<script>
 document.addEventListener('click', function(e) {
   const a = e.target.closest('a');
@@ -290,7 +367,55 @@ document.addEventListener('submit', function(e) {
 
   let previewBlobUrl = $state<string | null>(null);
 
+  let isFileBackedIframe = $derived(
+    Boolean(
+      isIframeArtifact &&
+        artifactStore.filename &&
+        !artifactStore.activeId?.startsWith("mermaid-") &&
+        (artifactStore.conversationId ||
+          chatStore.activeConversationId ||
+          chatStore.effectiveWorkspacePath),
+    ),
+  );
+
+  // Direct HTTP preview URL (/api/preview/<token>/__render__/<relPath>) so WebKitGTK and all
+  // browsers resolve relative CSS/JS/JSON/image sibling files natively inside the sandboxed
+  // iframe without blob: URL restrictions.
+  let previewHttpUrl = $derived.by(() => {
+    if (!isFileBackedIframe || !previewBasePath || !artifactStore.filename) return null;
+    const rawFilename = artifactStore.filename.replace(/\\/g, "/").replace(/^\/+/, "");
+    if (!rawFilename) return null;
+    const encodedPath = rawFilename
+      .split("/")
+      .map((seg) => encodeURIComponent(seg))
+      .join("/");
+    const params = new URLSearchParams();
+    params.set("network", artifactStore.networkAccess ? "1" : "0");
+    // Bust iframe cache when code, saves, or sibling artifacts update
+    params.set(
+      "rev",
+      `${artifactStore.activeId || ""}:${debouncedCode.length}:${editSaveCounter}:${siblingRevisionKey}`,
+    );
+    if (artifactStore.language === "svg" && typeof document !== "undefined") {
+      themeStore.current;
+      const rootStyle = getComputedStyle(document.documentElement);
+      const bg = rootStyle.getPropertyValue("--bg").trim();
+      const fg = rootStyle.getPropertyValue("--fg").trim();
+      if (bg) params.set("bg", bg);
+      if (fg) params.set("fg", fg);
+    }
+    return `${previewBasePath}__render__/${encodedPath}?${params.toString()}`;
+  });
+
+  let activeIframeSrc = $derived(
+    isFileBackedIframe ? previewHttpUrl : previewBlobUrl,
+  );
+
   $effect(() => {
+    if (isFileBackedIframe) {
+      previewBlobUrl = null;
+      return;
+    }
     const html = srcDoc;
     const blob = new Blob([html], { type: "text/html;charset=utf-8" });
     const url = URL.createObjectURL(blob);
@@ -423,15 +548,17 @@ document.addEventListener('submit', function(e) {
 >
   <!-- Top Bar / Header matching Chat header height and padding -->
   <div
+    bind:clientWidth={headerWidth}
     data-tauri-drag-region={desktopWindow.isTauri ? "deep" : undefined}
     class="@container flex h-14 shrink-0 items-center justify-between gap-2 border-b border-line bg-bg-elevated px-2.5 z-30"
   >
-    <!-- Title & Language / Switcher -->
-    <div class="flex items-center gap-2 min-w-36 flex-1 overflow-hidden">
+    <!-- Title & Language / Switcher (no overflow-hidden so Dropdown listbox is never clipped) -->
+    <div class="flex items-center gap-2 {isUltraSlimHeader ? 'min-w-20' : 'min-w-28'} flex-1">
       <span
-        class="inline-block shrink-0 text-[11px] font-mono font-bold uppercase px-1.5 py-0.5 rounded bg-bg-inset border border-line text-accent"
+        title={artifactStore.language}
+        class="inline-block shrink-0 whitespace-nowrap text-[11px] font-mono font-bold uppercase px-1.5 py-0.5 rounded bg-bg-inset border border-line text-accent"
       >
-        {artifactStore.language === "markdown" ? "md" : artifactStore.language}
+        {formatShortLanguageBadge(artifactStore.language)}
       </span>
       {#if artifactStore.conversationArtifacts.length > 1}
         <div
@@ -440,8 +567,10 @@ document.addEventListener('submit', function(e) {
         >
           <Dropdown
             value={artifactStore.activeId ?? undefined}
+            ariaLabel="Switch artifact"
+            buttonClass="h-8 bg-bg px-2.5"
             options={artifactStore.conversationArtifacts.map((a) => ({
-              label: `${a.title || a.filename} (${a.language})`,
+              label: a.title || a.filename,
               value: a.id,
             }))}
             onchange={(id) => {
@@ -459,14 +588,14 @@ document.addEventListener('submit', function(e) {
           />
         </div>
       {:else}
-        <h3 class="text-sm font-semibold text-fg truncate min-w-20 flex-1">
+        <h3 class="text-sm font-semibold text-fg truncate min-w-16 flex-1">
           {artifactStore.title}
         </h3>
       {/if}
     </div>
 
-    <!-- Toggle View Mode Switcher (hidden while editing code) -->
-    {#if !isEditingCode}
+    <!-- Toggle View Mode Switcher (hidden while editing code or when panel is ultra-slim) -->
+    {#if !isEditingCode && !isUltraSlimHeader}
       <div
         class="flex items-center h-8 shrink-0 rounded-lg border border-line bg-bg-inset p-0.5 shadow-xs"
       >
@@ -479,7 +608,7 @@ document.addEventListener('submit', function(e) {
             : !hasVisualPreview
               ? "Visual preview is only available for HTML, SVG, and Markdown"
               : "Switch to Preview"}
-          class="flex items-center justify-center gap-1.5 h-full rounded-md px-2 @[620px]:px-2.5 text-xs font-medium transition-all {isCurrentArtifactGenerating ||
+          class="flex items-center justify-center gap-1.5 h-full rounded-md {showViewLabels ? 'px-2.5' : 'px-2'} text-xs font-medium transition-all {isCurrentArtifactGenerating ||
           !hasVisualPreview
             ? 'opacity-40 cursor-not-allowed text-fg-muted'
             : viewMode === 'preview'
@@ -487,20 +616,24 @@ document.addEventListener('submit', function(e) {
               : 'text-fg-muted hover:text-fg'}"
         >
           <Eye size={13} />
-          <span class="hidden @[620px]:inline">Preview</span>
+          {#if showViewLabels}
+            <span>Preview</span>
+          {/if}
         </button>
         <button
           type="button"
           onclick={() => (viewMode = "code")}
           title="View Code"
           aria-label="View Code"
-          class="flex items-center justify-center gap-1.5 h-full rounded-md px-2 @[620px]:px-2.5 text-xs font-medium transition-all {viewMode ===
+          class="flex items-center justify-center gap-1.5 h-full rounded-md {showViewLabels ? 'px-2.5' : 'px-2'} text-xs font-medium transition-all {viewMode ===
           'code'
             ? 'bg-bg-elevated text-fg shadow-xs font-semibold'
             : 'text-fg-muted hover:text-fg'}"
         >
           <Code size={13} />
-          <span class="hidden @[620px]:inline">Code</span>
+          {#if showViewLabels}
+            <span>Code</span>
+          {/if}
         </button>
         {#if fileCheckpoints.length > 0}
           <button
@@ -511,20 +644,22 @@ document.addEventListener('submit', function(e) {
             }}
             title="View recorded edits diff for this file"
             aria-label="View Diff"
-            class="flex items-center justify-center gap-1.5 h-full rounded-md px-2 @[680px]:px-2.5 text-xs font-medium transition-all {viewMode ===
+            class="flex items-center justify-center gap-1.5 h-full rounded-md {showViewLabels ? 'px-2.5' : 'px-2'} text-xs font-medium transition-all {viewMode ===
             'diff'
               ? 'bg-bg-elevated text-fg shadow-xs font-semibold'
               : 'text-fg-muted hover:text-fg'}"
           >
             <GitCompare size={13} />
-            <span class="hidden @[680px]:inline">Diff</span>
+            {#if showViewLabels}
+              <span>Diff</span>
+            {/if}
           </button>
         {/if}
       </div>
     {/if}
 
-    <!-- Action Buttons -->
-    <div class="flex items-center gap-1.5 shrink-0">
+    <!-- Action Buttons & Window Controls (always visible, never pushed off-screen) -->
+    <div class="flex items-center gap-1 shrink-0">
       {#if isEditingCode}
         <button
           type="button"
@@ -535,7 +670,9 @@ document.addEventListener('submit', function(e) {
           class="flex items-center gap-1 h-8 rounded-lg border border-line bg-bg-inset px-2 text-xs font-medium text-fg-muted hover:text-fg hover:bg-bg-hover transition-colors cursor-pointer disabled:opacity-40"
         >
           <X size={13} />
-          <span class="hidden @[480px]:inline">Discard</span>
+          {#if showActionLabels}
+            <span>Discard</span>
+          {/if}
         </button>
         <button
           type="button"
@@ -543,12 +680,14 @@ document.addEventListener('submit', function(e) {
           disabled={isSavingEdit || !isDirty}
           title="Save changes (Ctrl+S)"
           aria-label="Save changes"
-          class="flex items-center gap-1 h-8 rounded-lg bg-accent px-2 @[480px]:px-2.5 text-xs font-semibold text-accent-fg hover:opacity-90 transition-opacity cursor-pointer disabled:opacity-40"
+          class="flex items-center gap-1 h-8 rounded-lg bg-accent {showActionLabels ? 'px-2.5' : 'px-2'} text-xs font-semibold text-accent-fg hover:opacity-90 transition-opacity cursor-pointer disabled:opacity-40"
         >
           <Save size={13} />
-          <span class="hidden @[480px]:inline">{isSavingEdit ? "Saving..." : "Save"}</span>
+          {#if showActionLabels}
+            <span>{isSavingEdit ? "Saving..." : "Save"}</span>
+          {/if}
         </button>
-      {:else if canSaveDirect}
+      {:else if !isCompactHeader && canSaveDirect}
         <button
           type="button"
           onclick={startEditingCode}
@@ -558,121 +697,227 @@ document.addEventListener('submit', function(e) {
         >
           {#if editSavedNotice}
             <Check size={13} class="text-success" />
-            <span class="hidden @[560px]:inline text-success">Saved</span>
+            {#if showActionLabels}
+              <span class="text-success">Saved</span>
+            {/if}
           {:else}
             <Pencil size={13} />
-            <span class="hidden @[560px]:inline">Edit</span>
+            {#if showActionLabels}
+              <span>Edit</span>
+            {/if}
           {/if}
         </button>
       {/if}
-      <!-- Copy / Download Split Button -->
-      <div
-        class="relative flex items-center h-8 rounded-lg border border-line bg-bg-inset shadow-xs"
-      >
-        <button
-          type="button"
-          onclick={handleCopy}
-          aria-label="Copy artifact code"
-          title="Copy code"
-          class="flex items-center gap-1.5 h-full px-2 @[520px]:px-2.5 text-xs font-medium text-fg-muted hover:text-fg hover:bg-bg-hover transition-colors rounded-l-lg border-r border-line"
-        >
-          {#if copied}
-            <Check class="w-3.5 h-3.5 text-success" />
-            <span class="hidden @[520px]:inline text-success">Copied</span>
-          {:else}
-            <Copy class="w-3.5 h-3.5" />
-            <span class="hidden @[520px]:inline">Copy</span>
-          {/if}
-        </button>
-        <button
-          type="button"
-          onclick={() => (showDownloadMenu = !showDownloadMenu)}
-          aria-label="More options"
-          title="More options"
-          class="flex items-center justify-center h-full px-1.5 text-fg-muted hover:text-fg hover:bg-bg-hover transition-colors rounded-r-lg"
-        >
-          <ChevronDown
-            size={14}
-            class="shrink-0 transition-transform duration-200 {showDownloadMenu
-              ? 'rotate-180'
-              : ''}"
-          />
-        </button>
 
-        {#if showDownloadMenu}
-          <!-- svelte-ignore a11y_no_static_element_interactions -->
-          <!-- svelte-ignore a11y_click_events_have_key_events -->
-          <div
-            data-tauri-drag-region={desktopWindow.isTauri ? "false" : undefined}
-            class="fixed inset-0 z-40"
-            onclick={() => (showDownloadMenu = false)}
-          ></div>
-          <div
-            data-tauri-drag-region={desktopWindow.isTauri ? "false" : undefined}
-            transition:fly={{ y: -6, duration: 150 }}
-            class="absolute right-0 top-full mt-1 z-50 min-w-44 rounded-lg border border-line bg-bg-elevated p-1 shadow-xl overflow-hidden"
-          >
-            <!-- svelte-ignore a11y_click_events_have_key_events -->
-            <!-- svelte-ignore a11y_no_static_element_interactions -->
-            <div
-              onclick={() => {
-                artifactStore.networkAccess = !artifactStore.networkAccess;
-              }}
-              class="flex w-full items-center justify-between gap-3 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-fg hover:bg-bg-hover transition-colors cursor-pointer select-none"
-            >
-              <div class="flex items-center gap-2">
-                <Globe
-                  size={14}
-                  class={artifactStore.networkAccess
-                    ? "text-accent"
-                    : "text-fg-muted"}
-                />
-                <span>Network</span>
-              </div>
-              <ToggleSwitch
-                id="artifact-network-access-toggle"
-                checked={artifactStore.networkAccess}
-                class="pointer-events-none"
-                label="Toggle Network Access"
-              />
-            </div>
-            <div class="h-px bg-line my-1"></div>
+      <!-- Copy / More Options (or consolidated Actions menu when panel is slim) -->
+      {#if !isEditingCode}
+        <div class="relative flex items-center h-8">
+          {#if isCompactHeader}
             <button
               type="button"
-              onclick={handleDownload}
-              class="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-fg hover:bg-bg-hover transition-colors cursor-pointer"
+              onclick={() => (showDownloadMenu = !showDownloadMenu)}
+              aria-label="Artifact actions"
+              title="Artifact actions"
+              class="flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-bg-inset text-fg-muted hover:text-fg hover:bg-bg-hover transition-colors cursor-pointer"
             >
-              <Download size={14} class="text-fg-muted" />
-              <span>Download</span>
+              <MoreHorizontal size={15} />
             </button>
-            {#if artifactStore.activeId && !isWorkspacePreview}
+          {:else}
+            <div class="flex items-center h-8 rounded-lg border border-line bg-bg-inset shadow-xs">
               <button
                 type="button"
-                onclick={async () => {
-                  showDownloadMenu = false;
-                  if (!artifactStore.activeId) return;
-                  const confirmed = await confirmStore.confirm({
-                    title: "Delete Artifact",
-                    message: `Are you sure you want to delete "${artifactStore.title || artifactStore.filename}"?`,
-                    confirmText: "Delete",
-                    confirmStyle: "danger",
-                    cancelText: "Cancel",
-                    cancelStyle: "ghost",
-                    cancelOutline: true,
-                  });
-                  if (confirmed && artifactStore.activeId) {
-                    await artifactStore.removeArtifact(artifactStore.activeId);
-                  }
-                }}
-                class="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-danger hover:bg-bg-hover transition-colors cursor-pointer"
+                onclick={handleCopy}
+                aria-label="Copy artifact code"
+                title="Copy code"
+                class="flex items-center gap-1.5 h-full {showActionLabels ? 'px-2.5' : 'px-2'} text-xs font-medium text-fg-muted hover:text-fg hover:bg-bg-hover transition-colors rounded-l-lg border-r border-line cursor-pointer"
               >
-                <Trash2 size={14} />
-                <span>Delete Artifact</span>
+                {#if copied}
+                  <Check class="w-3.5 h-3.5 text-success" />
+                  {#if showActionLabels}
+                    <span class="text-success">Copied</span>
+                  {/if}
+                {:else}
+                  <Copy class="w-3.5 h-3.5" />
+                  {#if showActionLabels}
+                    <span>Copy</span>
+                  {/if}
+                {/if}
               </button>
-            {/if}
-          </div>
-        {/if}
-      </div>
+              <button
+                type="button"
+                onclick={() => (showDownloadMenu = !showDownloadMenu)}
+                aria-label="More options"
+                title="More options"
+                class="flex items-center justify-center h-full px-1.5 text-fg-muted hover:text-fg hover:bg-bg-hover transition-colors rounded-r-lg cursor-pointer"
+              >
+                <ChevronDown
+                  size={14}
+                  class="shrink-0 transition-transform duration-200 {showDownloadMenu
+                    ? 'rotate-180'
+                    : ''}"
+                />
+              </button>
+            </div>
+          {/if}
+
+          {#if showDownloadMenu}
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <!-- svelte-ignore a11y_click_events_have_key_events -->
+            <div
+              data-tauri-drag-region={desktopWindow.isTauri ? "false" : undefined}
+              class="fixed inset-0 z-40"
+              onclick={() => (showDownloadMenu = false)}
+            ></div>
+            <div
+              data-tauri-drag-region={desktopWindow.isTauri ? "false" : undefined}
+              transition:fly={{ y: -6, duration: 150 }}
+              class="absolute right-0 top-full mt-1 z-50 min-w-44 rounded-lg border border-line bg-bg-elevated p-1 shadow-xl overflow-hidden"
+            >
+              {#if isUltraSlimHeader}
+                <button
+                  type="button"
+                  disabled={isCurrentArtifactGenerating || !hasVisualPreview}
+                  onclick={() => {
+                    viewMode = "preview";
+                    showDownloadMenu = false;
+                  }}
+                  class="flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed {viewMode ===
+                  'preview'
+                    ? 'bg-accent/15 text-accent'
+                    : 'text-fg hover:bg-bg-hover'}"
+                >
+                  <span class="flex items-center gap-2"><Eye size={14} /> Preview</span>
+                  {#if viewMode === "preview"}<Check size={13} />{/if}
+                </button>
+                <button
+                  type="button"
+                  onclick={() => {
+                    viewMode = "code";
+                    showDownloadMenu = false;
+                  }}
+                  class="flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-colors cursor-pointer {viewMode ===
+                  'code'
+                    ? 'bg-accent/15 text-accent'
+                    : 'text-fg hover:bg-bg-hover'}"
+                >
+                  <span class="flex items-center gap-2"><Code size={14} /> Code</span>
+                  {#if viewMode === "code"}<Check size={13} />{/if}
+                </button>
+                {#if fileCheckpoints.length > 0}
+                  <button
+                    type="button"
+                    onclick={() => {
+                      viewMode = "diff";
+                      showDownloadMenu = false;
+                      void loadFileCheckpoints();
+                    }}
+                    class="flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-colors cursor-pointer {viewMode ===
+                    'diff'
+                      ? 'bg-accent/15 text-accent'
+                      : 'text-fg hover:bg-bg-hover'}"
+                  >
+                    <span class="flex items-center gap-2"><GitCompare size={14} /> Diff</span>
+                    {#if viewMode === "diff"}<Check size={13} />{/if}
+                  </button>
+                {/if}
+                <div class="h-px bg-line my-1"></div>
+              {/if}
+
+              {#if isCompactHeader}
+                {#if canSaveDirect}
+                  <button
+                    type="button"
+                    onclick={() => {
+                      showDownloadMenu = false;
+                      startEditingCode();
+                    }}
+                    class="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-fg hover:bg-bg-hover transition-colors cursor-pointer"
+                  >
+                    <Pencil size={14} class="text-fg-muted" />
+                    <span>Edit</span>
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  onclick={async () => {
+                    await handleCopy();
+                    showDownloadMenu = false;
+                  }}
+                  class="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-fg hover:bg-bg-hover transition-colors cursor-pointer"
+                >
+                  {#if copied}
+                    <Check size={14} class="text-success" />
+                    <span class="text-success">Copied</span>
+                  {:else}
+                    <Copy size={14} class="text-fg-muted" />
+                    <span>Copy Code</span>
+                  {/if}
+                </button>
+                <div class="h-px bg-line my-1"></div>
+              {/if}
+
+              <!-- svelte-ignore a11y_click_events_have_key_events -->
+              <!-- svelte-ignore a11y_no_static_element_interactions -->
+              <div
+                onclick={() => {
+                  artifactStore.networkAccess = !artifactStore.networkAccess;
+                }}
+                class="flex w-full items-center justify-between gap-3 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-fg hover:bg-bg-hover transition-colors cursor-pointer select-none"
+              >
+                <div class="flex items-center gap-2">
+                  <Globe
+                    size={14}
+                    class={artifactStore.networkAccess
+                      ? "text-accent"
+                      : "text-fg-muted"}
+                  />
+                  <span>Network</span>
+                </div>
+                <ToggleSwitch
+                  id="artifact-network-access-toggle"
+                  checked={artifactStore.networkAccess}
+                  class="pointer-events-none"
+                  label="Toggle Network Access"
+                />
+              </div>
+              <div class="h-px bg-line my-1"></div>
+              <button
+                type="button"
+                onclick={handleDownload}
+                class="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-fg hover:bg-bg-hover transition-colors cursor-pointer"
+              >
+                <Download size={14} class="text-fg-muted" />
+                <span>Download</span>
+              </button>
+              {#if artifactStore.activeId && !isWorkspacePreview}
+                <button
+                  type="button"
+                  onclick={async () => {
+                    showDownloadMenu = false;
+                    if (!artifactStore.activeId) return;
+                    const confirmed = await confirmStore.confirm({
+                      title: "Delete Artifact",
+                      message: `Are you sure you want to delete "${artifactStore.title || artifactStore.filename}"?`,
+                      confirmText: "Delete",
+                      confirmStyle: "danger",
+                      cancelText: "Cancel",
+                      cancelStyle: "ghost",
+                      cancelOutline: true,
+                    });
+                    if (confirmed && artifactStore.activeId) {
+                      await artifactStore.removeArtifact(artifactStore.activeId);
+                    }
+                  }}
+                  class="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-danger hover:bg-bg-hover transition-colors cursor-pointer"
+                >
+                  <Trash2 size={14} />
+                  <span>Delete Artifact</span>
+                </button>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
 
       {#if !artifactStore.forceExpanded}
         <button
@@ -764,10 +1009,10 @@ document.addEventListener('submit', function(e) {
             <Markdown content={debouncedCode} isArtifactPreview={true} />
           </div>
         </div>
-      {:else if previewBlobUrl}
+      {:else if activeIframeSrc}
         <iframe
           title={artifactStore.title}
-          src={previewBlobUrl}
+          src={activeIframeSrc}
           sandbox="allow-scripts allow-forms"
           class="absolute inset-0 h-full w-full border-0 {artifactStore.language === 'svg' ? 'bg-bg' : 'bg-white'}"
         ></iframe>

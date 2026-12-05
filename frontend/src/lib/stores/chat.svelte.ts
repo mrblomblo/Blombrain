@@ -19,6 +19,7 @@ import {
   fetchConversationGitStatus,
   fetchWorkspaceGitStatusByPath,
   revertWorkspaceCheckpoint,
+  fetchPendingToolApprovals,
   fetchFolders,
 } from "../api";
 import { encodeToWav } from "../audio";
@@ -29,6 +30,7 @@ import type {
   ConversationSamplingOverrides,
   ScratchpadEntryInfo,
   SlashToolSelection,
+  ToolExecutionEvent,
   WorkspaceApprovalMode,
   WorkspaceGitStatusResponse,
   WorkspaceSource,
@@ -167,6 +169,81 @@ function parseThinking(raw: string): { content: string; thinkingContent?: string
     thinkingContent,
     thinkingDone: !currentlyThinking,
   };
+}
+
+function hasUnclosedThinkTag(raw: string): boolean {
+  if (!raw) return false;
+  const sanitized = raw
+    .replace(/<tool_execution>[\s\S]*?<\/tool_execution>/g, "")
+    .replace(/<router_execution>[\s\S]*?<\/router_execution>/g, "");
+  const lower = sanitized.toLowerCase();
+  let lastOpen = -1;
+  let lastClose = -1;
+  for (const tag of THINK_TAG_NAMES) {
+    const o = lower.lastIndexOf(`<${tag}>`);
+    if (o > lastOpen) lastOpen = o;
+    const c = lower.lastIndexOf(`</${tag}>`);
+    if (c > lastClose) lastClose = c;
+  }
+  return lastOpen !== -1 && lastOpen > lastClose;
+}
+
+function parseClosedToolExecutionsMap(rawContent: string): Map<string, ToolExecutionEvent> {
+  const closed = new Map<string, ToolExecutionEvent>();
+  if (!rawContent || !rawContent.includes("<tool_execution>")) return closed;
+  const rx = /<tool_execution>([\s\S]*?)<\/tool_execution>/g;
+  let match: RegExpExecArray | null;
+  while ((match = rx.exec(rawContent)) !== null) {
+    try {
+      const parsed = JSON.parse(match[1].trim()) as ToolExecutionEvent;
+      if (parsed?.callId) {
+        closed.set(parsed.callId, parsed);
+      }
+    } catch { }
+  }
+  return closed;
+}
+
+function reconcileToolExecutionsFromContent(msg: ChatMessage) {
+  if (!msg.toolExecutions || msg.toolExecutions.length === 0) return;
+  const closedMap = parseClosedToolExecutionsMap(msg.content || "");
+  if (closedMap.size === 0) return;
+  let changed = false;
+  const next = msg.toolExecutions.map((t) => {
+    const closed = closedMap.get(t.callId);
+    if (closed && (t.status === "executing" || t.status === "polling" || t.status === "awaiting_approval")) {
+      changed = true;
+      return closed;
+    }
+    return t;
+  });
+  if (changed) {
+    msg.toolExecutions = next;
+  }
+}
+
+function settleActiveToolExecutions(
+  msg: ChatMessage,
+  fallbackStatus: "completed" | "cancelled" | "error" = "cancelled",
+) {
+  if (!msg.toolExecutions || msg.toolExecutions.length === 0) return;
+  const closedMap = parseClosedToolExecutionsMap(msg.content || "");
+  let changed = false;
+  const next = msg.toolExecutions.map((t) => {
+    if (t.status === "executing" || t.status === "polling" || t.status === "awaiting_approval") {
+      changed = true;
+      const closed = closedMap.get(t.callId);
+      if (closed) return closed;
+      return {
+        ...t,
+        status: fallbackStatus,
+      };
+    }
+    return t;
+  });
+  if (changed) {
+    msg.toolExecutions = next;
+  }
 }
 
 /** Registered by App.svelte once the QueryClientProvider is mounted. */
@@ -901,6 +978,9 @@ class ChatStore {
       this.workspaceFiles = res.files ?? [];
       this.effectiveWorkspacePath = res.effectiveWorkspacePath ?? null;
       this.effectiveWorkspaceWriteEnabled = Boolean(res.workspaceWriteEnabled);
+      if (res.workspaceApprovalMode) {
+        this.effectiveWorkspaceApprovalMode = res.workspaceApprovalMode;
+      }
       this.workspaceSource = res.workspaceSource ?? null;
       if (this.effectiveWorkspacePath) {
         fetchConversationGitStatus(convId)
@@ -1438,14 +1518,30 @@ class ChatStore {
         this.activeConversationTitle = conv.title;
         _invalidateConversations?.();
 
-        // Persist any pending per-conversation exclusions for the new conversation
+        // Persist any pending per-conversation exclusions or session overrides for the new conversation
         const hasPendingExclusions =
           this.conversationExcludedMcps.length > 0 || this.conversationExcludedSkills.length > 0;
-        if (hasPendingExclusions) {
+        const hasPendingOverrides = Boolean(
+          this.conversationSystemPromptOverride ||
+            this.conversationSamplingOverrides?.temperature != null ||
+            this.conversationSamplingOverrides?.maxTokens != null ||
+            this.conversationSamplingOverrides?.reasoningEffort,
+        );
+        if (hasPendingExclusions || hasPendingOverrides) {
           try {
             await patchConversationTools(conv.id, {
-              excludedMcps: this.conversationExcludedMcps,
-              excludedSkills: this.conversationExcludedSkills,
+              ...(hasPendingExclusions
+                ? {
+                    excludedMcps: this.conversationExcludedMcps,
+                    excludedSkills: this.conversationExcludedSkills,
+                  }
+                : {}),
+              ...(this.conversationSystemPromptOverride
+                ? { systemPromptOverride: this.conversationSystemPromptOverride }
+                : {}),
+              ...(this.conversationSamplingOverrides
+                ? { samplingOverrides: this.conversationSamplingOverrides }
+                : {}),
             });
           } catch { }
         }
@@ -1636,7 +1732,70 @@ class ChatStore {
       assistantMessage.thinkingDone = parsed.thinkingDone;
     }
 
-    await streamChatCompletion({
+    const handleToolExecutionEvent = (evt: ToolExecutionEvent) => {
+      const msg = this.messages.find((m) => m.id === currentAsstId);
+      if (!msg) return;
+
+      const existing = msg.toolExecutions ? [...msg.toolExecutions] : [];
+      const idx = existing.findIndex((t) => t.callId === evt.callId);
+      if (idx >= 0) {
+        existing[idx] = evt;
+      } else {
+        existing.push(evt);
+      }
+      msg.toolExecutions = existing;
+
+      if (hasUnclosedThinkTag(rawBuffer)) {
+        rawBuffer += "\n</think>\n";
+      }
+
+      if (evt.status === "completed" || evt.status === "error" || evt.status === "cancelled") {
+        rawBuffer += `\n<tool_execution>${JSON.stringify(evt)}</tool_execution>\n`;
+        if (
+          evt.status === "completed" &&
+          (evt.toolName === "workspace_write" ||
+            evt.toolName === "workspace_edit" ||
+            evt.toolName === "workspace_delete" ||
+            evt.toolName === "workspace_rename")
+        ) {
+          void this.refreshWorkspaceFiles();
+        }
+      }
+
+      const parsed = parseThinking(rawBuffer);
+      msg.thinkingContent = parsed.thinkingContent;
+      msg.thinkingDone = parsed.thinkingDone;
+      msg.content = rawBuffer;
+    };
+
+    // Fallback approval sync: if WebKitGTK/libsoup buffers a large awaiting_approval SSE frame
+    // while the backend pauses waiting for user confirmation, pull pending approvals directly.
+    let approvalPollInFlight = false;
+    const approvalPollTimer = setInterval(async () => {
+      if (approvalPollInFlight || !this.isStreaming) return;
+      const convId = this.streamingConvId ?? this.activeConversationId;
+      if (!convId || !this.effectiveWorkspacePath) return;
+      const msg = this.messages.find((m) => m.id === currentAsstId);
+      if (!msg) return;
+      approvalPollInFlight = true;
+      try {
+        const res = await fetchPendingToolApprovals(convId);
+        if (Array.isArray(res?.approvals) && res.approvals.length > 0) {
+          for (const pending of res.approvals) {
+            const current = msg.toolExecutions?.find((t) => t.callId === pending.callId);
+            if (!current || current.status === "executing") {
+              handleToolExecutionEvent(pending);
+            }
+          }
+        }
+      } catch {
+      } finally {
+        approvalPollInFlight = false;
+      }
+    }, 1000);
+
+    try {
+      await streamChatCompletion({
       model: this.selectedModel,
       messages: historyForModel,
       conversationId: this.activeConversationId,
@@ -1679,47 +1838,7 @@ class ChatStore {
         rawBuffer = routerBlock + (options?.isContinue ? initialContent : "");
         msg.content = rawBuffer;
       },
-      onToolExecution: (evt) => {
-        const msg = this.messages.find((m) => m.id === currentAsstId);
-        if (!msg) return;
-
-        if (!msg.toolExecutions) msg.toolExecutions = [];
-        const idx = msg.toolExecutions.findIndex((t) => t.callId === evt.callId);
-        if (idx >= 0) {
-          msg.toolExecutions[idx] = evt;
-        } else {
-          msg.toolExecutions.push(evt);
-        }
-
-        const sanitizedBuffer = rawBuffer.replace(/<tool_execution>[\s\S]*?<\/tool_execution>/g, "");
-        let thinkStartCount = 0;
-        let thinkEndCount = 0;
-        for (const tag of THINK_TAG_NAMES) {
-          thinkStartCount += (sanitizedBuffer.match(new RegExp(`<${tag}>`, "gi")) || []).length;
-          thinkEndCount += (sanitizedBuffer.match(new RegExp(`</${tag}>`, "gi")) || []).length;
-        }
-        if (thinkStartCount > thinkEndCount) {
-          rawBuffer += "\n</think>\n";
-        }
-
-        if (evt.status === "completed" || evt.status === "error" || evt.status === "cancelled") {
-          rawBuffer += `\n<tool_execution>${JSON.stringify(evt)}</tool_execution>\n`;
-          if (
-            evt.status === "completed" &&
-            (evt.toolName === "workspace_write" ||
-              evt.toolName === "workspace_edit" ||
-              evt.toolName === "workspace_delete" ||
-              evt.toolName === "workspace_rename")
-          ) {
-            void this.refreshWorkspaceFiles();
-          }
-        }
-
-        const parsed = parseThinking(rawBuffer);
-        msg.thinkingContent = parsed.thinkingContent;
-        msg.thinkingDone = parsed.thinkingDone;
-        msg.content = rawBuffer;
-      },
+      onToolExecution: handleToolExecutionEvent,
       onToolProgress: (evt) => {
         const msg = this.messages.find((m) => m.id === currentAsstId);
         if (!msg) return;
@@ -1761,6 +1880,7 @@ class ChatStore {
         msg.thinkingContent = parsed.thinkingContent;
         msg.thinkingDone = parsed.thinkingDone;
         msg.content = rawBuffer;
+        reconcileToolExecutionsFromContent(msg);
       },
       onContextTrimmed: (evt) => {
         const msg = this.messages.find((m) => m.id === currentAsstId);
@@ -1874,6 +1994,7 @@ class ChatStore {
           if (msg.thinkingContent && !msg.thinkingDone) {
             msg.thinkingDone = true;
           }
+          settleActiveToolExecutions(msg, this.wasAborted ? "cancelled" : "completed");
         }
         const finishedKey = this.streamingConvId ?? this.currentDraftKey;
         this.isStreaming = false;
@@ -1887,6 +2008,7 @@ class ChatStore {
         if (msg) {
           msg.streaming = false;
           msg.error = message;
+          settleActiveToolExecutions(msg, "error");
         }
         this.isStreaming = false;
         this.streamingConvId = null;
@@ -1894,6 +2016,9 @@ class ChatStore {
         this.abortController = null;
       },
     });
+    } finally {
+      clearInterval(approvalPollTimer);
+    }
   }
 
   private async reconnectAssistantResponse(asstMsg: ChatMessage) {
@@ -1914,7 +2039,68 @@ class ChatStore {
     let insideThink = false;
     let thinkingStartMs = 0;
 
-    await streamChatCompletion({
+    const handleReconnectToolExecution = (evt: ToolExecutionEvent) => {
+      const msg = this.messages.find((m) => m.id === asstMsg.id);
+      if (!msg) return;
+
+      const existing = msg.toolExecutions ? [...msg.toolExecutions] : [];
+      const idx = existing.findIndex((t) => t.callId === evt.callId);
+      if (idx >= 0) {
+        existing[idx] = evt;
+      } else {
+        existing.push(evt);
+      }
+      msg.toolExecutions = existing;
+
+      if (hasUnclosedThinkTag(rawBuffer)) {
+        rawBuffer += "\n</think>\n";
+      }
+
+      if (evt.status === "completed" || evt.status === "error" || evt.status === "cancelled") {
+        rawBuffer += `\n<tool_execution>${JSON.stringify(evt)}</tool_execution>\n`;
+        if (
+          evt.status === "completed" &&
+          (evt.toolName === "workspace_write" ||
+            evt.toolName === "workspace_edit" ||
+            evt.toolName === "workspace_delete" ||
+            evt.toolName === "workspace_rename")
+        ) {
+          void this.refreshWorkspaceFiles();
+        }
+      }
+
+      const parsed = parseThinking(rawBuffer);
+      msg.thinkingContent = parsed.thinkingContent;
+      msg.thinkingDone = parsed.thinkingDone;
+      msg.content = rawBuffer;
+    };
+
+    let reconnectApprovalPollInFlight = false;
+    const reconnectApprovalPollTimer = setInterval(async () => {
+      if (reconnectApprovalPollInFlight || !this.isStreaming) return;
+      const convId = this.streamingConvId ?? this.activeConversationId;
+      if (!convId || !this.effectiveWorkspacePath) return;
+      const msg = this.messages.find((m) => m.id === asstMsg.id);
+      if (!msg) return;
+      reconnectApprovalPollInFlight = true;
+      try {
+        const res = await fetchPendingToolApprovals(convId);
+        if (Array.isArray(res?.approvals) && res.approvals.length > 0) {
+          for (const pending of res.approvals) {
+            const current = msg.toolExecutions?.find((t) => t.callId === pending.callId);
+            if (!current || current.status === "executing") {
+              handleReconnectToolExecution(pending);
+            }
+          }
+        }
+      } catch {
+      } finally {
+        reconnectApprovalPollInFlight = false;
+      }
+    }, 1000);
+
+    try {
+      await streamChatCompletion({
       model: this.selectedModel,
       messages: historyForModel,
       conversationId: this.activeConversationId,
@@ -1954,33 +2140,7 @@ class ChatStore {
         const msg = this.messages.find((m) => m.id === asstMsg.id);
         if (msg) msg.stats = meta.stats;
       },
-      onToolExecution: (evt) => {
-        const msg = this.messages.find((m) => m.id === asstMsg.id);
-        if (!msg) return;
-        if (!msg.toolExecutions) msg.toolExecutions = [];
-        const idx = msg.toolExecutions.findIndex((t) => t.callId === evt.callId);
-        if (idx >= 0) {
-          msg.toolExecutions[idx] = evt;
-        } else {
-          msg.toolExecutions.push(evt);
-        }
-        if (evt.status === "completed" || evt.status === "error" || evt.status === "cancelled") {
-          rawBuffer += `\n<tool_execution>${JSON.stringify(evt)}</tool_execution>\n`;
-          if (
-            evt.status === "completed" &&
-            (evt.toolName === "workspace_write" ||
-              evt.toolName === "workspace_edit" ||
-              evt.toolName === "workspace_delete" ||
-              evt.toolName === "workspace_rename")
-          ) {
-            void this.refreshWorkspaceFiles();
-          }
-        }
-        const parsed = parseThinking(rawBuffer);
-        msg.thinkingContent = parsed.thinkingContent;
-        msg.thinkingDone = parsed.thinkingDone;
-        msg.content = rawBuffer;
-      },
+      onToolExecution: handleReconnectToolExecution,
       onToolProgress: (evt) => {
         const msg = this.messages.find((m) => m.id === asstMsg.id);
         if (!msg) return;
@@ -2020,6 +2180,7 @@ class ChatStore {
         msg.thinkingContent = parsed.thinkingContent;
         msg.thinkingDone = parsed.thinkingDone;
         msg.content = rawBuffer;
+        reconcileToolExecutionsFromContent(msg);
       },
       onContextTrimmed: (evt) => {
         const msg = this.messages.find((m) => m.id === asstMsg.id);
@@ -2081,7 +2242,10 @@ class ChatStore {
       },
       onDone: () => {
         const msg = this.messages.find((m) => m.id === asstMsg.id);
-        if (msg) msg.streaming = false;
+        if (msg) {
+          msg.streaming = false;
+          settleActiveToolExecutions(msg, this.wasAborted ? "cancelled" : "completed");
+        }
         const finishedKey = this.streamingConvId ?? this.currentDraftKey;
         this.isStreaming = false;
         this.streamingConvId = null;
@@ -2094,6 +2258,7 @@ class ChatStore {
         if (msg) {
           msg.streaming = false;
           msg.error = message;
+          settleActiveToolExecutions(msg, "error");
         }
         this.isStreaming = false;
         this.streamingConvId = null;
@@ -2101,6 +2266,9 @@ class ChatStore {
         this.abortController = null;
       },
     });
+    } finally {
+      clearInterval(reconnectApprovalPollTimer);
+    }
   }
 
   stop() {
@@ -2125,19 +2293,21 @@ class ChatStore {
       if (msg) {
         msg.streaming = false;
         if (msg.toolExecutions) {
-          for (let i = 0; i < msg.toolExecutions.length; i++) {
-            const t = msg.toolExecutions[i];
-            if (t.status === "executing" || t.status === "polling") {
-              msg.toolExecutions[i] = {
+          const nextExecs = [...msg.toolExecutions];
+          for (let i = 0; i < nextExecs.length; i++) {
+            const t = nextExecs[i];
+            if (t.status === "executing" || t.status === "polling" || t.status === "awaiting_approval") {
+              nextExecs[i] = {
                 ...t,
                 status: "cancelled",
               };
-              const cancelTag = `<tool_execution>${JSON.stringify(msg.toolExecutions[i])}</tool_execution>`;
+              const cancelTag = `<tool_execution>${JSON.stringify(nextExecs[i])}</tool_execution>`;
               if (!msg.content.includes(t.callId)) {
                 msg.content += `\n${cancelTag}\n`;
               }
             }
           }
+          msg.toolExecutions = nextExecs;
         }
       }
     }

@@ -484,7 +484,7 @@ export const workspaceEditToolDef: BuiltInToolDefinition = {
   name: "workspace_edit",
   category: "workspace",
   description:
-    "Edit an existing file inside the attached project workspace by replacing an exact target text block with replacement text. Only available when workspace write access is enabled.",
+    "Edit an existing file inside the attached project workspace by replacing an exact target text block with replacement text. Edited files are saved to disk and automatically opened/updated as live Artifacts in the UI. Only available when workspace write access is enabled.",
   parameters: {
     type: "object",
     properties: {
@@ -644,7 +644,7 @@ export const workspaceWriteToolDef: BuiltInToolDefinition = {
   name: "workspace_write",
   category: "workspace",
   description:
-    "Create a new file or overwrite an existing file inside the attached project workspace. Only available when workspace write access is enabled.",
+    "Create a new file (including parent subdirectories automatically) or overwrite an existing file inside the attached project workspace. Written files are saved directly to the local workspace directory and automatically opened/previewed as live Artifacts in the UI. Only available when workspace write access is enabled.",
   parameters: {
     type: "object",
     properties: {

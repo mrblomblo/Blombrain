@@ -64,30 +64,272 @@ export function parseRouterOutput(text: string): { tools: string[]; skills: stri
     .replace(/^[\s\S]*?<\/(?:think|thought|reason|reasoning)>/i, "")
     .trim();
 
-  // 2. If there is an unclosed <think> tag, strip from it to the end unless JSON follows
+  // If an unclosed <think> tag remains with no JSON after it, remove the leading tag line
+  cleaned = cleaned.replace(/<(?:think|thought|reason|reasoning)>[\s\S]*$/i, "").trim();
+
+  // 2. Unwrap fenced code blocks
   cleaned = cleaned.replace(/```(?:json)?([\s\S]*?)```/gi, "$1").trim();
 
-  // 3. Try balanced JSON candidates from last to first
+  // 3. Try balanced JSON candidates from last to first, requiring array `tools` or `skills`
   const candidates = extractBalancedJsonObjects(cleaned);
   for (let i = candidates.length - 1; i >= 0; i--) {
     const candidate = candidates[i].replace(/,\s*([\]}])/g, "$1");
     try {
       const parsed = JSON.parse(candidate);
-      if (parsed && typeof parsed === "object" && ("tools" in parsed || "skills" in parsed)) {
-        const tools = Array.isArray(parsed.tools) ? parsed.tools.map((t: any) => String(t)) : [];
-        const skills = Array.isArray(parsed.skills) ? parsed.skills.map((s: any) => String(s)) : [];
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        (Array.isArray(parsed.tools) || Array.isArray(parsed.skills))
+      ) {
+        const tools = Array.isArray(parsed.tools)
+          ? parsed.tools.filter((t: any) => typeof t === "string" && t.trim()).map((t: string) => t.trim())
+          : [];
+        const skills = Array.isArray(parsed.skills)
+          ? parsed.skills.filter((s: any) => typeof s === "string" && s.trim()).map((s: string) => s.trim())
+          : [];
         return { tools, skills };
       }
     } catch { }
   }
 
-  // 4. Fallback direct parse after cleaning trailing commas
+  // 4. Fallback direct parse after cleaning trailing commas (still requires array tools or skills)
   const fallbackMatch = cleaned.match(/\{[\s\S]*\}/);
   const rawTarget = (fallbackMatch ? fallbackMatch[0] : cleaned).replace(/,\s*([\]}])/g, "$1");
   const parsed = JSON.parse(rawTarget);
-  const tools = Array.isArray(parsed.tools) ? parsed.tools.map((t: any) => String(t)) : [];
-  const skills = Array.isArray(parsed.skills) ? parsed.skills.map((s: any) => String(s)) : [];
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    Array.isArray(parsed) ||
+    (!Array.isArray(parsed.tools) && !Array.isArray(parsed.skills))
+  ) {
+    throw new Error("Router output JSON did not contain valid 'tools' or 'skills' arrays");
+  }
+  const tools = Array.isArray(parsed.tools)
+    ? parsed.tools.filter((t: any) => typeof t === "string" && t.trim()).map((t: string) => t.trim())
+    : [];
+  const skills = Array.isArray(parsed.skills)
+    ? parsed.skills.filter((s: any) => typeof s === "string" && s.trim()).map((s: string) => s.trim())
+    : [];
   return { tools, skills };
+}
+
+const WORKSPACE_TOOL_ALIASES: Record<string, string> = {
+  list_files: "workspace_list",
+  list_dir: "workspace_list",
+  list_directory: "workspace_list",
+  read_file: "workspace_read",
+  view_file: "workspace_read",
+  search_files: "workspace_search",
+  grep_files: "workspace_search",
+  write_file: "workspace_write",
+  create_file: "workspace_write",
+  save_file: "workspace_write",
+  edit_file: "workspace_edit",
+  patch_file: "workspace_edit",
+  delete_file: "workspace_delete",
+  remove_file: "workspace_delete",
+  rename_file: "workspace_rename",
+  move_file: "workspace_rename",
+  run_command: "workspace_run",
+  execute_command: "workspace_run",
+};
+
+const WORKSPACE_READ_TOOLS = new Set(["workspace_list", "workspace_read", "workspace_search"]);
+const WORKSPACE_ALL_TOOLS = new Set([
+  "workspace_list",
+  "workspace_read",
+  "workspace_search",
+  "workspace_write",
+  "workspace_edit",
+  "workspace_delete",
+  "workspace_rename",
+  "workspace_run",
+]);
+
+/**
+ * Detects explicit URLs (https://...) or bare web domain names (e.g. blomblo.com)
+ * while avoiding common source/config filenames like index.html, styles.css, or app.ts.
+ */
+export function queryMentionsExternalWebTarget(query: string): boolean {
+  if (!query) return false;
+  if (/https?:\/\/[^\s"'<>]+/i.test(query)) return true;
+  const bareDomainRx =
+    /(?:^|[\s(["'`])(?:www\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:com|org|net|io|dev|app|ai|co|edu|gov|gg|me|xyz|info|site|tech|cloud|blog|news|uk|de|fr|se|nl|jp|ca|au)(?:\/[^\s"'<>)]*)?(?=$|[\s.,;:!?)"'`])/i;
+  return bareDomainRx.test(query);
+}
+
+function isWebFetchOrSearchTool(tool: {
+  name: string;
+  description?: string | null;
+  serverKeywords?: string | null;
+}): boolean {
+  const haystack = `${tool.name} ${tool.description || ""} ${tool.serverKeywords || ""}`.toLowerCase();
+  if (tool.name === "fetch_url" || tool.name === "web_search") return true;
+  return /(?:fetch_?url|web_?search|web_?fetch|firecrawl|scrape|crawl|http_?get|search_?web|browse)/i.test(
+    haystack
+  );
+}
+
+export function applyPostRoutingSafeguards(params: {
+  userQuery: string;
+  rawSelectedTools: string[];
+  rawSelectedSkills: string[];
+  allMcpTools: McpToolDefinition[];
+  allBuiltInTools: BuiltInToolDefinition[];
+  allSkills: SkillOut[];
+  forceTools: string[];
+  workspacePath?: string | null;
+  workspaceWriteEnabled?: boolean;
+}): {
+  mcpTools: McpToolDefinition[];
+  selectedBuiltInTools: BuiltInToolDefinition[];
+  selectedSkills: SkillOut[];
+  autoExpandedNotes: string[];
+  failedAllMatch: boolean;
+} {
+  const {
+    userQuery,
+    rawSelectedTools,
+    rawSelectedSkills,
+    allMcpTools,
+    allBuiltInTools,
+    allSkills,
+    forceTools,
+    workspacePath,
+    workspaceWriteEnabled,
+  } = params;
+
+  const autoExpandedNotes: string[] = [];
+  const normalizedSelectedToolSet = new Set<string>();
+
+  for (const rawName of rawSelectedTools) {
+    const lower = rawName.trim().toLowerCase();
+    if (!lower) continue;
+    normalizedSelectedToolSet.add(lower);
+    const alias = WORKSPACE_TOOL_ALIASES[lower];
+    if (alias && workspacePath) {
+      normalizedSelectedToolSet.add(alias);
+    }
+  }
+
+  const normalizedSelectedSkillSet = new Set(
+    rawSelectedSkills.map((s) => s.trim().toLowerCase()).filter(Boolean)
+  );
+  const forceSet = new Set(forceTools);
+
+  const selectedMcpSet = new Map<string, McpToolDefinition>();
+  for (const t of allMcpTools) {
+    if (
+      normalizedSelectedToolSet.has(t.name.toLowerCase()) ||
+      forceSet.has(t.name) ||
+      forceSet.has(t.serverId) ||
+      forceSet.has(`mcp:${t.serverId}`)
+    ) {
+      selectedMcpSet.set(t.name, t);
+    }
+  }
+
+  const selectedBuiltInSet = new Map<string, BuiltInToolDefinition>();
+  for (const t of allBuiltInTools) {
+    if (normalizedSelectedToolSet.has(t.name.toLowerCase()) || forceSet.has(t.name)) {
+      selectedBuiltInSet.set(t.name, t);
+    }
+  }
+
+  const selectedSkillSet = new Map<string, SkillOut>();
+  for (const s of allSkills) {
+    if (
+      normalizedSelectedSkillSet.has(s.name.toLowerCase()) ||
+      forceSet.has(s.name) ||
+      forceSet.has(s.id) ||
+      forceSet.has(`skill:${s.id}`)
+    ) {
+      selectedSkillSet.set(s.id, s);
+    }
+  }
+
+  // If the router tried to select tools (non-empty) but NONE matched any real tool,
+  // treat it as a hallucinated/confused routing response so caller can fail open.
+  const matchedByRouterOnly =
+    allMcpTools.some((t) => normalizedSelectedToolSet.has(t.name.toLowerCase())) ||
+    allBuiltInTools.some((t) => normalizedSelectedToolSet.has(t.name.toLowerCase()));
+  if (rawSelectedTools.length > 0 && !matchedByRouterOnly) {
+    return {
+      mcpTools: allMcpTools,
+      selectedBuiltInTools: allBuiltInTools,
+      selectedSkills: allSkills,
+      autoExpandedNotes: ["Router returned only unknown tool names; failing open with all tools."],
+      failedAllMatch: true,
+    };
+  }
+
+  // Safeguard 1: Workspace tool-family closure.
+  // If a workspace is attached and the router picked ANY workspace_* tool (e.g. only workspace_list),
+  // expand to the coherent available workspace toolkit so the assistant isn't stranded after step 1.
+  if (workspacePath) {
+    const hasAnyWorkspaceTool = Array.from(selectedBuiltInSet.keys()).some((n) =>
+      WORKSPACE_ALL_TOOLS.has(n)
+    );
+    if (hasAnyWorkspaceTool) {
+      const targetFamily = workspaceWriteEnabled ? WORKSPACE_ALL_TOOLS : WORKSPACE_READ_TOOLS;
+      const added: string[] = [];
+      for (const t of allBuiltInTools) {
+        if (targetFamily.has(t.name) && !selectedBuiltInSet.has(t.name)) {
+          selectedBuiltInSet.set(t.name, t);
+          added.push(t.name);
+        }
+      }
+      if (added.length > 0) {
+        autoExpandedNotes.push(`Expanded workspace toolkit: +${added.join(", ")}`);
+      }
+    }
+  }
+
+  // Safeguard 2: External URL / domain web-tool safeguard.
+  // If the user explicitly references a URL or domain (e.g. blomblo.com) and the router missed
+  // web fetch/scrape tools, include available web fetch/scrape/search tools automatically.
+  if (queryMentionsExternalWebTarget(userQuery)) {
+    const hasAnyWebTool =
+      Array.from(selectedBuiltInSet.values()).some((t) => isWebFetchOrSearchTool(t)) ||
+      Array.from(selectedMcpSet.values()).some((t) => isWebFetchOrSearchTool(t));
+    if (!hasAnyWebTool) {
+      const added: string[] = [];
+      for (const t of allBuiltInTools) {
+        if (isWebFetchOrSearchTool(t) && !selectedBuiltInSet.has(t.name)) {
+          selectedBuiltInSet.set(t.name, t);
+          added.push(t.name);
+        }
+      }
+      for (const t of allMcpTools) {
+        if (isWebFetchOrSearchTool(t) && !selectedMcpSet.has(t.name)) {
+          selectedMcpSet.set(t.name, t);
+          added.push(t.name);
+        }
+      }
+      if (added.length > 0) {
+        autoExpandedNotes.push(`Added web tools for referenced URL/domain: +${added.join(", ")}`);
+      }
+    }
+  }
+
+  // Safeguard 3: Runnable skill scripts always get execute_skill_script if available.
+  const selectedSkillsArr = Array.from(selectedSkillSet.values());
+  if (selectedSkillsArr.some((s) => getSkillScripts(s.dirPath).length > 0)) {
+    const execScriptTool = allBuiltInTools.find((t) => t.name === "execute_skill_script");
+    if (execScriptTool && !selectedBuiltInSet.has(execScriptTool.name)) {
+      selectedBuiltInSet.set(execScriptTool.name, execScriptTool);
+      autoExpandedNotes.push("Added execute_skill_script for selected skill");
+    }
+  }
+
+  return {
+    mcpTools: Array.from(selectedMcpSet.values()),
+    selectedBuiltInTools: Array.from(selectedBuiltInSet.values()),
+    selectedSkills: selectedSkillsArr,
+    autoExpandedNotes,
+    failedAllMatch: false,
+  };
 }
 
 async function queryLLM(
@@ -118,14 +360,18 @@ async function queryLLM(
   const extraParams: Record<string, any> = {};
   if (settingRow) {
     if (settingRow.seed !== null && settingRow.seed !== undefined) extraParams.seed = settingRow.seed;
-    if (settingRow.max_tokens !== null && settingRow.max_tokens !== undefined) extraParams.max_tokens = settingRow.max_tokens;
+    if (settingRow.max_tokens !== null && settingRow.max_tokens !== undefined) {
+      extraParams.max_tokens = Math.min(Number(settingRow.max_tokens), 2048);
+    }
     if (settingRow.top_k !== null && settingRow.top_k !== undefined) extraParams.top_k = settingRow.top_k;
     if (settingRow.top_p !== null && settingRow.top_p !== undefined) extraParams.top_p = settingRow.top_p;
     if (settingRow.min_p !== null && settingRow.min_p !== undefined) extraParams.min_p = settingRow.min_p;
-    if (settingRow.presence_penalty !== null && settingRow.presence_penalty !== undefined) extraParams.presence_penalty = settingRow.presence_penalty;
-    if (settingRow.frequency_penalty !== null && settingRow.frequency_penalty !== undefined) extraParams.frequency_penalty = settingRow.frequency_penalty;
-    if (settingRow.repeat_penalty !== null && settingRow.repeat_penalty !== undefined) extraParams.repeat_penalty = settingRow.repeat_penalty;
-    if (settingRow.reasoning_effort) extraParams.reasoning_effort = settingRow.reasoning_effort;
+    // Cap high chat reasoning efforts so the pre-pass router stays fast and stays in classifier mode
+    if (settingRow.reasoning_effort) {
+      const eff = String(settingRow.reasoning_effort).toLowerCase();
+      extraParams.reasoning_effort =
+        eff === "medium" || eff === "high" || eff === "xhigh" ? "low" : eff;
+    }
     if (settingRow.ctx_length !== null && settingRow.ctx_length !== undefined) {
       extraParams.num_ctx = settingRow.ctx_length;
     }
@@ -141,7 +387,8 @@ async function queryLLM(
     modelId: rawModelId,
     messages,
     extraParams,
-    temperature: settingRow?.temperature ?? 0.1,
+    // Always use low deterministic temperature for JSON classification rather than creative chat temperature
+    temperature: 0.1,
   });
 
   const controller = new AbortController();
@@ -467,60 +714,91 @@ export async function routeToolsAndSkills(
   onRoutingStart?.();
 
   try {
-    const systemPrompt = `You are a precision AI tool and skill selector.
-Analyze the user's query along with recent conversation context, and select ONLY the tools and skills strictly required to fulfill it.
-Be conservative: if no external tools or skills are needed, return empty arrays.
+    const sampleWebTool = toolsCatalog.find((t) => isWebFetchOrSearchTool(t))?.name;
+    const exampleTools = [
+      "workspace_list",
+      "workspace_read",
+      "workspace_search",
+      "workspace_write",
+      "workspace_edit",
+      ...(sampleWebTool ? [sampleWebTool] : []),
+    ];
 
-You MUST respond strictly with a raw JSON object and NO other text:
-{
-  "tools": ["tool_name_1"],
-  "skills": ["skill_name_1"]
-}`;
+    const systemPrompt = `You are a headless JSON tool and skill routing classifier. You are NOT the conversational assistant.
 
-    const contextHeader = priorContext && priorContext.trim()
-      ? `Recent Conversation Context:\n${priorContext.trim()}\n\n`
+CRITICAL RULES:
+1. NEVER answer the user's request, NEVER execute steps, and NEVER pick only the first step of a multi-step task.
+2. The downstream assistant runs a multi-step loop and will ONLY have access to the tools and skills you list in this single JSON object for the ENTIRE task. It CANNOT request additional tools later.
+3. Include ALL tools needed across ALL phases of the task:
+   - Discovery (listing/searching workspace files)
+   - Reading existing files
+   - Fetching external websites, URLs, or searching the web when the user references a domain, URL, or external info
+   - Editing, writing, creating, renaming, deleting files, or running commands
+   - Relevant skills for design, review, or specialized workflows
+4. Prefer recall over omission when a tool may plausibly be needed in a later step. Missing a required tool breaks the entire task. Return empty arrays ONLY when the request is purely conversational or answerable entirely without any tools or skills.
+5. Copy exact names from <available_tools> and <available_skills>. Do NOT invent tool names.
+6. Output ONLY one raw JSON object and nothing else:
+{"tools": ["tool_name_1", "tool_name_2"], "skills": ["skill_name_1"]}
+
+EXAMPLES:
+- Request: "Update my site in the workspace to use a gruvbox theme and pull my bio from example.com"
+  Output: {"tools": ${JSON.stringify(exampleTools)}, "skills": []}
+- Request: "Explain what a closure is in JavaScript"
+  Output: {"tools": [], "skills": []}`;
+
+    const contextBlock = priorContext && priorContext.trim()
+      ? `<recent_conversation>\n${priorContext.trim()}\n</recent_conversation>\n\n`
       : "";
 
-    const userPrompt = `${contextHeader}Current User Query: "${userQuery}"
+    const workspaceBlock = workspacePath
+      ? `<workspace_context>\nAttached local workspace: ${workspacePath}\nAccess mode: ${
+          workspaceWriteEnabled
+            ? "read-write (for any task inspecting, creating, or modifying project files, select ALL relevant workspace_* tools needed across discovery, reading, and editing/writing, NOT just workspace_list)"
+            : "read-only (select workspace_list, workspace_read, workspace_search as needed to inspect project files)"
+        }\n</workspace_context>\n\n`
+      : "";
 
-Available Tools:
+    const userPrompt = `Classify the <user_request> below and return ONLY the JSON routing object {"tools": [...], "skills": [...]}. Do NOT reply to the user.
+
+${workspaceBlock}${contextBlock}<user_request>
+${userQuery}
+</user_request>
+
+<available_tools>
 ${JSON.stringify(toolsCatalog, null, 2)}
+</available_tools>
 
-Available Skills:
-${JSON.stringify(skillsCatalog, null, 2)}`;
+<available_skills>
+${JSON.stringify(skillsCatalog, null, 2)}
+</available_skills>`;
 
     const rawResponse = await queryLLM(modelToUse, systemPrompt, userPrompt, onToken, signal);
     const { tools: selectedToolNames, skills: selectedSkillNames } = parseRouterOutput(rawResponse);
 
-    // Filter tools & skills, ensuring forcedTools are ALWAYS included
-    const selectedMcpTools = allMcpTools.filter(
-      (t) =>
-        selectedToolNames.includes(t.name) ||
-        forceTools.includes(t.name) ||
-        forceTools.includes(t.serverId) ||
-        forceTools.includes(`mcp:${t.serverId}`)
-    );
+    const safeguarded = applyPostRoutingSafeguards({
+      userQuery,
+      rawSelectedTools: selectedToolNames,
+      rawSelectedSkills: selectedSkillNames,
+      allMcpTools,
+      allBuiltInTools,
+      allSkills,
+      forceTools,
+      workspacePath,
+      workspaceWriteEnabled,
+    });
 
-    const selectedBuiltInTools = allBuiltInTools.filter(
-      (t) => selectedToolNames.includes(t.name) || forceTools.includes(t.name)
-    );
-
-    const selectedSkills = allSkills.filter(
-      (s) =>
-        selectedSkillNames.includes(s.name) ||
-        forceTools.includes(s.name) ||
-        forceTools.includes(s.id) ||
-        forceTools.includes(`skill:${s.id}`)
-    );
+    if (safeguarded.autoExpandedNotes.length > 0) {
+      console.log(`[toolRouter] Safeguards applied: ${safeguarded.autoExpandedNotes.join(" | ")}`);
+    }
 
     console.log(
-      `[toolRouter] Pre-pass completed using ${modelToUse}. Selected ${selectedMcpTools.length}/${allMcpTools.length} MCP tools, ${selectedBuiltInTools.length}/${allBuiltInTools.length} built-in tools, and ${selectedSkills.length}/${allSkills.length} skills.`
+      `[toolRouter] Pre-pass completed using ${modelToUse}. Selected ${safeguarded.mcpTools.length}/${allMcpTools.length} MCP tools, ${safeguarded.selectedBuiltInTools.length}/${allBuiltInTools.length} built-in tools, and ${safeguarded.selectedSkills.length}/${allSkills.length} skills.`
     );
 
     return {
-      mcpTools: selectedMcpTools,
-      selectedSkills: selectedSkills,
-      selectedBuiltInTools: selectedBuiltInTools,
+      mcpTools: safeguarded.mcpTools,
+      selectedSkills: safeguarded.selectedSkills,
+      selectedBuiltInTools: safeguarded.selectedBuiltInTools,
     };
   } catch (err) {
     if (signal?.aborted) {

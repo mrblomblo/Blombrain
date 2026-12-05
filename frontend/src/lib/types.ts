@@ -60,6 +60,7 @@ export interface ModelInfo {
   rawId: string;
   backendId: string;
   backendName: string;
+  backendApiType?: string;
   isPreset?: boolean;
   baseModelId?: string;
   name?: string;

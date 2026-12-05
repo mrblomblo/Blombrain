@@ -1176,6 +1176,7 @@
                       { label: "Low", value: "low" },
                       { label: "Medium", value: "medium" },
                       { label: "High", value: "high" },
+                      { label: "Extra High", value: "xhigh" },
                     ]}
                     placeholder="Default"
                     buttonClass="h-7 bg-bg-elevated px-2"

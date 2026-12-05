@@ -603,6 +603,13 @@ export async function submitToolApproval(
   });
   return jsonOrThrow<{ ok: boolean; resolved?: boolean }>(res);
 }
+export async function fetchPendingToolApprovals(
+  conversationId?: string | null,
+): Promise<{ approvals: ToolExecutionEvent[] }> {
+  const qs = conversationId ? `?conversationId=${encodeURIComponent(conversationId)}` : "";
+  const res = await apiFetch(`/api/chat/pending-approvals${qs}`);
+  return jsonOrThrow<{ approvals: ToolExecutionEvent[] }>(res);
+}
 
 // ---------------------------------------------------------------------------
 // Prompt Templates (/commands)
@@ -890,6 +897,10 @@ export async function streamChatCompletion(opts: StreamChatOptions): Promise<voi
               continue;
             }
             if (parsed?.type === "tool_execution") {
+              if (reasoningMode === "oob") {
+                reasoningMode = null;
+                onToken("\n</think>\n");
+              }
               opts.onToolExecution?.(parsed);
               continue;
             }
@@ -1114,6 +1125,21 @@ export async function fetchInstanceInfo(): Promise<{ theme: string }> {
 export async function fetchArtifacts(conversationId: string): Promise<ArtifactInfo[]> {
   const res = await apiFetch(`/api/artifacts?conversationId=${encodeURIComponent(conversationId)}`);
   return jsonOrThrow<ArtifactInfo[]>(res);
+}
+
+export async function createArtifactPreviewToken(params: {
+  conversationId?: string | null;
+  workspacePath?: string | null;
+}): Promise<{ token: string; basePath: string }> {
+  const res = await apiFetch("/api/artifacts/preview-token", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      ...(params.conversationId ? { conversationId: params.conversationId } : {}),
+      ...(params.workspacePath ? { workspacePath: params.workspacePath } : {}),
+    }),
+  });
+  return jsonOrThrow<{ token: string; basePath: string }>(res);
 }
 
 export async function deleteArtifact(artifactId: string): Promise<void> {

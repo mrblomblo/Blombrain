@@ -16,7 +16,7 @@ import {
   resolveEffectiveWorkspace,
   resolveWorkspacePath,
 } from "../services/builtinTools/tools/workspaceUtils.js";
-import { resolveToolApproval } from "../services/toolApproval.js";
+import { getPendingApprovals, resolveToolApproval } from "../services/toolApproval.js";
 import { getAllPromptTemplates } from "./promptTemplates.js";
 
 interface ChatCompletionBody {
@@ -252,6 +252,27 @@ function mcpToolsToOpenAIFormat(mcpTools: import("../services/mcp.js").McpToolDe
   }));
 }
 
+function hasRequiredApprovalToolArgs(name: string, args: Record<string, any>): boolean {
+  switch (name) {
+    case "workspace_write":
+      return typeof args.path === "string" && typeof args.content === "string";
+    case "workspace_edit":
+      return (
+        typeof args.path === "string" &&
+        (Array.isArray(args.edits) ||
+          (typeof args.old_text === "string" && typeof args.new_text === "string"))
+      );
+    case "workspace_delete":
+      return typeof args.path === "string";
+    case "workspace_rename":
+      return typeof args.from_path === "string" && typeof args.to_path === "string";
+    case "workspace_run":
+      return typeof args.command === "string";
+    default:
+      return false;
+  }
+}
+
 /** Run a single streaming generation pass, collecting all content + tool calls. */
 async function runGenerationPass(opts: {
   adapter: import("../adapters/types.js").ApiAdapter;
@@ -266,6 +287,11 @@ async function runGenerationPass(opts: {
     argsBytes: number;
     partialPath?: string;
   }) => void;
+  onToolCallReady?: (info: {
+    id: string;
+    name: string;
+    arguments: Record<string, any>;
+  }) => void;
 }): Promise<{
   content: string;
   reasoning: string;
@@ -274,7 +300,16 @@ async function runGenerationPass(opts: {
   streamError?: string;
   reasoningMode: "oob" | "inband" | null;
 }> {
-  const { adapter, buildParams, abortController, onChunk, stripPrefix, allocateCallId, onToolCallStreaming } = opts;
+  const {
+    adapter,
+    buildParams,
+    abortController,
+    onChunk,
+    stripPrefix,
+    allocateCallId,
+    onToolCallStreaming,
+    onToolCallReady,
+  } = opts;
 
   let reqConfig;
   try {
@@ -310,9 +345,49 @@ async function runGenerationPass(opts: {
 
   const pendingToolCalls = new Map<
     number,
-    { id?: string; assignedCallId?: string; name?: string; argsText: string; lastProgressAt: number; lastProgressBytes: number }
+    {
+      id?: string;
+      assignedCallId?: string;
+      name?: string;
+      argsText: string;
+      lastProgressAt: number;
+      lastProgressBytes: number;
+      readyEmitted?: boolean;
+    }
   >();
   const completedToolCalls: Array<{ id?: string; name: string; arguments: Record<string, any>; parseError?: string }> = [];
+
+  const tryEmitReady = (entryIdx: number, requireKnownCompleteShape: boolean) => {
+    if (!onToolCallReady) return;
+    const entry = pendingToolCalls.get(entryIdx);
+    if (!entry || entry.readyEmitted || !entry.name) return;
+    const trimmed = entry.argsText.trim();
+    if (trimmed && !isCompleteJson(trimmed)) return;
+    let parsedArgs: Record<string, any> = {};
+    if (trimmed) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+        parsedArgs = parsed;
+      } catch {
+        return;
+      }
+    }
+    if (requireKnownCompleteShape && !hasRequiredApprovalToolArgs(entry.name, parsedArgs)) {
+      return;
+    }
+    const finalId =
+      entry.assignedCallId ??
+      (allocateCallId ? allocateCallId(entry.id, entryIdx) : entry.id);
+    if (!finalId) return;
+    entry.assignedCallId = finalId;
+    entry.readyEmitted = true;
+    onToolCallReady({
+      id: finalId,
+      name: entry.name,
+      arguments: parsedArgs,
+    });
+  };
 
   await new Promise<void>((resolve) => {
     nodeStream.on("data", (chunk: Buffer) => {
@@ -410,6 +485,15 @@ async function runGenerationPass(opts: {
               }
 
               const targetIdx = idx ?? 0;
+
+              // As soon as a later tool call begins streaming, seal any earlier completed calls
+              // so approval prompts and execution start immediately instead of waiting for the full chain.
+              for (const prevIdx of pendingToolCalls.keys()) {
+                if (prevIdx < targetIdx) {
+                  tryEmitReady(prevIdx, false);
+                }
+              }
+
               const existing = pendingToolCalls.get(targetIdx) ?? {
                 argsText: "",
                 lastProgressAt: 0,
@@ -441,7 +525,10 @@ async function runGenerationPass(opts: {
               }
               pendingToolCalls.set(targetIdx, existing);
 
-              if (existing.name && existing.assignedCallId && onToolCallStreaming) {
+              // Eagerly trigger approval/execution if a workspace approval tool's JSON is already complete
+              tryEmitReady(targetIdx, true);
+
+              if (!existing.readyEmitted && existing.name && existing.assignedCallId && onToolCallStreaming) {
                 const nowMs = Date.now();
                 const bytes = Buffer.byteLength(existing.argsText, "utf-8");
                 if (
@@ -486,6 +573,14 @@ async function runGenerationPass(opts: {
               finish_reason: ev.isDone ? "stop" : null,
             }],
           }));
+        }
+
+        if (ev.streamEnded) {
+          done();
+          setImmediate(() => {
+            if (!nodeStream.destroyed) nodeStream.destroy();
+          });
+          return;
         }
       }
     });
@@ -546,6 +641,14 @@ async function runGenerationPass(opts: {
     nodeStream.on("error", (err) => done(String(err)));
     nodeStream.on("close", () => done());
   });
+
+  // If out-of-band reasoning was open when the pass ended (e.g. model transitioned straight
+  // into a tool call without emitting content), close it locally for DB persistence without
+  // broadcasting a duplicate delta `</think>` chunk (the frontend owns closing its OOB block).
+  if (reasoningMode === "oob") {
+    content += "\n</think>\n";
+    reasoningMode = null;
+  }
 
   const closedContent = closeUnclosedTags(content);
   if (closedContent !== content) {
@@ -648,6 +751,14 @@ export async function chatRoutes(app: FastifyInstance) {
     return reply.send({ success: true });
   });
 
+  app.get("/api/chat/pending-approvals", async (req: FastifyRequest, reply: FastifyReply) => {
+    const query = (req.query ?? {}) as { conversationId?: string };
+    const convId = typeof query.conversationId === "string" && query.conversationId.trim()
+      ? query.conversationId.trim()
+      : undefined;
+    return reply.send({ approvals: getPendingApprovals(convId) });
+  });
+
   app.post("/api/chat/tool-approval", async (req: FastifyRequest, reply: FastifyReply) => {
     const { callId, approved, approveAllInTurn } = (req.body ?? {}) as {
       conversationId?: string;
@@ -675,11 +786,14 @@ export async function chatRoutes(app: FastifyInstance) {
     const existingStream = activeStreams.get(conversationId);
     if (existingStream && !existingStream.isDone) {
       reply.hijack();
+      req.socket?.setNoDelay?.(true);
       reply.raw.writeHead(200, {
         "Content-Type": "text/event-stream",
         "Cache-Control": "no-cache",
         Connection: "keep-alive",
+        "X-Accel-Buffering": "no",
       });
+      reply.raw.flushHeaders?.();
 
       reply.raw.write(`data: ${JSON.stringify({
         type: "meta",
@@ -860,32 +974,66 @@ export async function chatRoutes(app: FastifyInstance) {
 
     // Hijack response and start SSE stream early so routing progress can be emitted
     reply.hijack();
+    req.socket?.setNoDelay?.(true);
     reply.raw.writeHead(200, {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",
       Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
     });
+    reply.raw.flushHeaders?.();
 
     const subscribers = new Set<FastifyReply>();
     subscribers.add(reply);
     let streamRef: ActiveStream | null = null;
+    let approvalKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
+
+    function stopApprovalKeepalive() {
+      if (approvalKeepaliveTimer) {
+        clearInterval(approvalKeepaliveTimer);
+        approvalKeepaliveTimer = null;
+      }
+    }
+
+    function startApprovalKeepalive() {
+      stopApprovalKeepalive();
+      approvalKeepaliveTimer = setInterval(() => {
+        if (!streamRef || streamRef.isDone || streamRef.activeToolEvent?.status !== "awaiting_approval") {
+          stopApprovalKeepalive();
+          return;
+        }
+        for (const sub of subscribers) {
+          if (!sub.raw.writableEnded) sub.raw.write(": keepalive\n\n");
+        }
+      }, 1000);
+    }
 
     function broadcastChunk(sseChunk: string) {
+      let isApprovalEvent = false;
       if (streamRef && sseChunk.includes('"tool_execution"')) {
         try {
           const parsed = JSON.parse(sseChunk);
           if (parsed?.type === "tool_execution") {
             if (parsed.status === "executing" || parsed.status === "awaiting_approval" || parsed.status === "polling") {
               streamRef.activeToolEvent = parsed;
+              if (parsed.status === "awaiting_approval") {
+                isApprovalEvent = true;
+              } else {
+                stopApprovalKeepalive();
+              }
             } else {
               streamRef.activeToolEvent = null;
+              stopApprovalKeepalive();
             }
           }
         } catch { }
       }
-      const line = `data: ${sseChunk}\n\n`;
+      const line = isApprovalEvent ? `data: ${sseChunk}\n\n: flush\n\n` : `data: ${sseChunk}\n\n`;
       for (const sub of subscribers) {
         if (!sub.raw.writableEnded) sub.raw.write(line);
+      }
+      if (isApprovalEvent) {
+        startApprovalKeepalive();
       }
     }
 
@@ -925,6 +1073,7 @@ export async function chatRoutes(app: FastifyInstance) {
     let hasPersisted = false;
 
     function doSaveTurn() {
+      stopApprovalKeepalive();
       if (hasPersisted) return;
       hasPersisted = true;
 
@@ -1156,12 +1305,20 @@ export async function chatRoutes(app: FastifyInstance) {
     }
 
     if (toolsEnabled || slashInjections.hasInjections) {
+      const hasAttachedWorkspace = Boolean(effectiveWorkspace.path);
+      const hasWritableWorkspace = Boolean(effectiveWorkspace.path && effectiveWorkspace.writeEnabled);
+      const inspectGuidance = hasAttachedWorkspace
+        ? `- Never assume project workspace filenames or file contents: inspect them first with \`workspace_list\`, \`workspace_search\`, or \`workspace_read\`.`
+        : `- Never assume artifact or attachment filenames or file contents: inspect them first with \`list_files\` or \`read_file\`.`;
+      const retryGuidance = hasWritableWorkspace
+        ? `- If a tool returns an error, read the error message, adjust your arguments or pick a better tool (for example \`workspace_write\` if \`workspace_edit\` fails), and retry.`
+        : `- If a tool returns an error, read the error message, adjust your arguments or pick a better tool (for example \`write_file\` if \`edit_file\` fails), and retry.`;
       appendSystemBlock(
         `TOOL USE:\n` +
         `- You have access to real tools via native function calling. Whenever a task benefits from exact computation (math, percentages, dates, timezones, unit conversions), file/workspace inspection, memory lookup, or live lookup, call the appropriate tool instead of guessing or doing mental arithmetic.\n` +
         `- Always invoke tools using native tool calls with exact parameter names and types from each tool's schema. Never print pseudo-tool XML, JSON, or shell commands in place of calling a tool.\n` +
-        `- Never assume workspace filenames or file contents: inspect them first with \`list_files\` or \`read_file\`.\n` +
-        `- If a tool returns an error, read the error message, adjust your arguments or pick a better tool (for example \`write_file\` if \`edit_file\` fails), and retry.`
+        `${inspectGuidance}\n` +
+        `${retryGuidance}`
       );
     }
 
@@ -1272,26 +1429,31 @@ export async function chatRoutes(app: FastifyInstance) {
 
     const { builtInToolRegistry } = await import("../services/builtinTools/index.js");
 
-    if (toolsEnabled || builtInTools.some((t) => t.category === "artifact")) {
+    const hasWritableWorkspace = Boolean(effectiveWorkspace.path && effectiveWorkspace.writeEnabled);
+
+    if (!hasWritableWorkspace && (toolsEnabled || builtInTools.some((t) => t.category === "artifact"))) {
       const artifactGuidance =
-        `ARTIFACT & FILE TOOLS:\n` +
-        `- When generating HTML web pages, SVG graphics, scripts, or standalone markdown documents, call \`create_artifact\` (once per artifact) instead of printing raw standalone HTML or SVG inside markdown code blocks unless explicitly requested.\n` +
+        `ARTIFACT & CHAT FILE TOOLS${effectiveWorkspace.path ? " (chat-only sandbox, separate from the read-only local project workspace)" : ""}:\n` +
+        `- When generating HTML web pages, SVG graphics, scripts, or standalone markdown documents as chat artifacts, call \`create_artifact\` (once per artifact) instead of printing raw standalone HTML or SVG inside markdown code blocks unless explicitly requested.\n` +
         `- CRITICAL: In your visible text response, you MUST include \`[artifact: filename]\` where the newly created artifact card should appear (example: "Here is the chart:\\n[artifact: chart.svg]").\n` +
         `- To re-display an existing artifact, call \`present_artifact\` and include \`[present: filename]\` in your reply (never call \`present_artifact\` if \`create_artifact\` was already called for it in the same turn).\n` +
-        `- To inspect workspace artifacts or user uploads, use \`list_files\`, \`read_file\`, and \`find_in_file\`. To update an existing artifact, use \`edit_file\` (matching raw content only; NEVER include \`N | \` line-number prefixes from \`read_file\`) or \`write_file\`.`;
+        `- To inspect chat artifacts or user-uploaded attachments, use \`list_files\`, \`read_file\`, and \`find_in_file\`. To update an existing chat artifact, use \`edit_file\` (matching raw content only; NEVER include \`N | \` line-number prefixes from \`read_file\`) or \`write_file\`.`;
 
       appendSystemBlock(artifactGuidance);
     }
 
     if (effectiveWorkspace.path && (toolsEnabled || builtInTools.some((t) => t.category === "workspace"))) {
       const modeDesc = effectiveWorkspace.writeEnabled
-        ? `READ-WRITE (${effectiveWorkspace.approvalMode === "ask" ? "user approval required per write/edit" : "automatic write/edit"}; you may inspect and modify files using \`workspace_list\`, \`workspace_search\`, \`workspace_read\`, \`workspace_edit\`, \`workspace_write\`, \`workspace_delete\`, \`workspace_rename\`, and run verification commands via \`workspace_run\`)`
-        : "READ-ONLY (you may inspect files using `workspace_list`, `workspace_search`, and `workspace_read`; file edits and writes are disabled)";
+        ? `READ-WRITE (${effectiveWorkspace.approvalMode === "ask" ? "user approval required per write/edit" : "automatic write/edit"}; you MUST use \`workspace_list\`, \`workspace_search\`, \`workspace_read\`, \`workspace_write\`, \`workspace_edit\`, \`workspace_delete\`, \`workspace_rename\`, and \`workspace_run\` for all project file operations)`
+        : "READ-ONLY (you may inspect files using `workspace_list`, `workspace_search`, and `workspace_read`; local workspace file edits and writes are disabled)";
+      const writeArtifactNote = effectiveWorkspace.writeEnabled
+        ? `\n- Files created or modified with \`workspace_write\` or \`workspace_edit\` are written directly to the local project directory AND automatically opened/previewed as live Artifacts in the UI. You may reference them inline with \`[artifact: relative/path]\`.`
+        : "";
       appendSystemBlock(
         `ATTACHED PROJECT WORKSPACE:\n` +
         `- Active Workspace Root: ${effectiveWorkspace.path} (${effectiveWorkspace.source === "folder" ? "inherited from parent chat folder" : "attached to this conversation"})\n` +
         `- Access Mode: ${modeDesc}\n` +
-        `- Use relative file paths inside the workspace when calling \`workspace_*\` tools. Never include \`N | \` line-number prefixes from \`workspace_read\` inside \`workspace_edit\` targets.`
+        `- Always use relative file paths inside the workspace when calling \`workspace_*\` tools (subdirectories are created automatically by \`workspace_write\`). Never include \`N | \` line-number prefixes from \`workspace_read\` inside \`workspace_edit\` targets.${writeArtifactNote}`
       );
     }
 
@@ -1731,16 +1893,19 @@ export async function chatRoutes(app: FastifyInstance) {
 
     const availableBuiltInTools =
       toolsEnabled || slashInjections.hasInjections
-        ? builtInTools.filter((t) =>
-            t.category === "workspace" ? (t.isAvailable ? t.isAvailable(builtInCtx) : true) : true
-          )
+        ? builtInTools.filter((t) => (t.isAvailable ? t.isAvailable(builtInCtx) : true))
         : [];
 
     if (toolsEnabled) {
-      // Force-include any non-disabled artifact tools the router might have dropped
+      // Force-include any available non-disabled artifact tools the router might have dropped
       const artifactTools = builtInToolRegistry
         .getAllTools()
-        .filter((t) => t.category === "artifact" && !disabledBuiltInSet.has(t.name));
+        .filter(
+          (t) =>
+            t.category === "artifact" &&
+            !disabledBuiltInSet.has(t.name) &&
+            (!t.isAvailable || t.isAvailable(builtInCtx))
+        );
       for (const tool of artifactTools) {
         if (!availableBuiltInTools.some((t) => t.name.trim() === tool.name.trim())) {
           availableBuiltInTools.push(tool);
@@ -1930,156 +2095,39 @@ export async function chatRoutes(app: FastifyInstance) {
 
         const passStart = Date.now();
         const nextRoundNum = toolRound + 1;
-        const streamedCallIds = new Set<string>();
-        const pass = await runGenerationPass({
-          adapter,
-          buildParams: passParams,
-          abortController,
-          onChunk: broadcastChunk,
-          stripPrefix: isContinue && toolRound === 0 ? initialAssistantContent : undefined,
-          allocateCallId: (rawId, idx) => allocateUniqueCallId(rawId, nextRoundNum, idx),
-          onToolCallStreaming: ({ callId, name, argsBytes, partialPath }) => {
-            streamedCallIds.add(callId);
-            const sizeLabel =
-              argsBytes >= 1024 ? `${(argsBytes / 1024).toFixed(1)} KB` : `${argsBytes} B`;
-            const detail = partialPath
-              ? `Preparing ${partialPath} (${sizeLabel})...`
-              : `Preparing arguments (${sizeLabel})...`;
+        const streamedCallMeta = new Map<string, { toolName: string; args: Record<string, any> }>();
+        const settledStreamedCallIds = new Set<string>();
+        const settleOrphanedStreamedCalls = (fallbackStatus: "cancelled" | "completed" = "cancelled") => {
+          for (const [cid, meta] of streamedCallMeta) {
+            if (settledStreamedCallIds.has(cid)) continue;
+            settledStreamedCallIds.add(cid);
             broadcastChunk(JSON.stringify({
               type: "tool_execution",
-              callId,
-              toolName: name,
-              args: partialPath ? { path: partialPath } : {},
+              callId: cid,
+              toolName: meta.toolName,
+              args: meta.args,
               cacheable: false,
-              message: detail,
-              status: "executing",
-            }));
-          },
-        });
-
-        if (!pass.streamError || (pass.content || pass.reasoning || pass.toolCalls.length)) {
-          totalGenerationMs += Date.now() - passStart;
-        }
-
-        if (pass.streamError) {
-          streamError = pass.streamError;
-        }
-        if (pass.usageStats) {
-          lastRawUsage = pass.usageStats;
-          if (typeof pass.usageStats.completionTokens === "number") {
-            totalCompletionTokens += pass.usageStats.completionTokens;
-          }
-          if (typeof pass.usageStats.promptTokens === "number") {
-            totalPromptTokens += pass.usageStats.promptTokens;
-          }
-        }
-
-        if (pass.content) {
-          assistantContent += pass.content;
-          currentActiveStream.assistantContent = assistantContent;
-        }
-
-        // Fallback: If model outputted text tool call tags (XML or raw tags) instead of structured tool_calls
-        if (pass.toolCalls.length === 0 && (pass.content || pass.reasoning)) {
-          let foundFallback = false;
-          const fallbackCalls: any[] = [];
-          const allowedNames = new Set<string>(
-            toolDefinitions.map((t) => t?.function?.name).filter(Boolean)
-          );
-
-          if (pass.content) {
-            const fallback = extractTextToolCalls(pass.content, allowedNames);
-            if (fallback.toolCalls.length > 0) {
-              foundFallback = true;
-              fallbackCalls.push(...fallback.toolCalls);
-              const contentLenBeforePass = assistantContent.length - pass.content.length;
-              assistantContent = assistantContent.slice(0, contentLenBeforePass) + fallback.cleanContent;
-              currentActiveStream.assistantContent = assistantContent;
-              pass.content = fallback.cleanContent;
-            }
-          }
-
-          if (pass.reasoning) {
-            const fallback = extractTextToolCalls(pass.reasoning, allowedNames);
-            if (fallback.toolCalls.length > 0) {
-              foundFallback = true;
-              fallbackCalls.push(...fallback.toolCalls);
-              pass.reasoning = fallback.cleanContent;
-            }
-          }
-
-          if (foundFallback) {
-            console.log(`[chat] Extracted ${fallbackCalls.length} fallback text tool calls from generation pass`);
-            pass.toolCalls = fallbackCalls;
-
-            let replaceText = assistantContent;
-            if (pass.reasoning) {
-              replaceText += `\n<think>\n${pass.reasoning}\n</think>\n`;
-            }
-
-            broadcastChunk(JSON.stringify({
-              type: "content_replace",
-              content: replaceText,
+              status: fallbackStatus,
             }));
           }
-        }
+        };
 
-        // No tool calls -- generation is complete
-        if (pass.toolCalls.length === 0) {
-          break;
-        }
+        type ExecutedToolRecord = {
+          callId: string;
+          toolCallKey: string;
+          result: import("../services/builtinTools/types.js").BuiltInToolResult;
+          toolExecPayload: Record<string, any>;
+          isDuplicateCall: boolean;
+          isCancelled: boolean;
+        };
 
-        if (toolRound >= MAX_TOOL_ROUNDS) {
-          const limitNotice = `\n\n> [!WARNING]\n> Reached the maximum limit of ${MAX_TOOL_ROUNDS} tool execution rounds for this turn.\n`;
-          assistantContent += limitNotice;
-          currentActiveStream.assistantContent = assistantContent;
-          broadcastChunk(JSON.stringify({
-            id: `chatcmpl-internal`,
-            object: "chat.completion.chunk",
-            created: Math.floor(Date.now() / 1000),
-            choices: [{
-              index: 0,
-              delta: { content: limitNotice },
-              finish_reason: "stop",
-            }],
-          }));
-          break;
-        }
-
-        // ----------------------------------------------------------------
-        // Execute tool calls and continue the loop
-        // ----------------------------------------------------------------
-        toolRound++;
-        const currentRoundToolCallKeys = new Set<string>();
-
-        // Ensure every tool call in this round has a unique callId across the turn
-        const resolvedRoundToolCalls = pass.toolCalls.map((tc, idx) => {
-          const callId =
-            tc.id && usedCallIds.has(tc.id)
-              ? tc.id
-              : allocateUniqueCallId(tc.id, toolRound, idx);
-          return { ...tc, callId };
-        });
-
-        // Append assistant message with tool calls to the conversation
-        currentMessages.push({
-          role: "assistant",
-          content: pass.content || "",
-          // Tool calls in OpenAI format (needed for the next model pass)
-          tool_calls: resolvedRoundToolCalls.map((tc) => ({
-            id: tc.callId,
-            type: "function",
-            function: { name: tc.name, arguments: JSON.stringify(tc.arguments) },
-          })),
-        } as any);
-
-        // Execute each tool call and emit tool execution events to the stream
-        for (const tc of resolvedRoundToolCalls) {
-          if (abortController.signal.aborted) break;
-
+        const executeSingleToolCall = async (tc: {
+          callId: string;
+          name: string;
+          arguments: Record<string, any>;
+          parseError?: string;
+        }): Promise<ExecutedToolRecord> => {
           const callId = tc.callId;
-          currentToolExecution = { callId, toolName: tc.name, args: tc.arguments };
-
           const builtInTool = builtInToolRegistry.getTool(tc.name);
           const isBuiltInTool = !!builtInTool;
           const isToolRouted = mcpTools.some((t) => t.name === tc.name) || isBuiltInTool;
@@ -2087,9 +2135,8 @@ export async function chatRoutes(app: FastifyInstance) {
           const isCacheable = !isBuiltInTool || builtInTool?.cacheable !== false;
 
           let result: import("../services/builtinTools/types.js").BuiltInToolResult;
-
           const toolCallKey = `${tc.name}::${JSON.stringify(tc.arguments)}`;
-          currentRoundToolCallKeys.add(toolCallKey);
+
           // For built-in pure tools (isBuiltInTool && isCacheable), cache across the turn.
           // For external MCP tools, only suppress if called identically in consecutive rounds (loop prevention).
           const isDuplicateCall =
@@ -2102,7 +2149,9 @@ export async function chatRoutes(app: FastifyInstance) {
             currentToolExecution = { callId, toolName: tc.name, args: tc.arguments };
           }
 
-          if (tc.parseError) {
+          if (abortController.signal.aborted) {
+            result = { content: "Cancelled by user.", isError: true };
+          } else if (tc.parseError) {
             result = {
               content: tc.parseError,
               isError: true,
@@ -2115,14 +2164,25 @@ export async function chatRoutes(app: FastifyInstance) {
               isError: false,
             };
           } else if (isBuiltInTool) {
-            broadcastChunk(JSON.stringify({
-              type: "tool_execution",
-              callId,
-              toolName: tc.name,
-              args: tc.arguments,
-              cacheable: isCacheable,
-              status: "executing",
-            }));
+            const isWorkspaceApprovalTool =
+              tc.name === "workspace_run" ||
+              (effectiveWorkspace.approvalMode === "ask" &&
+                !turnWriteApproved &&
+                (tc.name === "workspace_write" ||
+                  tc.name === "workspace_edit" ||
+                  tc.name === "workspace_delete" ||
+                  tc.name === "workspace_rename"));
+
+            if (!isWorkspaceApprovalTool) {
+              broadcastChunk(JSON.stringify({
+                type: "tool_execution",
+                callId,
+                toolName: tc.name,
+                args: tc.arguments,
+                cacheable: isCacheable,
+                status: "executing",
+              }));
+            }
 
             const mayAwaitApproval =
               tc.name === "workspace_run" ||
@@ -2204,16 +2264,16 @@ export async function chatRoutes(app: FastifyInstance) {
           }
 
           if (!isDuplicateCall) {
-            // Notify frontend of result
+            settledStreamedCallIds.add(callId);
             broadcastChunk(JSON.stringify({
               type: "tool_execution",
               ...toolExecPayload,
             }));
-
-            // Append tool execution tag to assistantContent so it persists in DB
-            assistantContent += `\n<tool_execution>${JSON.stringify(toolExecPayload)}</tool_execution>\n`;
-            currentToolExecution = null;
-          } else if (streamedCallIds.has(callId)) {
+            if (currentToolExecution?.callId === callId) {
+              currentToolExecution = null;
+            }
+          } else if (streamedCallMeta.has(callId)) {
+            settledStreamedCallIds.add(callId);
             broadcastChunk(JSON.stringify({
               type: "tool_execution",
               ...toolExecPayload,
@@ -2221,11 +2281,215 @@ export async function chatRoutes(app: FastifyInstance) {
             }));
           }
 
-          if (isCancelled) break;
+          return {
+            callId,
+            toolCallKey,
+            result,
+            toolExecPayload,
+            isDuplicateCall,
+            isCancelled,
+          };
+        };
 
-          let finalContent = result.content;
-          if (result.isError) {
-            finalContent = `[Error executing tool: ${result.content}]\n\nINSTRUCTION: The tool call failed. Analyze the error carefully. If it is a parameter validation or usage error, try calling the tool again with corrected arguments. If the error is unrecoverable (e.g., API limits, missing credentials), inform the user about the failure.`;
+        // Pipelined sequential execution: start each completed tool call (and its ASK-mode
+        // approval prompt) as soon as its arguments finish streaming, rather than waiting
+        // for every subsequent tool call in the chain to finish streaming first.
+        const earlyExecutedMap = new Map<string, Promise<ExecutedToolRecord>>();
+        const earlySeenCallKeys = new Set<string>();
+        let earlyExecChain: Promise<void> = Promise.resolve();
+
+        const pass = await runGenerationPass({
+          adapter,
+          buildParams: passParams,
+          abortController,
+          onChunk: broadcastChunk,
+          stripPrefix: isContinue && toolRound === 0 ? initialAssistantContent : undefined,
+          allocateCallId: (rawId, idx) => allocateUniqueCallId(rawId, nextRoundNum, idx),
+          onToolCallStreaming: ({ callId, name, argsBytes, partialPath }) => {
+            const partialArgs = partialPath ? { path: partialPath } : {};
+            streamedCallMeta.set(callId, { toolName: name, args: partialArgs });
+            const sizeLabel =
+              argsBytes >= 1024 ? `${(argsBytes / 1024).toFixed(1)} KB` : `${argsBytes} B`;
+            const detail = partialPath
+              ? `Preparing ${partialPath} (${sizeLabel})...`
+              : `Preparing arguments (${sizeLabel})...`;
+            broadcastChunk(JSON.stringify({
+              type: "tool_execution",
+              callId,
+              toolName: name,
+              args: partialArgs,
+              cacheable: false,
+              message: detail,
+              status: "executing",
+            }));
+          },
+          onToolCallReady: ({ id, name, arguments: readyArgs }) => {
+            if (toolRound >= MAX_TOOL_ROUNDS || abortController.signal.aborted) return;
+            const dedupKey = `${name}::${JSON.stringify(readyArgs)}`;
+            if (earlySeenCallKeys.has(dedupKey)) return;
+            earlySeenCallKeys.add(dedupKey);
+            streamedCallMeta.set(id, { toolName: name, args: readyArgs });
+            const execPromise = earlyExecChain.then(() =>
+              executeSingleToolCall({
+                callId: id,
+                name,
+                arguments: readyArgs,
+              }),
+            );
+            earlyExecutedMap.set(id, execPromise);
+            earlyExecChain = execPromise.then(
+              () => {},
+              () => {},
+            );
+          },
+        });
+
+        if (!pass.streamError || (pass.content || pass.reasoning || pass.toolCalls.length)) {
+          totalGenerationMs += Date.now() - passStart;
+        }
+
+        if (pass.streamError) {
+          streamError = pass.streamError;
+        }
+        if (pass.usageStats) {
+          lastRawUsage = pass.usageStats;
+          if (typeof pass.usageStats.completionTokens === "number") {
+            totalCompletionTokens += pass.usageStats.completionTokens;
+          }
+          if (typeof pass.usageStats.promptTokens === "number") {
+            totalPromptTokens += pass.usageStats.promptTokens;
+          }
+        }
+
+        if (pass.content) {
+          assistantContent += pass.content;
+          currentActiveStream.assistantContent = assistantContent;
+        }
+
+        // Fallback: If model outputted text tool call tags (XML or raw tags) instead of structured tool_calls
+        if (pass.toolCalls.length === 0 && (pass.content || pass.reasoning)) {
+          let foundFallback = false;
+          const fallbackCalls: any[] = [];
+          const allowedNames = new Set<string>(
+            toolDefinitions.map((t) => t?.function?.name).filter(Boolean)
+          );
+
+          if (pass.content) {
+            const fallback = extractTextToolCalls(pass.content, allowedNames);
+            if (fallback.toolCalls.length > 0) {
+              foundFallback = true;
+              fallbackCalls.push(...fallback.toolCalls);
+              const contentLenBeforePass = assistantContent.length - pass.content.length;
+              assistantContent = assistantContent.slice(0, contentLenBeforePass) + fallback.cleanContent;
+              currentActiveStream.assistantContent = assistantContent;
+              pass.content = fallback.cleanContent;
+            }
+          }
+
+          if (pass.reasoning) {
+            const fallback = extractTextToolCalls(pass.reasoning, allowedNames);
+            if (fallback.toolCalls.length > 0) {
+              foundFallback = true;
+              fallbackCalls.push(...fallback.toolCalls);
+              pass.reasoning = fallback.cleanContent;
+            }
+          }
+
+          if (foundFallback) {
+            console.log(`[chat] Extracted ${fallbackCalls.length} fallback text tool calls from generation pass`);
+            pass.toolCalls = fallbackCalls;
+
+            let replaceText = assistantContent;
+            if (pass.reasoning) {
+              replaceText += `\n<think>\n${pass.reasoning}\n</think>\n`;
+            }
+
+            broadcastChunk(JSON.stringify({
+              type: "content_replace",
+              content: replaceText,
+            }));
+          }
+        }
+
+        // No tool calls -- generation is complete
+        if (pass.toolCalls.length === 0) {
+          await earlyExecChain;
+          settleOrphanedStreamedCalls("cancelled");
+          break;
+        }
+
+        if (toolRound >= MAX_TOOL_ROUNDS) {
+          await earlyExecChain;
+          settleOrphanedStreamedCalls("cancelled");
+          const limitNotice = `\n\n> [!WARNING]\n> Reached the maximum limit of ${MAX_TOOL_ROUNDS} tool execution rounds for this turn.\n`;
+          assistantContent += limitNotice;
+          currentActiveStream.assistantContent = assistantContent;
+          broadcastChunk(JSON.stringify({
+            id: `chatcmpl-internal`,
+            object: "chat.completion.chunk",
+            created: Math.floor(Date.now() / 1000),
+            choices: [{
+              index: 0,
+              delta: { content: limitNotice },
+              finish_reason: "stop",
+            }],
+          }));
+          break;
+        }
+
+        // ----------------------------------------------------------------
+        // Execute tool calls and continue the loop
+        // ----------------------------------------------------------------
+        toolRound++;
+        const currentRoundToolCallKeys = new Set<string>();
+
+        // Ensure every tool call in this round has a unique callId across the turn
+        const resolvedRoundToolCalls = pass.toolCalls.map((tc, idx) => {
+          const callId =
+            tc.id && usedCallIds.has(tc.id)
+              ? tc.id
+              : allocateUniqueCallId(tc.id, toolRound, idx);
+          return { ...tc, callId };
+        });
+
+        // Append assistant message with tool calls to the conversation
+        currentMessages.push({
+          role: "assistant",
+          content: pass.content || "",
+          // Tool calls in OpenAI format (needed for the next model pass)
+          tool_calls: resolvedRoundToolCalls.map((tc) => ({
+            id: tc.callId,
+            type: "function",
+            function: { name: tc.name, arguments: JSON.stringify(tc.arguments) },
+          })),
+        } as any);
+
+        // Collect (or execute) each tool call in exact deterministic order
+        for (const tc of resolvedRoundToolCalls) {
+          if (abortController.signal.aborted && !earlyExecutedMap.has(tc.callId)) break;
+
+          let record: ExecutedToolRecord;
+          const earlyPromise = earlyExecutedMap.get(tc.callId);
+          if (earlyPromise) {
+            record = await earlyPromise;
+          } else {
+            await earlyExecChain;
+            if (abortController.signal.aborted) break;
+            record = await executeSingleToolCall(tc);
+          }
+
+          currentRoundToolCallKeys.add(record.toolCallKey);
+
+          if (!record.isDuplicateCall) {
+            // Append tool execution tag to assistantContent in exact order so it persists in DB
+            assistantContent += `\n<tool_execution>${JSON.stringify(record.toolExecPayload)}</tool_execution>\n`;
+          }
+
+          if (record.isCancelled) break;
+
+          let finalContent = record.result.content;
+          if (record.result.isError) {
+            finalContent = `[Error executing tool: ${record.result.content}]\n\nINSTRUCTION: The tool call failed. Analyze the error carefully. If it is a parameter validation or usage error, try calling the tool again with corrected arguments. If the error is unrecoverable (e.g., API limits, missing credentials), inform the user about the failure.`;
           } else if (finalContent.length > 30000) {
             const head = finalContent.slice(0, 15000);
             const tail = finalContent.slice(-15000);
@@ -2236,11 +2500,13 @@ export async function chatRoutes(app: FastifyInstance) {
           currentMessages.push({
             role: "tool",
             content: finalContent,
-            tool_call_id: callId,
+            tool_call_id: tc.callId,
             name: tc.name,
           } as any);
         }
 
+        await earlyExecChain;
+        settleOrphanedStreamedCalls(abortController.signal.aborted ? "cancelled" : "completed");
         lastRoundToolCallKeys = currentRoundToolCallKeys;
         // Reset content accumulator for the next pass
         currentActiveStream.assistantContent = assistantContent;
@@ -2258,6 +2524,7 @@ export async function chatRoutes(app: FastifyInstance) {
       broadcastChunk(JSON.stringify({ type: "content_replace", content: assistantContent }));
     }
 
+    stopApprovalKeepalive();
     currentActiveStream.isDone = true;
     currentActiveStream.streamError = streamError;
     currentActiveStream.usageStats = usageStats;

@@ -25,6 +25,7 @@
   import PromptTemplatesModal from "./lib/components/PromptTemplatesModal.svelte";
   import WindowControls from "./lib/components/WindowControls.svelte";
   import WorkspacePopover from "./lib/components/WorkspacePopover.svelte";
+  import Dropdown from "./lib/components/ui/Dropdown.svelte";
   import {
     upsertScratchpadEntry,
     deleteScratchpadEntryApi,
@@ -154,7 +155,7 @@
   let mainAreaWidth = $state(0);
 
   $effect(() => {
-    const minSplitPanelWidth = desktopWindow.isTauri ? 500 : 410;
+    const minSplitPanelWidth = desktopWindow.isTauri ? 520 : 420;
     artifactStore.forceExpanded =
       windowInnerWidth < 1024 ||
       (mainAreaWidth > 0 && mainAreaWidth * 0.48 < minSplitPanelWidth);
@@ -456,6 +457,35 @@
                           class="h-7 rounded-md border border-line bg-bg px-2 font-mono text-xs text-fg focus:border-accent"
                         />
                       </div>
+                    </div>
+
+                    <div class="flex flex-col gap-1">
+                      <label for="sess-reasoning" class="text-[11px] text-fg-muted">
+                        Reasoning Effort
+                      </label>
+                      <Dropdown
+                        id="sess-reasoning"
+                        value={chatStore.conversationSamplingOverrides?.reasoningEffort ?? ""}
+                        options={[
+                          { label: "Model default", value: "" },
+                          { label: "Yes (On)", value: "yes" },
+                          { label: "No (Off)", value: "no" },
+                          { label: "Low", value: "low" },
+                          { label: "Medium", value: "medium" },
+                          { label: "High", value: "high" },
+                          { label: "Extra High", value: "xhigh" },
+                        ]}
+                        placeholder="Model default"
+                        buttonClass="h-7 bg-bg px-2"
+                        onchange={(val) => {
+                          chatStore.updateSessionOverrides({
+                            samplingOverrides: {
+                              ...chatStore.conversationSamplingOverrides,
+                              reasoningEffort: val || null,
+                            },
+                          });
+                        }}
+                      />
                     </div>
 
                     <div class="flex flex-col gap-1">

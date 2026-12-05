@@ -47,6 +47,7 @@ export async function modelsRoutes(app: FastifyInstance) {
         rawId: row.raw_id,
         backendId: row.backend_id,
         backendName: backend ? backend.name : row.backend_id,
+        backendApiType: backend?.apiType,
         isPreset: false,
         isOffline: row.is_online === 0,
       };
@@ -126,6 +127,7 @@ export async function modelsRoutes(app: FastifyInstance) {
         rawId: parent ? parent.rawId : (p.base_model_id ?? p.id),
         backendId: parent ? parent.backendId : "unknown",
         backendName: parent ? parent.backendName : "Preset",
+        backendApiType: parent?.backendApiType,
         isPreset: true,
         isOrphaned: !parent,
         isOffline,

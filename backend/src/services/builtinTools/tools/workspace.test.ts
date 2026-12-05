@@ -41,7 +41,10 @@ const {
   workspaceRunToolDef,
 } = await import("./workspaceTools.js");
 const { builtInToolRegistry } = await import("../index.js");
-const { resolveToolApproval } = await import("../../toolApproval.js");
+const { createArtifactToolDef } = await import("./artifactTools.js");
+const { openAIAdapter } = await import("../../../adapters/openai.js");
+const { createPreviewToken, verifyPreviewToken } = await import("../../previewTokens.js");
+const { getPendingApprovals, resolveToolApproval } = await import("../../toolApproval.js");
 const { routeToolsAndSkills } = await import("../../toolRouter.js");
 const { getAllPromptTemplates } = await import("../../../routes/promptTemplates.js");
 
@@ -323,9 +326,10 @@ describe("Workspace Attachment & Security Utilities", () => {
        VALUES (?, 'Checkpoint & Approval Chat', null, ?, ?, ?, 1, 'ask')`,
     ).run(convId, now, now, realB);
 
-    // 1. Test 'ask' mode rejection
+    // 1. Test 'ask' mode rejection + getPendingApprovals inspection
     const rejectedEvents: any[] = [];
     const rejectCallId = "call_reject_1";
+    let sawPendingInStore = false;
     const rejectPromise = workspaceWriteToolDef.execute(
       { path: "rejected.txt", content: "should not be written\n" },
       {
@@ -337,12 +341,18 @@ describe("Workspace Attachment & Security Utilities", () => {
         emitEvent: (type, payload) => {
           rejectedEvents.push({ type, ...payload });
           if (payload.status === "awaiting_approval") {
+            const pending = getPendingApprovals(convId);
+            sawPendingInStore = pending.some(
+              (p) => p.callId === rejectCallId && p.status === "awaiting_approval",
+            );
             setImmediate(() => resolveToolApproval(rejectCallId, "rejected"));
           }
         },
       },
     );
     const rejectRes = await rejectPromise;
+    assert.equal(sawPendingInStore, true, "Expected pending approval to be queryable via getPendingApprovals");
+    assert.equal(getPendingApprovals(convId).length, 0, "Pending approval should clear after resolution");
     assert.equal(rejectRes.isError, true);
     assert.equal(fs.existsSync(path.join(realB, "rejected.txt")), false);
     assert.ok(rejectedEvents.some((e) => e.status === "awaiting_approval" && e.diffPreview));
@@ -585,5 +595,70 @@ describe("Workspace Attachment & Security Utilities", () => {
     );
     assert.equal(routingStarted, false, "Pre-pass must not run when tool_routing_mode is 'off'");
     assert.ok(routed.selectedBuiltInTools.length > 0, "All available built-in tools should pass through directly");
+
+    // 12. Verify conflicting chat-only artifact file tools are hidden when a writable workspace is attached
+    const routedNames = new Set(routed.selectedBuiltInTools.map((t) => t.name));
+    assert.ok(routedNames.has("workspace_write"), "workspace_write should be exposed for writable workspace");
+    assert.ok(routedNames.has("workspace_edit"), "workspace_edit should be exposed for writable workspace");
+    assert.ok(routedNames.has("workspace_list"), "workspace_list should be exposed for writable workspace");
+    assert.ok(routedNames.has("workspace_read"), "workspace_read should be exposed for writable workspace");
+    assert.ok(routedNames.has("present_artifact"), "present_artifact should remain available");
+    assert.ok(!routedNames.has("create_artifact"), "create_artifact must be hidden when writable workspace is attached");
+    assert.ok(!routedNames.has("write_file"), "write_file must be hidden when writable workspace is attached");
+    assert.ok(!routedNames.has("edit_file"), "edit_file must be hidden when writable workspace is attached");
+    assert.ok(!routedNames.has("list_files"), "list_files must be hidden when writable workspace is attached");
+    assert.ok(!routedNames.has("read_file"), "read_file must be hidden when writable workspace is attached");
+    assert.ok(!routedNames.has("find_in_file"), "find_in_file must be hidden when writable workspace is attached");
+
+    // When workspace is read-only or detached, chat-only artifact tools remain available
+    const roNames = new Set(
+      builtInToolRegistry
+        .getAvailableTools({ workspacePath: realB, workspaceWriteEnabled: false })
+        .map((t) => t.name),
+    );
+    assert.ok(roNames.has("create_artifact"), "create_artifact should be available in read-only workspace");
+    assert.ok(roNames.has("workspace_read"), "workspace_read should be available in read-only workspace");
+    assert.ok(!roNames.has("workspace_write"), "workspace_write must be hidden in read-only workspace");
+
+    // 13. Verify create_artifact creates nested subdirectories (e.g. portfolio/index.html) without ENOENT
+    const artRes = await createArtifactToolDef.execute(
+      { filename: "portfolio/index.html", content: "<!DOCTYPE html><h1>Hi</h1>", language: "html" },
+      { conversationId: convId, uploadsDir: path.join(testDataDir, "uploads") },
+    );
+    assert.ok(!artRes.isError, artRes.content);
+    const createdNested = path.join(testDataDir, "uploads", convId, "artifacts", "portfolio", "index.html");
+    assert.equal(fs.existsSync(createdNested), true, "Expected nested artifact file to be created");
+
+    // 14. Verify openAIAdapter sets streamEnded only on literal data: [DONE]
+    const parser = openAIAdapter.createStreamParser();
+    const evTool = parser(
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`,
+    );
+    assert.equal(evTool.length, 1);
+    assert.equal(evTool[0].isDone, true);
+    assert.equal(evTool[0].streamEnded, undefined);
+    const evDone = parser("data: [DONE]\n\n");
+    assert.equal(evDone.length, 1);
+    assert.equal(evDone[0].isDone, true);
+    assert.equal(evDone[0].streamEnded, true);
+
+    // 15. Verify scoped HMAC preview tokens for sandboxed iframe sibling file access
+    const previewTok = createPreviewToken({ conversationId: convId, workspaceRoot: realB }, 60_000);
+    const verifiedTok = verifyPreviewToken(previewTok);
+    assert.ok(verifiedTok);
+    assert.equal(verifiedTok.conversationId, convId);
+    assert.equal(verifiedTok.workspaceRoot, realB);
+    assert.equal(verifyPreviewToken(previewTok + "x"), null, "Tampered preview token must fail verification");
+    const expiredTok = createPreviewToken({ conversationId: convId }, -1000);
+    assert.equal(verifyPreviewToken(expiredTok), null, "Expired preview token must fail verification");
+
+    // 16. Verify xhigh reasoning effort passes through openAIAdapter
+    const xhighReq = await openAIAdapter.buildRequest({
+      backend: { id: "b1", name: "Test", baseUrl: "http://127.0.0.1:1234", prefix: "t", apiType: "openai", isEnabled: true, launchCommand: null, launchCwd: null },
+      modelId: "test-model",
+      messages: [{ role: "user", content: "hi" }],
+      extraParams: { reasoning_effort: "xhigh" },
+    });
+    assert.equal(JSON.parse(String(xhighReq.init.body)).reasoning_effort, "xhigh");
   });
 });

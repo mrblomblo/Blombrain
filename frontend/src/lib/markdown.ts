@@ -169,8 +169,65 @@ function formatCodeLines(highlightedHtml: string): string {
     .join("\n");
 }
 
+export function formatShortLanguageBadge(lang: string): string {
+  const normalized = (lang || "").trim().toLowerCase();
+  switch (normalized) {
+    case "javascript":
+    case "ecmascript":
+      return "js";
+    case "typescript":
+      return "ts";
+    case "python":
+    case "python3":
+      return "py";
+    case "markdown":
+    case "md":
+      return "md";
+    case "html":
+    case "htm":
+      return "html";
+    case "yaml":
+    case "yml":
+      return "yml";
+    case "rust":
+      return "rs";
+    case "golang":
+    case "go":
+      return "go";
+    case "bash":
+    case "shell":
+    case "zsh":
+    case "sh":
+      return "sh";
+    case "powershell":
+    case "pwsh":
+      return "ps1";
+    case "csharp":
+    case "c#":
+      return "c#";
+    case "cpp":
+    case "c++":
+      return "c++";
+    case "kotlin":
+      return "kt";
+    case "ruby":
+      return "rb";
+    case "graphql":
+      return "gql";
+    case "dockerfile":
+      return "dock";
+    case "plaintext":
+    case "text":
+    case "txt":
+      return "txt";
+    default:
+      return normalized.length > 6 ? normalized.slice(0, 6) : normalized || "txt";
+  }
+}
+
 function generateArtifactCardHtml(id: string, filename: string, title: string, lang: string): string {
   let cardTitle = title || filename;
+  const shortLang = formatShortLanguageBadge(lang);
   let iconSvg = `<svg class="w-4 h-4 text-accent" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>`;
 
   if (lang === "svg") {
@@ -179,31 +236,29 @@ function generateArtifactCardHtml(id: string, filename: string, title: string, l
     iconSvg = `<svg class="w-4 h-4 text-accent" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>`;
   }
 
-  return `<div class="artifact-card relative my-4 rounded-xl border border-line bg-bg-elevated p-3 sm:p-3.5 shadow-sm transition-all hover:border-accent group cursor-pointer flex flex-col gap-2.5" data-artifact-id="${id}" data-artifact-filename="${filename}" data-artifact-lang="${lang}" data-artifact-title="${cardTitle}">
-  <div class="flex items-center justify-between w-full gap-3">
-    <div class="flex items-center gap-3 min-w-0">
+  return `<div class="artifact-card @container relative my-4 rounded-xl border border-line bg-bg-elevated p-3 shadow-sm transition-all hover:border-accent group cursor-pointer flex flex-col gap-2.5" data-artifact-id="${id}" data-artifact-filename="${filename}" data-artifact-lang="${lang}" data-artifact-title="${cardTitle}">
+  <div class="flex items-center justify-between w-full gap-2.5">
+    <div class="flex items-center gap-2.5 min-w-0 flex-1">
       <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-accent/10 border border-accent/20">${iconSvg}</div>
-      <div class="min-w-0">
+      <div class="min-w-0 flex-1">
         <div class="text-sm font-semibold text-fg truncate">${cardTitle}</div>
-        <div class="hidden sm:flex text-xs text-fg-muted items-center gap-1.5 mt-0.5">
-          <span class="font-mono text-[11px] uppercase px-1.5 py-0.2 rounded bg-bg-inset border border-line">${lang}</span>
-          <span class="artifact-click-label">Click to view artifact in side panel</span>
-        </div>
-        <div class="flex sm:hidden text-xs text-fg-muted items-center gap-1.5 mt-0.5">
-          <span class="font-mono text-[11px] uppercase px-1.5 py-0.2 rounded bg-bg-inset border border-line">${lang}</span>
+        <div class="flex text-xs text-fg-muted items-center gap-1.5 mt-0.5 min-w-0">
+          <span class="shrink-0 whitespace-nowrap font-mono text-[10px] leading-tight uppercase px-1.5 py-0.5 rounded bg-bg-inset border border-line">${shortLang}</span>
+          <span class="artifact-click-label hidden @[440px]:inline truncate">Open in side panel</span>
         </div>
       </div>
     </div>
-    <button type="button" class="open-artifact-btn hidden sm:flex shrink-0 items-center gap-1.5 rounded-lg border border-accent/40 bg-accent/10 px-3 py-1.5 text-xs font-semibold text-accent transition-all hover:bg-accent hover:text-white shadow-xs">
-      <span class="btn-text">View Artifact</span>
-      <svg class="btn-icon w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" x2="21" y1="14" y2="3"/></svg>
+    <button type="button" class="open-artifact-btn hidden @[340px]:inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg border border-accent/40 bg-accent/10 px-2.5 @[480px]:px-3 py-1.5 text-xs font-semibold text-accent transition-all hover:bg-accent hover:text-white shadow-xs">
+      <span class="btn-text-full hidden @[480px]:inline">View Artifact</span>
+      <span class="btn-text-short @[480px]:hidden">View</span>
+      <svg class="btn-icon w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" x2="21" y1="14" y2="3"/></svg>
     </button>
   </div>
-  <div class="flex sm:hidden items-center justify-between w-full border-t border-line/50 pt-2.5 mt-0.5">
-    <span class="text-xs text-fg-muted artifact-mobile-click-label">Click to view artifact</span>
-    <button type="button" class="open-artifact-btn shrink-0 flex items-center gap-1.5 rounded-lg border border-accent/40 bg-accent/10 px-2.5 py-1 text-xs font-semibold text-accent transition-all hover:bg-accent hover:text-white shadow-xs">
-      <span class="btn-text">View Artifact</span>
-      <svg class="btn-icon w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" x2="21" y1="14" y2="3"/></svg>
+  <div class="flex @[340px]:hidden items-center justify-between gap-2 w-full border-t border-line/50 pt-2">
+    <span class="text-xs text-fg-muted truncate artifact-mobile-click-label">Open in side panel</span>
+    <button type="button" class="open-artifact-btn shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 rounded-lg border border-accent/40 bg-accent/10 px-2.5 py-1 text-xs font-semibold text-accent transition-all hover:bg-accent hover:text-white shadow-xs">
+      <span class="btn-text-short">View</span>
+      <svg class="btn-icon w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" x2="21" y1="14" y2="3"/></svg>
     </button>
   </div>
 </div>`;

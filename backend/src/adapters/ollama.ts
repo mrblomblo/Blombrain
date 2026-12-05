@@ -158,6 +158,7 @@ export const ollamaAdapter: ApiAdapter = {
             ...(isDone
               ? {
                 isDone: true,
+                streamEnded: true,
                 ...(parsed?.done_reason ? { doneReason: parsed.done_reason } : {}),
                 usage: {
                   promptTokens: parsed?.prompt_eval_count,

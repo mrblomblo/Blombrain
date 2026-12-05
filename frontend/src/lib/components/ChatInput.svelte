@@ -12,8 +12,11 @@
     Server,
     Clock,
     Pencil,
+    Brain,
+    Check,
+    ChevronUp,
   } from "@lucide/svelte";
-  import { fade } from "svelte/transition";
+  import { fade, fly } from "svelte/transition";
   import { chatStore } from "../stores/chat.svelte";
   import { artifactStore } from "../stores/artifact.svelte";
   import { settingsStore } from "../stores/settings.svelte";
@@ -47,6 +50,26 @@
   import PromptTemplatesModal from "./PromptTemplatesModal.svelte";
 
   let promptTemplatesModalOpen = $state(false);
+  let reasoningMenuOpen = $state(false);
+
+  const REASONING_CAPABLE_API_TYPES = new Set(["openai", "lmstudio", "ollama"]);
+  const REASONING_OPTIONS = [
+    { value: "", label: "Model Default", shortLabel: "" },
+    { value: "no", label: "Off", shortLabel: "Off" },
+    { value: "yes", label: "On", shortLabel: "On" },
+    { value: "low", label: "Low", shortLabel: "Low" },
+    { value: "medium", label: "Medium", shortLabel: "Med" },
+    { value: "high", label: "High", shortLabel: "High" },
+    { value: "xhigh", label: "Extra High", shortLabel: "XHigh" },
+  ] as const;
+
+  function formatReasoningLabel(val?: string | null): string {
+    if (!val) return "";
+    const lower = val.toLowerCase();
+    const found = REASONING_OPTIONS.find((o) => o.value === lower);
+    if (found) return found.label;
+    return val;
+  }
 
   let fileInput: HTMLInputElement | undefined = $state();
   let isUploading = $derived(chatStore.isUploadingDraft);
@@ -407,6 +430,33 @@
       ? modelsQuery.data.find((m) => m.id === chatStore.selectedModel)
       : undefined,
   );
+
+  let supportsOnFlyReasoning = $derived(
+    Boolean(
+      selectedModelInfo?.backendApiType &&
+        REASONING_CAPABLE_API_TYPES.has(selectedModelInfo.backendApiType),
+    ),
+  );
+
+  let activeReasoningOverride = $derived(
+    chatStore.conversationSamplingOverrides?.reasoningEffort ?? "",
+  );
+
+  let activeReasoningShortLabel = $derived.by(() => {
+    const val = (activeReasoningOverride || "").toLowerCase();
+    const found = REASONING_OPTIONS.find((o) => o.value === val);
+    return found?.shortLabel ?? "";
+  });
+
+  function selectReasoningEffort(val: string) {
+    reasoningMenuOpen = false;
+    chatStore.updateSessionOverrides({
+      samplingOverrides: {
+        ...chatStore.conversationSamplingOverrides,
+        reasoningEffort: val || null,
+      },
+    });
+  }
 
   let allowedAccepts = $derived.by(() => {
     const types: string[] = [
@@ -1187,8 +1237,8 @@
       />
 
       <!-- Bottom Action Bar Row -->
-      <div class="flex items-center justify-between pt-1.5">
-        <!-- Left Side Tools (Attachments, MCP/Skills, Voice Input) -->
+      <div class="flex items-center justify-between gap-2 pt-1.5">
+        <!-- Left Side Tools (Attachments, MCP/Skills, Prompt Templates) -->
         <div class="flex items-center gap-1">
           {#if allowedAccepts}
             <Button
@@ -1214,6 +1264,83 @@
           >
             <FileText size={15} />
           </Button>
+        </div>
+
+        <!-- Right Side Actions ([Reasoning], [Mic], [Queue / Send / Stop]) -->
+        <div class="flex items-center gap-1.5">
+          {#if supportsOnFlyReasoning}
+            <div class="relative">
+              <button
+                type="button"
+                onclick={() => (reasoningMenuOpen = !reasoningMenuOpen)}
+                aria-label="Reasoning effort"
+                aria-haspopup="listbox"
+                aria-expanded={reasoningMenuOpen}
+                title={activeReasoningOverride
+                  ? `Reasoning effort override: ${formatReasoningLabel(activeReasoningOverride)}`
+                  : selectedModelInfo?.reasoningEffort
+                    ? `Reasoning effort: Model default (${formatReasoningLabel(selectedModelInfo.reasoningEffort)})`
+                    : "Reasoning effort (model default)"}
+                class="flex h-8 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors cursor-pointer {activeReasoningOverride ||
+                reasoningMenuOpen
+                  ? 'border-accent bg-accent/10 text-accent'
+                  : 'border-line bg-bg-elevated text-fg-muted hover:text-fg hover:bg-bg-hover'}"
+              >
+                <Brain size={14} class="shrink-0" />
+                {#if activeReasoningShortLabel}
+                  <span class="font-mono text-[11px]">{activeReasoningShortLabel}</span>
+                {/if}
+                <ChevronUp
+                  size={12}
+                  class="shrink-0 opacity-70 transition-transform duration-150 {reasoningMenuOpen
+                    ? 'rotate-180'
+                    : ''}"
+                />
+              </button>
+
+              {#if reasoningMenuOpen}
+                <!-- svelte-ignore a11y_no_static_element_interactions -->
+                <!-- svelte-ignore a11y_click_events_have_key_events -->
+                <div
+                  class="fixed inset-0 z-40"
+                  onclick={() => (reasoningMenuOpen = false)}
+                ></div>
+                <div
+                  role="listbox"
+                  aria-label="Reasoning effort options"
+                  transition:fly={{ y: 6, duration: 140 }}
+                  class="absolute bottom-full right-0 mb-1.5 z-50 w-44 rounded-xl border border-line bg-bg-elevated p-1 shadow-2xl space-y-0.5 text-xs"
+                >
+                  <div class="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
+                    Reasoning Effort
+                  </div>
+                  {#each REASONING_OPTIONS as opt (opt.value)}
+                    {@const isSelected = activeReasoningOverride === opt.value}
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={isSelected}
+                      onclick={() => selectReasoningEffort(opt.value)}
+                      class="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors cursor-pointer {isSelected
+                        ? 'bg-accent/15 text-accent font-medium'
+                        : 'text-fg hover:bg-bg-hover'}"
+                    >
+                      <span class="truncate">
+                        {#if opt.value === "" && selectedModelInfo?.reasoningEffort}
+                          Default ({formatReasoningLabel(selectedModelInfo.reasoningEffort)})
+                        {:else}
+                          {opt.label}
+                        {/if}
+                      </span>
+                      {#if isSelected}
+                        <Check size={13} class="shrink-0 text-accent" />
+                      {/if}
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          {/if}
           <Button
             variant={isRecording ? "danger" : "default"}
             outline={!isRecording}
@@ -1235,10 +1362,6 @@
               <Mic size={15} />
             {/if}
           </Button>
-        </div>
-
-        <!-- Right Side Actions (Queue / Send / Stop) -->
-        <div class="flex items-center gap-2">
           {#if chatStore.activeEditingQueuedItem}
             {@const editingItem = chatStore.activeEditingQueuedItem}
             <Button

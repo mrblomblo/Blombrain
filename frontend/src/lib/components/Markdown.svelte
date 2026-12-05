@@ -447,9 +447,11 @@
       const isActive = isOpen && activeId === id;
 
       // Update button text and labels reactively
-      const btnTexts = card.querySelectorAll<HTMLElement>(".btn-text");
-      btnTexts.forEach((span) => {
+      card.querySelectorAll<HTMLElement>(".btn-text, .btn-text-full").forEach((span) => {
         span.textContent = isActive ? "Close Artifact" : "View Artifact";
+      });
+      card.querySelectorAll<HTMLElement>(".btn-text-short").forEach((span) => {
+        span.textContent = isActive ? "Close" : "View";
       });
 
       const clickLabel = card.querySelector<HTMLElement>(
@@ -457,8 +459,8 @@
       );
       if (clickLabel) {
         clickLabel.textContent = isActive
-          ? "Click to close artifact"
-          : "Click to view artifact in side panel";
+          ? "Close side panel"
+          : "Open in side panel";
       }
 
       const mobileClickLabel = card.querySelector<HTMLElement>(
@@ -466,8 +468,8 @@
       );
       if (mobileClickLabel) {
         mobileClickLabel.textContent = isActive
-          ? "Click to close artifact"
-          : "Click to view artifact";
+          ? "Close side panel"
+          : "Open in side panel";
       }
     });
   });
@@ -580,7 +582,14 @@
 
         // Open the panel with empty code, then immediately fetch the latest from the server
         artifactStore.openArtifact(
-          { id, filename, code: "", language: lang, title },
+          {
+            id,
+            filename,
+            conversationId: chatStore.activeConversationId ?? undefined,
+            code: "",
+            language: lang,
+            title,
+          },
           false,
         );
         artifactStore.refreshArtifactContent(id);

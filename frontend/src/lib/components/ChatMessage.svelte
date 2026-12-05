@@ -60,7 +60,10 @@
   let hasCodeBlock = $derived(
     !!(
       message.content &&
-      (message.content.includes("```") || message.content.includes("<pre>"))
+      (message.content.includes("```") ||
+        message.content.includes("<pre>") ||
+        message.content.includes("<artifact-card") ||
+        /\[(?:artifact|present):/i.test(message.content))
     ),
   );
 

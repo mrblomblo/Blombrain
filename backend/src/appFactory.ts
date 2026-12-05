@@ -23,6 +23,7 @@ import { backupRoutes } from "./routes/backup.js";
 import { speechRoutes } from "./routes/speech.js";
 import { promptTemplatesRoutes } from "./routes/promptTemplates.js";
 import { verifyUploadViewToken } from "./services/uploadTokens.js";
+import { verifyPreviewToken } from "./services/previewTokens.js";
 
 const LOCAL_ORIGIN_REGEX =
   /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$|^tauri:\/\/localhost$|^https?:\/\/tauri\.localhost$/i;
@@ -79,6 +80,9 @@ export async function createBlombrainApp(opts: AppServerOptions): Promise<Fastif
   const app = Fastify({
     logger: { level: opts.logLevel },
     trustProxy: opts.trustProxy,
+    routerOptions: {
+      maxParamLength: 2048,
+    },
   });
 
   const envCors = opts.corsOriginEnv?.trim();
@@ -90,9 +94,14 @@ export async function createBlombrainApp(opts: AppServerOptions): Promise<Fastif
     await app.register(cors, {
       delegator: (req, cb) => {
         const reqHost = req.headers.host?.trim().toLowerCase();
+        const isPreviewAssetReq = (req.raw.url ?? "").startsWith("/api/preview/");
         cb(null, {
-          credentials: true,
+          credentials: !isPreviewAssetReq,
           origin: (origin, originCb) => {
+            if (isPreviewAssetReq) {
+              originCb(null, true);
+              return;
+            }
             if (!origin || LOCAL_ORIGIN_REGEX.test(origin)) {
               originCb(null, true);
               return;
@@ -173,6 +182,19 @@ export async function createBlombrainApp(opts: AppServerOptions): Promise<Fastif
 
     if (!rawUrl.startsWith("/api")) return;
     if (rawUrl === "/api/health" || rawUrl.startsWith("/api/health?")) return;
+
+    // Scoped HMAC-signed preview tokens authorize read-only sibling asset access for sandboxed
+    // iframe previews (`origin: null`, no cookies) without exposing session auth or other routes.
+    if (rawUrl.startsWith("/api/preview/")) {
+      if (req.method === "OPTIONS") return;
+      const pathOnly = rawUrl.split("?")[0];
+      const match = pathOnly.match(/^\/api\/preview\/([^/]+)\//);
+      const previewToken = match ? decodeURIComponent(match[1]) : "";
+      if (previewToken && verifyPreviewToken(previewToken)) {
+        return;
+      }
+      return reply.code(401).send({ error: { message: "Invalid or expired preview token" } });
+    }
 
     if (launchSecret && !isUploadViewAuthorized) {
       const launchCookie = req.cookies?.blombrain_launch;
