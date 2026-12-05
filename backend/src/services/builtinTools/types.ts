@@ -7,6 +7,8 @@ export interface ToolVisibilityOptions {
 
 export interface BuiltInToolContext {
   conversationId?: string;
+  folderId?: string | null;
+  folderName?: string | null;
   callId?: string;
   activeSkillIds?: string[];
   activeSkills?: any[];

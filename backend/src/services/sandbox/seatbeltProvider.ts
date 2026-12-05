@@ -73,15 +73,22 @@ export class SeatbeltSandboxProvider implements SandboxProvider {
     workspaceRoot: string;
     readOnly: boolean;
     allowNetwork: boolean;
+    persistentTmpDir?: string;
     maskedRelPaths: string[];
   }) {
-    const sessionDir = fs.mkdtempSync(path.join(os.tmpdir(), "blombrain-sb-"));
-    const isolatedTmpDir = path.join(sessionDir, "tmp");
+    const isPersistent = Boolean(opts.persistentTmpDir);
+    const sessionDir = isPersistent
+      ? path.resolve(opts.persistentTmpDir!)
+      : fs.mkdtempSync(path.join(os.tmpdir(), "blombrain-sb-"));
+    const isolatedTmpDir = isPersistent ? sessionDir : path.join(sessionDir, "tmp");
     const isolatedHomeDir = path.join(sessionDir, "home");
-    fs.mkdirSync(isolatedTmpDir, { recursive: true });
-    fs.mkdirSync(isolatedHomeDir, { recursive: true });
+    fs.mkdirSync(isolatedTmpDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(isolatedHomeDir, { recursive: true, mode: 0o700 });
 
-    const profilePath = path.join(sessionDir, `policy-${crypto.randomBytes(4).toString("hex")}.sb`);
+    const profilePath = path.join(
+      os.tmpdir(),
+      `blombrain-policy-${crypto.randomBytes(6).toString("hex")}.sb`,
+    );
     const profile = buildSeatbeltProfile({
       workspaceRoot: opts.workspaceRoot,
       isolatedTmpDir: sessionDir,
@@ -93,8 +100,13 @@ export class SeatbeltSandboxProvider implements SandboxProvider {
 
     const cleanup = () => {
       try {
-        fs.rmSync(sessionDir, { recursive: true, force: true });
+        fs.rmSync(profilePath, { force: true });
       } catch { }
+      if (!isPersistent) {
+        try {
+          fs.rmSync(sessionDir, { recursive: true, force: true });
+        } catch { }
+      }
     };
 
     return { profilePath, isolatedTmpDir, isolatedHomeDir, cleanup };

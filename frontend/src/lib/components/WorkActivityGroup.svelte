@@ -1,0 +1,271 @@
+<script lang="ts">
+  import { ChevronRight, Loader2, ShieldAlert } from "@lucide/svelte";
+  import { slide } from "svelte/transition";
+  import type { MessageSegment } from "../utils/segmentParser";
+  import {
+    formatWorkDuration,
+    summarizeWorkItems,
+    extractLiveThinkingPreview,
+  } from "../utils/segmentParser";
+  import ThinkingBlock from "./ThinkingBlock.svelte";
+  import ToolTranscriptBlock from "./ToolTranscriptBlock.svelte";
+
+  interface Props {
+    items: MessageSegment[];
+    streaming?: boolean;
+    isRouting?: boolean;
+    fallbackDurationMs?: number | null;
+    isPrimaryGroup?: boolean;
+    isTrailing?: boolean;
+  }
+
+  const {
+    items,
+    streaming = false,
+    isRouting = false,
+    fallbackDurationMs = null,
+    isPrimaryGroup = false,
+    isTrailing = false,
+  }: Props = $props();
+
+  let userOverride = $state<boolean | null>(null);
+  let prevWorking: boolean | null = null;
+  let groupFirstActiveMs = $state<number | null>(null);
+  let groupLastActiveMs = $state<number | null>(null);
+  let nowTick = $state<number>(Date.now());
+
+  let pendingApprovals = $derived(
+    items.filter(
+      (item) => item.type === "tool" && item.execution?.status === "awaiting_approval",
+    ),
+  );
+
+  let activeItem = $derived.by(() => {
+    if (!streaming) return null;
+    for (let i = items.length - 1; i >= 0; i--) {
+      const it = items[i];
+      if (it.type === "tool" && it.execution) {
+        if (
+          it.execution.status === "awaiting_approval" ||
+          it.execution.status === "executing" ||
+          it.execution.status === "polling"
+        ) {
+          return it;
+        }
+      } else if (it.type === "think" && !it.isDone) {
+        return it;
+      } else if (it.type === "router" && isRouting) {
+        return it;
+      }
+    }
+    return null;
+  });
+
+  let isWorking = $derived(Boolean(activeItem) || (streaming && isTrailing));
+  let isOpen = $derived(userOverride !== null ? userOverride : isWorking);
+
+  $effect(() => {
+    const working = isWorking;
+    if (prevWorking !== null && working !== prevWorking) {
+      userOverride = null;
+    }
+    prevWorking = working;
+  });
+
+  $effect(() => {
+    if (isWorking) {
+      const now = Date.now();
+      if (groupFirstActiveMs === null) {
+        groupFirstActiveMs = now;
+      }
+      nowTick = now;
+      const timer = setInterval(() => {
+        nowTick = Date.now();
+      }, 1000);
+      return () => clearInterval(timer);
+    } else if (groupFirstActiveMs !== null) {
+      groupLastActiveMs = Date.now();
+    }
+  });
+
+  let workSummary = $derived(summarizeWorkItems(items));
+
+  let activeStepLabel = $derived.by(() => {
+    if (!activeItem) return isWorking ? "Thinking..." : "";
+    if (activeItem.type === "router") return "Selecting tools & skills...";
+    if (activeItem.type === "think") return "Thinking...";
+    if (activeItem.type === "tool" && activeItem.execution) {
+      const ex = activeItem.execution;
+      if (ex.status === "awaiting_approval") return "Waiting for approval";
+      const rawName = ex.toolName || "";
+      const name = rawName.includes("__") ? rawName.split("__").slice(1).join("__") : rawName;
+      if (name === "workspace_run") {
+        const cmd = (ex.commandPreview || (typeof ex.args?.command === "string" ? ex.args.command : "")).trim();
+        return cmd ? `Running ${cmd}` : "Running command...";
+      }
+      if (name === "workspace_read" && typeof ex.args?.path === "string") {
+        return `Reading ${ex.args.path}`;
+      }
+      if ((name === "workspace_edit" || name === "workspace_write") && typeof ex.args?.path === "string") {
+        return `${name === "workspace_edit" ? "Editing" : "Writing"} ${ex.args.path}`;
+      }
+      if (ex.message) return ex.message;
+      return `Running ${name}...`;
+    }
+    return "";
+  });
+
+  let displayDuration = $derived.by(() => {
+    let toolMsSum = 0;
+    let hasRecordedToolMs = false;
+    for (const it of items) {
+      if (it.type === "tool" && typeof it.execution?.durationMs === "number") {
+        toolMsSum += it.execution.durationMs;
+        hasRecordedToolMs = true;
+      }
+    }
+
+    const liveWallMs =
+      groupFirstActiveMs !== null
+        ? Math.max(0, (isWorking ? nowTick : (groupLastActiveMs ?? nowTick)) - groupFirstActiveMs)
+        : 0;
+
+    if (isWorking) {
+      const bestActiveMs = Math.max(liveWallMs, toolMsSum);
+      return bestActiveMs >= 1000 ? formatWorkDuration(bestActiveMs) : "";
+    }
+
+    // Never under-report below the sum of tool executions inside this group
+    const bestMeasuredMs = Math.max(liveWallMs, toolMsSum);
+    if (bestMeasuredMs > 0) {
+      // On reloaded single-group messages where liveWallMs === 0, include thinking overhead from turn stats
+      if (
+        liveWallMs === 0 &&
+        isPrimaryGroup &&
+        typeof fallbackDurationMs === "number" &&
+        fallbackDurationMs > bestMeasuredMs
+      ) {
+        return formatWorkDuration(fallbackDurationMs);
+      }
+      return formatWorkDuration(bestMeasuredMs);
+    }
+    if (isPrimaryGroup && typeof fallbackDurationMs === "number" && fallbackDurationMs > 0) {
+      return formatWorkDuration(fallbackDurationMs);
+    }
+    return hasRecordedToolMs ? "<1s" : "";
+  });
+
+  let headerTitle = $derived.by(() => {
+    if (isWorking) {
+      return displayDuration ? `Working (${displayDuration})` : "Working";
+    }
+    if (displayDuration) {
+      return `Worked for ${displayDuration}`;
+    }
+    return workSummary.toolCount > 0 ? "Worked" : workSummary.summary;
+  });
+
+  let headerSubtitle = $derived.by(() => {
+    if (isWorking) return activeStepLabel;
+    if (!displayDuration && workSummary.toolCount === 0) return "";
+    return workSummary.summary;
+  });
+
+  let activeThinkingPreview = $derived.by(() => {
+    if (!isWorking || isOpen) return "";
+    if (activeItem?.type === "think") {
+      return extractLiveThinkingPreview(activeItem.content);
+    }
+    return "";
+  });
+</script>
+
+<div class="my-1.5" data-work-activity-group>
+  <button
+    type="button"
+    onclick={() => (userOverride = !isOpen)}
+    aria-expanded={isOpen}
+    class="group/work flex w-full items-center gap-1.5 rounded-lg px-2 py-1 -mx-1 text-left text-xs text-fg-muted transition-colors hover:bg-bg-inset/70 hover:text-fg cursor-pointer"
+  >
+    {#if isWorking}
+      {#if pendingApprovals.length > 0}
+        <ShieldAlert size={13} class="shrink-0 text-warning animate-pulse" />
+      {:else}
+        <Loader2 size={13} class="shrink-0 animate-spin text-accent" />
+      {/if}
+    {/if}
+
+    <span class="shrink-0 font-medium {isWorking ? 'text-fg' : 'text-fg-muted group-hover/work:text-fg'}">
+      {headerTitle}
+    </span>
+
+    {#if activeThinkingPreview}
+      <span class="text-fg-subtle/60 shrink-0">·</span>
+      <span
+        data-live-thinking-preview
+        class="flex min-w-0 flex-1 justify-end overflow-hidden text-[11px] font-normal text-fg-subtle"
+        title={activeThinkingPreview}
+      >
+        <span class="mr-auto whitespace-nowrap">{activeThinkingPreview}</span>
+      </span>
+    {:else if headerSubtitle}
+      <span class="text-fg-subtle/60 shrink-0">·</span>
+      <span class="min-w-0 truncate text-[11px] text-fg-subtle" title={headerSubtitle}>
+        {headerSubtitle}
+      </span>
+    {/if}
+
+    {#if !isWorking && workSummary.errorCount > 0}
+      <span class="shrink-0 rounded bg-danger/10 border border-danger/25 px-1.5 py-0.2 text-[10px] font-medium text-danger">
+        {workSummary.errorCount} {workSummary.errorCount === 1 ? "error" : "errors"}
+      </span>
+    {/if}
+
+    <ChevronRight
+      size={13}
+      class="ml-auto shrink-0 text-fg-subtle transition-transform duration-200 {isOpen
+        ? 'rotate-90 text-fg'
+        : ''}"
+    />
+  </button>
+
+  <!-- Always surface pending approvals even while the activity group is collapsed -->
+  {#if !isOpen && pendingApprovals.length > 0}
+    <div class="mt-1 space-y-1.5" data-surfaced-approvals>
+      {#each pendingApprovals as approvalSeg (approvalSeg.id)}
+        {#if approvalSeg.execution}
+          <ToolTranscriptBlock execution={approvalSeg.execution} />
+        {/if}
+      {/each}
+    </div>
+  {/if}
+
+  {#if isOpen}
+    <div
+      transition:slide={{ duration: 180 }}
+      data-work-activity-panel
+      class="mt-1.5 ml-1.5 border-l-2 border-line/50 pl-3 py-0.5 space-y-1"
+    >
+      {#each items as item (item.id)}
+        {#if item.type === "router"}
+          <ThinkingBlock
+            isRouter={true}
+            status={isRouting ? "routing" : null}
+            routerOutput={item.content}
+            compact={true}
+          />
+        {:else if item.type === "think"}
+          <ThinkingBlock
+            thinkingContent={item.content}
+            thinkingDone={item.isDone}
+            streaming={streaming}
+            hasMainContent={true}
+            compact={true}
+          />
+        {:else if item.type === "tool" && item.execution}
+          <ToolTranscriptBlock execution={item.execution} />
+        {/if}
+      {/each}
+    </div>
+  {/if}
+</div>

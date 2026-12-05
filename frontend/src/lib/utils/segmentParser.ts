@@ -20,25 +20,134 @@ export const THINK_TAG_NAMES = ["think", "thought", "reason", "reasoning"];
 const OPEN_TAGS = THINK_TAG_NAMES.map((t) => `<${t}>`);
 const CLOSE_TAGS = THINK_TAG_NAMES.map((t) => `</${t}>`);
 
-/** Returns the position and byte-length of the earliest opening think tag at or after startPos, or null. */
-function findNextOpenTag(str: string, startPos: number): { pos: number; len: number } | null {
+/**
+ * Computes [start, end) ranges of CLOSED fenced code blocks and same-line inline code spans
+ * so literal think tags in markdown code are ignored.
+ * Skips structured transcript tags (<tool_execution>, <router_execution>, <context_notice>)
+ * completely so backticks inside tool outputs can never swallow subsequent <think> blocks.
+ */
+function computeCodeRanges(str: string): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  const structuredTags = [
+    ["<tool_execution>", "</tool_execution>"],
+    ["<router_execution>", "</router_execution>"],
+    ["<context_notice>", "</context_notice>"],
+  ] as const;
+
+  let i = 0;
+  const len = str.length;
+  while (i < len) {
+    if (str[i] === "<") {
+      let skipped = false;
+      for (const [open, close] of structuredTags) {
+        if (str.startsWith(open, i)) {
+          const endIdx = str.indexOf(close, i + open.length);
+          i = endIdx === -1 ? len : endIdx + close.length;
+          skipped = true;
+          break;
+        }
+      }
+      if (skipped) continue;
+    }
+
+    if (str[i] === "`") {
+      let ticks = 0;
+      while (i + ticks < len && str[i + ticks] === "`") ticks++;
+      const start = i;
+      if (ticks >= 3) {
+        // Only treat ``` at start of a line (optional leading spaces) as a fenced code block
+        let lineStart = start;
+        while (lineStart > 0 && str[lineStart - 1] !== "\n") lineStart--;
+        const isLineStart = str.slice(lineStart, start).trim() === "";
+        if (isLineStart) {
+          const fence = "`".repeat(ticks);
+          const closeFence = str.indexOf(fence, i + ticks);
+          if (closeFence !== -1) {
+            const nextTool = str.indexOf("<tool_execution>", i + ticks);
+            const nextRouter = str.indexOf("<router_execution>", i + ticks);
+            const crossesStructured =
+              (nextTool !== -1 && nextTool < closeFence) ||
+              (nextRouter !== -1 && nextRouter < closeFence);
+            if (!crossesStructured) {
+              ranges.push([start, closeFence + ticks]);
+              i = closeFence + ticks;
+              continue;
+            }
+          }
+        }
+        // Unclosed fence: never swallow the rest of the message
+        i += ticks;
+        continue;
+      } else {
+        // Inline code span (same line only, must be closed)
+        const lineEnd = str.indexOf("\n", i + ticks);
+        const searchLimit = lineEnd === -1 ? len : lineEnd;
+        const closeTick = str.indexOf("`".repeat(ticks), i + ticks);
+        if (closeTick !== -1 && closeTick < searchLimit) {
+          ranges.push([start, closeTick + ticks]);
+          i = closeTick + ticks;
+          continue;
+        }
+        i += ticks;
+        continue;
+      }
+    }
+    i++;
+  }
+  return ranges;
+}
+
+function isPosInsideRanges(pos: number, ranges: Array<[number, number]>): boolean {
+  for (const [s, e] of ranges) {
+    if (pos < s) return false;
+    if (pos >= s && pos < e) return true;
+  }
+  return false;
+}
+
+/** Returns the position and byte-length of the earliest opening think tag at or after startPos (outside code), or null. */
+function findNextOpenTag(
+  str: string,
+  startPos: number,
+  codeRanges: Array<[number, number]>,
+): { pos: number; len: number } | null {
   let earliest: { pos: number; len: number } | null = null;
   for (const open of OPEN_TAGS) {
-    const p = str.indexOf(open, startPos);
-    if (p !== -1 && (!earliest || p < earliest.pos)) {
-      earliest = { pos: p, len: open.length };
+    let searchFrom = startPos;
+    while (searchFrom < str.length) {
+      const p = str.indexOf(open, searchFrom);
+      if (p === -1) break;
+      if (!isPosInsideRanges(p, codeRanges)) {
+        if (!earliest || p < earliest.pos) {
+          earliest = { pos: p, len: open.length };
+        }
+        break;
+      }
+      searchFrom = p + open.length;
     }
   }
   return earliest;
 }
 
-/** Returns the position and byte-length of the earliest closing think tag at or after startPos, or null. */
-function findNextCloseTag(str: string, startPos: number): { pos: number; len: number } | null {
+/** Returns the position and byte-length of the earliest closing think tag at or after startPos (outside code), or null. */
+function findNextCloseTag(
+  str: string,
+  startPos: number,
+  codeRanges: Array<[number, number]>,
+): { pos: number; len: number } | null {
   let earliest: { pos: number; len: number } | null = null;
   for (const close of CLOSE_TAGS) {
-    const p = str.indexOf(close, startPos);
-    if (p !== -1 && (!earliest || p < earliest.pos)) {
-      earliest = { pos: p, len: close.length };
+    let searchFrom = startPos;
+    while (searchFrom < str.length) {
+      const p = str.indexOf(close, searchFrom);
+      if (p === -1) break;
+      if (!isPosInsideRanges(p, codeRanges)) {
+        if (!earliest || p < earliest.pos) {
+          earliest = { pos: p, len: close.length };
+        }
+        break;
+      }
+      searchFrom = p + close.length;
     }
   }
   return earliest;
@@ -59,6 +168,7 @@ export function parseMessageSegments(
 
   if (!fullRaw.trim() && (!activeToolExecutions || activeToolExecutions.length === 0)) return [];
 
+  const codeRanges = computeCodeRanges(fullRaw);
   const segments: MessageSegment[] = [];
   let pos = 0;
   let segIndex = 0;
@@ -73,11 +183,11 @@ export function parseMessageSegments(
 
   while (pos < fullRaw.length) {
     const nextRouter = fullRaw.indexOf(ROUTER_OPEN, pos);
-    const openThink = findNextOpenTag(fullRaw, pos);
+    const openThink = findNextOpenTag(fullRaw, pos, codeRanges);
     const nextThink = openThink ? openThink.pos : -1;
     const nextTool = fullRaw.indexOf(TOOL_OPEN, pos);
     const nextNotice = fullRaw.indexOf(NOTICE_OPEN, pos);
-    const closeThink = findNextCloseTag(fullRaw, pos);
+    const closeThink = findNextCloseTag(fullRaw, pos, codeRanges);
     const nextEndThink = closeThink ? closeThink.pos : -1;
     const endThinkLen = closeThink ? closeThink.len : 0;
 
@@ -123,10 +233,16 @@ export function parseMessageSegments(
       const priorText = fullRaw.slice(pos, firstTagPos).trim();
       if (priorText) {
         if (firstTagType === "endThink") {
-          // Orphan close tag: treat prior text as a completed think block
-          segments.push({ id: `think_${segIndex++}`, type: "think", content: priorText, isDone: true });
+          // Only treat an orphan </think> as a completed think block at the very start of
+          // a turn (when a chat template pre-filled <think>). After a think or tool block,
+          // an orphan </think> is a stray closing tag and must NOT swallow the response text.
+          if (lastParsedTagType === null || lastParsedTagType === "router") {
+            segments.push({ id: `think_${segIndex++}`, type: "think", content: priorText, isDone: true });
+            lastParsedTagType = "think";
+          } else {
+            segments.push({ id: `text_${segIndex++}`, type: "text", content: priorText });
+          }
           pos = firstTagPos + endThinkLen;
-          lastParsedTagType = "think";
           continue;
         } else {
           segments.push({ id: `text_${segIndex++}`, type: "text", content: priorText });
@@ -134,9 +250,12 @@ export function parseMessageSegments(
       } else if (firstTagType === "endThink") {
         // Empty orphan close tag: just advance past it
         pos = firstTagPos + endThinkLen;
-        lastParsedTagType = "think";
         continue;
       }
+    } else if (firstTagType === "endThink") {
+      // Stray closing tag immediately at pos: skip it
+      pos = firstTagPos + endThinkLen;
+      continue;
     }
 
     if (firstTagType === "router") {
@@ -157,7 +276,7 @@ export function parseMessageSegments(
     } else if (firstTagType === "think") {
       const openLen = openThink!.len;
       const contentStart = firstTagPos + openLen;
-      const closeInfo = findNextCloseTag(fullRaw, contentStart);
+      const closeInfo = findNextCloseTag(fullRaw, contentStart, codeRanges);
 
       if (!closeInfo) {
         // Unclosed streaming think block
@@ -255,6 +374,239 @@ export function parseMessageSegments(
   }
 
   return dedupedSegments;
+}
+
+export type DisplayItem =
+  | {
+      kind: "segment";
+      id: string;
+      segment: MessageSegment;
+    }
+  | {
+      kind: "work_group";
+      id: string;
+      items: MessageSegment[];
+      hasTools: boolean;
+      hasRouter: boolean;
+    };
+
+/**
+ * Groups consecutive agentic work segments (router, think, tool) into compact collapsible
+ * "Worked for [time]" blocks, while keeping standalone single thinking blocks un-nested
+ * and keeping prose text / context notices outside the collapsed dropdowns.
+ */
+export function groupMessageSegments(
+  segments: MessageSegment[],
+  opts?: { isRouting?: boolean; routerOutput?: string },
+): DisplayItem[] {
+  const input: MessageSegment[] = [];
+  const hasRouterSegment = segments.some((s) => s.type === "router");
+  if (opts?.isRouting && !hasRouterSegment) {
+    input.push({
+      id: "router_live",
+      type: "router",
+      content: opts.routerOutput ?? "",
+    });
+  }
+  input.push(...segments);
+
+  const result: DisplayItem[] = [];
+  let workRun: MessageSegment[] = [];
+  let groupIndex = 0;
+
+  const flushWorkRun = () => {
+    if (workRun.length === 0) return;
+    const hasTools = workRun.some((s) => s.type === "tool" && Boolean(s.execution));
+    const hasRouter = workRun.some((s) => s.type === "router");
+
+    // Single thinking block (no tools, no router) or standalone router while routing: render directly without double-nesting
+    if (workRun.length === 1 && (workRun[0].type === "think" || workRun[0].type === "router")) {
+      result.push({
+        kind: "segment",
+        id: workRun[0].id,
+        segment: workRun[0],
+      });
+    } else {
+      result.push({
+        kind: "work_group",
+        id: `work_group_${groupIndex++}`,
+        items: workRun,
+        hasTools,
+        hasRouter,
+      });
+    }
+    workRun = [];
+  };
+
+  for (const seg of input) {
+    const isWorkSeg =
+      seg.type === "router" ||
+      seg.type === "think" ||
+      (seg.type === "tool" && Boolean(seg.execution));
+    if (isWorkSeg) {
+      workRun.push(seg);
+    } else {
+      flushWorkRun();
+      result.push({
+        kind: "segment",
+        id: seg.id,
+        segment: seg,
+      });
+    }
+  }
+  flushWorkRun();
+
+  return result;
+}
+
+export function formatWorkDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  if (ms < 1000) return "<1s";
+  const totalSec = Math.round(ms / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins >= 10 || secs === 0) return `${mins}m`;
+  return `${mins}m ${secs}s`;
+}
+
+/**
+ * Extracts a clean single-line snippet of the currently generating (trailing) portion
+ * of an active thinking trace for collapsed "Thinking" / "Working" headers.
+ */
+export function extractLiveThinkingPreview(content?: string, maxChars = 220): string {
+  if (!content) return "";
+  const cleanedSource = content.replace(
+    /<artifact-card\s+[^>]*?filename="([^"]*)"[^>]*?>\s*<\/artifact-card>/gi,
+    "[artifact: $1]",
+  );
+  const rawLines = cleanedSource.split(/\r?\n/);
+
+  const normalizeLine = (line: string): string => {
+    const trimmed = line.trim();
+    if (!trimmed) return "";
+    // Skip markdown code fences and horizontal rules
+    if (/^`{3,}/.test(trimmed) || /^[-*_]{3,}$/.test(trimmed)) return "";
+    return trimmed
+      .replace(/^#{1,6}\s+/, "")
+      .replace(/^>\s*/, "")
+      .replace(/^[-*+]\s+/, "")
+      .replace(/^\d+\.\s+/, "")
+      .replace(/\*\*|__|`/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  };
+
+  let latest = "";
+  let prev = "";
+  for (let i = rawLines.length - 1; i >= 0; i--) {
+    const norm = normalizeLine(rawLines[i] ?? "");
+    if (!norm) continue;
+    if (!latest) {
+      latest = norm;
+      if (latest.length >= 28) break;
+    } else {
+      prev = norm;
+      break;
+    }
+  }
+
+  let combined = prev ? `${prev} ${latest}` : latest;
+  if (!combined) return "";
+
+  if (combined.length > maxChars) {
+    let slice = combined.slice(combined.length - maxChars);
+    const firstSpace = slice.indexOf(" ");
+    if (firstSpace > 0 && firstSpace < 24) {
+      slice = slice.slice(firstSpace + 1);
+    }
+    combined = `… ${slice.trimStart()}`;
+  }
+
+  return combined;
+}
+
+export function summarizeWorkItems(items: MessageSegment[]): {
+  summary: string;
+  errorCount: number;
+  toolCount: number;
+  thinkCount: number;
+} {
+  let commands = 0;
+  let reads = 0;
+  let searches = 0;
+  let edits = 0;
+  let artifacts = 0;
+  let otherTools = 0;
+  let errorCount = 0;
+  let toolCount = 0;
+  let thinkCount = 0;
+  let hasRouter = false;
+
+  for (const item of items) {
+    if (item.type === "router") {
+      hasRouter = true;
+      continue;
+    }
+    if (item.type === "think") {
+      thinkCount++;
+      continue;
+    }
+    if (item.type === "tool" && item.execution) {
+      toolCount++;
+      if (item.execution.status === "error") errorCount++;
+      const rawName = item.execution.toolName || "";
+      const name = rawName.includes("__") ? rawName.split("__").slice(1).join("__") : rawName;
+      if (name === "workspace_run" || name === "execute_skill_script") {
+        commands++;
+      } else if (name === "workspace_read" || name === "workspace_list") {
+        reads++;
+      } else if (name === "workspace_search") {
+        searches++;
+      } else if (
+        name === "workspace_edit" ||
+        name === "workspace_write" ||
+        name === "workspace_delete" ||
+        name === "workspace_rename"
+      ) {
+        edits++;
+      } else if (
+        name === "create_artifact" ||
+        name === "update_artifact" ||
+        name === "present_artifact"
+      ) {
+        artifacts++;
+      } else {
+        otherTools++;
+      }
+    }
+  }
+
+  const phrases: string[] = [];
+  if (commands > 0) phrases.push(`ran ${commands} ${commands === 1 ? "command" : "commands"}`);
+  if (reads > 0) phrases.push(`read ${reads} ${reads === 1 ? "file" : "files"}`);
+  if (searches > 0) phrases.push(`searched ${searches === 1 ? "workspace" : `${searches} times`}`);
+  if (edits > 0) phrases.push(`edited ${edits} ${edits === 1 ? "file" : "files"}`);
+  if (artifacts > 0) phrases.push(`updated ${artifacts} ${artifacts === 1 ? "artifact" : "artifacts"}`);
+  if (otherTools > 0) phrases.push(`used ${otherTools} ${otherTools === 1 ? "tool" : "tools"}`);
+
+  if (phrases.length === 0) {
+    if (hasRouter && thinkCount > 0) {
+      return { summary: "Selected tools & thought", errorCount, toolCount, thinkCount };
+    }
+    if (thinkCount > 1) {
+      return { summary: `${thinkCount} thought steps`, errorCount, toolCount, thinkCount };
+    }
+    return { summary: "Processed steps", errorCount, toolCount, thinkCount };
+  }
+
+  const joined = phrases.join(", ");
+  return {
+    summary: joined.charAt(0).toUpperCase() + joined.slice(1),
+    errorCount,
+    toolCount,
+    thinkCount,
+  };
 }
 
 /**

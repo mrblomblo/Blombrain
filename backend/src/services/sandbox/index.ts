@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
-import db from "../../db.js";
+import db, { DATA_DIR } from "../../db.js";
 import { BwrapSandboxProvider } from "./bwrapProvider.js";
 import { DockerSandboxProvider, sanitizeDockerImage } from "./dockerProvider.js";
 import { SeatbeltSandboxProvider } from "./seatbeltProvider.js";
@@ -43,6 +44,66 @@ let cachedDetection:
   | null = null;
 
 const DETECT_CACHE_TTL_MS = 30_000;
+
+export function sanitizeSandboxSessionKey(rawKey: string): string {
+  const cleaned = rawKey.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 96);
+  return cleaned || "default";
+}
+
+function getSandboxTmpBaseDir(): string {
+  return path.join(DATA_DIR, "sandbox-tmp");
+}
+
+/**
+ * Ensures a persistent, conversation-scoped directory to mount as `/tmp` (and `/tmp/home`)
+ * inside sandboxed `workspace_run` invocations so temporary files and package caches survive
+ * across consecutive commands within the same conversation while remaining isolated from the host.
+ */
+export function ensureConversationSandboxTmpDir(conversationId?: string | null): string | undefined {
+  if (!conversationId || !conversationId.trim()) return undefined;
+  const base = getSandboxTmpBaseDir();
+  const safeKey = sanitizeSandboxSessionKey(conversationId.trim());
+  const dir = path.join(base, safeKey);
+  fs.mkdirSync(path.join(dir, "home"), { recursive: true, mode: 0o700 });
+  return dir;
+}
+
+export function removeConversationSandboxTmpDir(conversationId?: string | null): void {
+  if (!conversationId || !conversationId.trim()) return;
+  const base = getSandboxTmpBaseDir();
+  const safeKey = sanitizeSandboxSessionKey(conversationId.trim());
+  const dir = path.join(base, safeKey);
+  try {
+    if (fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  } catch { }
+}
+
+export function pruneOrphanedSandboxTmpDirs(maxAgeMs: number = 14 * 24 * 60 * 60 * 1000): void {
+  const base = getSandboxTmpBaseDir();
+  if (!fs.existsSync(base)) return;
+  try {
+    const existingConvIds = new Set(
+      (db.prepare("SELECT id FROM conversations").all() as Array<{ id: string }>).map((r) =>
+        sanitizeSandboxSessionKey(r.id),
+      ),
+    );
+    const now = Date.now();
+    for (const entry of fs.readdirSync(base, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const fullPath = path.join(base, entry.name);
+      try {
+        const st = fs.statSync(fullPath);
+        const isOrphan = !existingConvIds.has(entry.name);
+        const isExpired = now - st.mtimeMs > maxAgeMs;
+        if (isOrphan || isExpired) {
+          fs.rmSync(fullPath, { recursive: true, force: true });
+        }
+      } catch { }
+    }
+  } catch { }
+}
 
 export function clearSandboxDetectionCache() {
   cachedDetection = null;

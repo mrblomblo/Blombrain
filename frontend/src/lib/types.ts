@@ -183,6 +183,26 @@ export interface ToolExecutionEvent {
   editableCommand?: boolean;
   liveOutput?: string;
   cwd?: string;
+  durationMs?: number;
+  suggestedPattern?: string;
+  suggestedMatchMode?: CommandMatchMode;
+  folderId?: string | null;
+  folderName?: string | null;
+}
+
+export type CommandApprovalScope = "global" | "folder" | "conversation";
+export type CommandMatchMode = "prefix" | "exact";
+
+export interface CommandApprovalRule {
+  id: string;
+  scope: CommandApprovalScope;
+  scopeId: string | null;
+  pattern: string;
+  matchMode: CommandMatchMode;
+  allowNetwork: boolean;
+  isEnabled: boolean;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface ChatMessage {

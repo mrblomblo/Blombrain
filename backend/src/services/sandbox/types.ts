@@ -35,6 +35,8 @@ export interface SandboxExecOptions {
   allowNetwork: boolean;
   timeoutSec: number;
   dockerImage?: string;
+  /** Optional host directory mounted at /tmp so temporary files and caches persist across runs in the same conversation. */
+  persistentTmpDir?: string;
   maskedRelPaths: string[];
   abortSignal?: AbortSignal;
   onOutput?: (chunk: SandboxOutputChunk) => void;
@@ -45,6 +47,7 @@ export interface SandboxInteractiveShellOptions {
   readOnly: boolean;
   allowNetwork: boolean;
   dockerImage?: string;
+  persistentTmpDir?: string;
   maskedRelPaths: string[];
 }
 

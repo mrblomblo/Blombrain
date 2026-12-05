@@ -89,7 +89,7 @@ const FIND_DANGEROUS_FLAGS = new Set([
 ]);
 
 const NETWORK_COMMAND_HINT_RX =
-  /(?:^|[|;&\s])(?:curl|wget|http|xh|fetch|git\s+(?:clone|fetch|pull|push|ls-remote)|npm\s+(?:i|install|ci|update|add|audit|outdated|publish)|pnpm\s+(?:i|install|add|update)|yarn\s+(?:install|add|upgrade)|pip3?\s+install|uv\s+(?:pip|sync|add)|cargo\s+(?:add|update|fetch|install)|go\s+(?:get|mod\s+download)|apt(?:-get)?\s+(?:update|install)|apk\s+add)\b/i;
+  /(?:^|[|;&\s])(?:curl|wget|http|xh|fetch|npx|pnpx|bunx|uvx|git\s+(?:clone|fetch|pull|push|ls-remote)|npm\s+(?:i|install|ci|update|add|audit|outdated|publish|exec)|pnpm\s+(?:i|install|add|update|dlx)|yarn\s+(?:install|add|upgrade|dlx)|pip3?\s+install|uv\s+(?:pip|sync|add)|cargo\s+(?:add|update|fetch|install)|go\s+(?:get|mod\s+download)|apt(?:-get)?\s+(?:update|install)|apk\s+add)\b/i;
 
 /**
  * Returns true if the command looks like it intends to access the network

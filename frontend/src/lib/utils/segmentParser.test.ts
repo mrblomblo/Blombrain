@@ -1,6 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseMessageSegments } from "./segmentParser.ts";
+import {
+  parseMessageSegments,
+  groupMessageSegments,
+  summarizeWorkItems,
+  formatWorkDuration,
+  extractLiveThinkingPreview,
+} from "./segmentParser.ts";
 import type { ToolExecutionEvent } from "../types.ts";
 
 test("renders active awaiting_approval workspace_write even if a prior round reused the same callId", () => {
@@ -47,4 +53,122 @@ test("does not duplicate a completed tool execution that is already present in r
   const toolSegs = segments.filter((s) => s.type === "tool");
   assert.equal(toolSegs.length, 1);
   assert.equal(toolSegs[0].execution?.callId, "call_unique_1");
+});
+
+test("does not swallow final response into Thought process on stray </think> after tool calls", () => {
+  const tool: ToolExecutionEvent = {
+    callId: "call_1",
+    toolName: "workspace_edit",
+    args: { path: "index.html" },
+    result: "Updated index.html",
+    status: "completed",
+  };
+  const raw = `<think>Planning the edit</think>\n<tool_execution>${JSON.stringify(tool)}</tool_execution>\nThe simulator is updated.\n</think>\n<artifact-card id="a1" filename="index.html" title="index.html" lang="html"></artifact-card>`;
+  const segments = parseMessageSegments(raw);
+
+  const thinkSegs = segments.filter((s) => s.type === "think");
+  const textSegs = segments.filter((s) => s.type === "text");
+  assert.equal(thinkSegs.length, 1);
+  assert.equal(thinkSegs[0].content, "Planning the edit");
+  assert.ok(textSegs.some((t) => t.content?.includes("The simulator is updated.")));
+});
+
+test("ignores <think> tags inside inline backticks and fenced code blocks", () => {
+  const raw =
+    "Here is how `<think>` and `</think>` work:\n```html\n<think>example</think>\n```\nDone.";
+  const segments = parseMessageSegments(raw);
+  assert.equal(segments.filter((s) => s.type === "think").length, 0);
+  assert.equal(segments.length, 1);
+  assert.equal(segments[0].type, "text");
+});
+
+test("groups contiguous work segments into work_group while preserving prose boundaries", () => {
+  const t1: ToolExecutionEvent = {
+    callId: "c1",
+    toolName: "workspace_run",
+    args: { command: "npm test" },
+    result: "ok",
+    status: "completed",
+  };
+  const t2: ToolExecutionEvent = {
+    callId: "c2",
+    toolName: "workspace_edit",
+    args: { path: "app.js" },
+    result: "edited",
+    status: "completed",
+  };
+  const raw =
+    `<router_execution>{"tools":["workspace_run"]}</router_execution>\n` +
+    `<think>Step 1</think>\n` +
+    `Let me run the tests first.\n` +
+    `<tool_execution>${JSON.stringify(t1)}</tool_execution>\n` +
+    `<think>Step 2</think>\n` +
+    `<tool_execution>${JSON.stringify(t2)}</tool_execution>\n` +
+    `All done!`;
+
+  const segments = parseMessageSegments(raw);
+  const grouped = groupMessageSegments(segments);
+
+  assert.equal(grouped.length, 4);
+  assert.equal(grouped[0].kind, "work_group"); // router + think 1
+  assert.equal(grouped[1].kind, "segment"); // "Let me run the tests first."
+  assert.equal(grouped[2].kind, "work_group"); // tool 1 + think 2 + tool 2
+  assert.equal(grouped[3].kind, "segment"); // "All done!"
+
+  if (grouped[2].kind === "work_group") {
+    const info = summarizeWorkItems(grouped[2].items);
+    assert.equal(info.summary, "Ran 1 command, edited 1 file");
+    assert.equal(info.toolCount, 2);
+  }
+  assert.equal(formatWorkDuration(500), "<1s");
+  assert.equal(formatWorkDuration(14200), "14s");
+  assert.equal(formatWorkDuration(185000), "3m 5s");
+});
+
+test("unclosed code fence inside <tool_execution> output never causes subsequent <think> to spill as text", () => {
+  const toolWithUnclosedFence: ToolExecutionEvent = {
+    callId: "call_fence_1",
+    toolName: "workspace_run",
+    args: { command: "npx -y modern-web-guidance@latest retrieve switch" },
+    result: "Here is truncated guide output:\n```css\ninput[type=checkbox] {\n  color: red;",
+    status: "completed",
+    durationMs: 69000,
+  };
+  const raw =
+    `<tool_execution>${JSON.stringify(toolWithUnclosedFence)}</tool_execution>\n` +
+    `<think>The retrieve "failed" (exit code 1), regarding \`expose-canvas-content-to-browser-features\`.</think>\n` +
+    `Final clean answer.`;
+
+  const segments = parseMessageSegments(raw);
+  assert.equal(segments.length, 3);
+  assert.equal(segments[0].type, "tool");
+  assert.equal(segments[1].type, "think");
+  assert.ok(segments[1].content?.includes('The retrieve "failed"'));
+  assert.equal(segments[2].type, "text");
+  assert.equal(segments[2].content, "Final clean answer.");
+});
+
+test("extractLiveThinkingPreview returns the latest streaming portion rather than the beginning", () => {
+  const trace = [
+    "First I thought about checking the database schema.",
+    "Then I checked the migration files.",
+    "- Now I am inspecting `workspace_run` in **WorkspacePopover.svelte** to fix scroll_top",
+  ].join("\n");
+  assert.equal(
+    extractLiveThinkingPreview(trace),
+    "Now I am inspecting workspace_run in WorkspacePopover.svelte to fix scroll_top",
+  );
+
+  // Combines previous line when the newest line only has a few words so far
+  assert.equal(
+    extractLiveThinkingPreview("Checking tool approval shortcuts.\nTesting"),
+    "Checking tool approval shortcuts. Testing",
+  );
+
+  // Keeps the tail when a single streaming paragraph exceeds maxChars
+  const longLine = "old prefix ".repeat(30) + "currently generating latest tokens here";
+  const preview = extractLiveThinkingPreview(longLine, 80);
+  assert.ok(preview.endsWith("currently generating latest tokens here"));
+  assert.ok(preview.startsWith("… "));
+  assert.equal(extractLiveThinkingPreview(""), "");
 });

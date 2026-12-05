@@ -8,6 +8,7 @@
   import { Paperclip, Check, Send as SendIcon, X, Info, Scissors, AlertTriangle } from "@lucide/svelte";
   import ThinkingBlock from "./ThinkingBlock.svelte";
   import ToolTranscriptBlock from "./ToolTranscriptBlock.svelte";
+  import WorkActivityGroup from "./WorkActivityGroup.svelte";
   import MessageTimestamp from "./MessageTimestamp.svelte";
   import BranchNavigator from "./BranchNavigator.svelte";
   import MessageActions from "./MessageActions.svelte";
@@ -17,6 +18,7 @@
   import type { AttachmentOut } from "../types";
   import {
     parseMessageSegments,
+    groupMessageSegments,
     getCleanVisibleText,
   } from "../utils/segmentParser";
 
@@ -57,6 +59,18 @@
     ),
   );
 
+  let displayItems = $derived(
+    groupMessageSegments(parsedSegments, {
+      isRouting: message.role === "assistant" && message.status === "routing",
+      routerOutput: message.routerOutput,
+    }),
+  );
+
+  let soleWorkGroupId = $derived.by(() => {
+    const groups = displayItems.filter((item) => item.kind === "work_group");
+    return groups.length === 1 ? groups[0].id : null;
+  });
+
   let hasCodeBlock = $derived(
     !!(
       message.content &&
@@ -75,17 +89,6 @@
           s.type === "think" ||
           (s.type === "tool" && !!s.execution),
       ),
-  );
-
-  let routerSegment = $derived(
-    parsedSegments.find((s) => s.type === "router"),
-  );
-  let showRouterBlock = $derived(
-    message.role === "assistant" &&
-      (message.status === "routing" || Boolean(routerSegment)),
-  );
-  let activeRouterOutput = $derived(
-    routerSegment?.content ?? message.routerOutput,
   );
 
   // Edit Mode state
@@ -599,41 +602,49 @@
           : 'bg-bg-elevated border border-line/60 text-fg rounded-tl-xs shadow-xs'}
           {hasCodeBlock ? 'w-full' : ''}"
       >
-        {#if showRouterBlock}
-          <ThinkingBlock
-            isRouter={true}
-            status={message.status}
-            routerOutput={activeRouterOutput}
-          />
-        {/if}
         {#if message.error}
           <p class="font-medium text-danger">{message.error}</p>
-        {:else if parsedSegments.length > 0}
-          {#each parsedSegments as seg (seg.id)}
-            {#if seg.type === "notice" && seg.content}
+        {:else if displayItems.length > 0}
+          {#each displayItems as item, itemIdx (item.id)}
+            {#if item.kind === "work_group"}
+              <WorkActivityGroup
+                items={item.items}
+                streaming={message.streaming}
+                isRouting={message.role === "assistant" && message.status === "routing"}
+                fallbackDurationMs={message.stats?.durationMs ?? null}
+                isPrimaryGroup={item.id === soleWorkGroupId}
+                isTrailing={itemIdx === displayItems.length - 1}
+              />
+            {:else if item.segment.type === "router"}
+              <ThinkingBlock
+                isRouter={true}
+                status={message.status}
+                routerOutput={item.segment.content ?? message.routerOutput}
+              />
+            {:else if item.segment.type === "notice" && item.segment.content}
               <div
-                class="mb-2 flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs select-none {seg.noticeKind === 'tools_pruned'
+                class="mb-2 flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs select-none {item.segment.noticeKind === 'tools_pruned'
                   ? 'border-warning/35 bg-warning/10 text-warning'
                   : 'border-line/70 bg-bg-inset/70 text-fg-muted'}"
               >
-                {#if seg.noticeKind === "tools_pruned"}
+                {#if item.segment.noticeKind === "tools_pruned"}
                   <AlertTriangle size={12} class="shrink-0" />
                 {:else}
                   <Scissors size={12} class="shrink-0" />
                 {/if}
-                <span>{seg.content}</span>
+                <span>{item.segment.content}</span>
               </div>
-            {:else if seg.type === "think"}
+            {:else if item.segment.type === "think"}
               <ThinkingBlock
-                thinkingContent={seg.content}
-                thinkingDone={seg.isDone}
+                thinkingContent={item.segment.content}
+                thinkingDone={item.segment.isDone}
                 streaming={message.streaming}
                 hasMainContent={true}
               />
-            {:else if seg.type === "tool" && seg.execution}
-              <ToolTranscriptBlock execution={seg.execution} />
-            {:else if seg.type === "text" && seg.content}
-              <Markdown content={seg.content} streaming={message.streaming} highlightTriggers={true} />
+            {:else if item.segment.type === "tool" && item.segment.execution}
+              <ToolTranscriptBlock execution={item.segment.execution} />
+            {:else if item.segment.type === "text" && item.segment.content}
+              <Markdown content={item.segment.content} streaming={message.streaming} highlightTriggers={true} />
             {/if}
           {/each}
         {:else if message.streaming && message.status !== "routing"}

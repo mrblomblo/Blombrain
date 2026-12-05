@@ -59,6 +59,10 @@ describe("sandbox classifier, providers, isolation, and terminalManager", () => 
 
     assert.equal(commandLooksNetworkBound("curl -s https://blomblo.com > out.txt"), true);
     assert.equal(commandLooksNetworkBound("npm install"), true);
+    assert.equal(
+      commandLooksNetworkBound('npx -y modern-web-guidance@latest search "range input accessibility"'),
+      true,
+    );
     assert.equal(commandLooksNetworkBound("echo hello > out.txt"), false);
   });
 
@@ -79,6 +83,16 @@ describe("sandbox classifier, providers, isolation, and terminalManager", () => 
     assert.ok(roOffline.args.includes("--unshare-net"));
     assert.ok(roOffline.args.includes("--unshare-pid"));
     assert.ok(roOffline.args.includes("--clearenv"));
+    assert.equal(
+      roOffline.args.includes("/run/systemd/resolve/io.systemd.Resolve"),
+      false,
+      "offline bwrap sandbox must not mount systemd-resolved socket",
+    );
+    assert.equal(
+      roOffline.args.some((a) => a.includes("ulimit -u")),
+      false,
+      "bwrap exec wrapper must not set host-wide RLIMIT_NPROC via ulimit -u",
+    );
     const roBindIdx = roOffline.args.indexOf("--ro-bind");
     assert.ok(roBindIdx >= 0);
     assert.ok(roOffline.args.includes("/dev/null"));

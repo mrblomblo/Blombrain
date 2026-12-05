@@ -17,6 +17,8 @@ const OPTIONAL_RO_ETC_PATHS = [
   "/etc/pki",
   "/etc/resolv.conf",
   "/etc/hosts",
+  "/etc/host.conf",
+  "/etc/gai.conf",
   "/etc/nsswitch.conf",
   "/etc/alternatives",
   "/etc/ld.so.cache",
@@ -76,6 +78,7 @@ function buildCommonBwrapArgs(opts: {
   relCwd: string;
   readOnly: boolean;
   allowNetwork: boolean;
+  persistentTmpDir?: string;
   maskedRelPaths: string[];
   interactive: boolean;
   unsharePid?: boolean;
@@ -87,16 +90,22 @@ function buildCommonBwrapArgs(opts: {
       ? path.posix.join("/workspace", opts.relCwd.replace(/\\/g, "/"))
       : "/workspace";
 
+  const tmpMountArgs: string[] = [];
+  if (opts.persistentTmpDir) {
+    const resolvedTmp = path.resolve(opts.persistentTmpDir);
+    fs.mkdirSync(path.join(resolvedTmp, "home"), { recursive: true, mode: 0o700 });
+    tmpMountArgs.push("--bind", resolvedTmp, "/tmp");
+  } else {
+    tmpMountArgs.push("--tmpfs", "/tmp", "--dir", "/tmp/home");
+  }
+
   const args: string[] = [
     ...buildOsRootfsArgs(),
     "--proc",
     "/proc",
     "--dev",
     "/dev",
-    "--tmpfs",
-    "/tmp",
-    "--dir",
-    "/tmp/home",
+    ...tmpMountArgs,
     ...(opts.unsharePid !== false ? ["--unshare-pid"] : []),
     "--unshare-ipc",
     "--unshare-uts",
@@ -106,6 +115,16 @@ function buildCommonBwrapArgs(opts: {
 
   if (!opts.allowNetwork) {
     args.push("--unshare-net");
+  } else {
+    // Allow glibc nss-resolve (used by systemd-resolved on Arch/Fedora/Ubuntu/etc.) to
+    // resolve DNS when network access is explicitly enabled, without mounting all of /run.
+    // Intentionally omitted when allowNetwork is false to prevent DNS exfiltration over IPC.
+    const resolveSocket = "/run/systemd/resolve/io.systemd.Resolve";
+    try {
+      if (fs.existsSync(resolveSocket)) {
+        args.push("--ro-bind", resolveSocket, resolveSocket);
+      }
+    } catch { }
   }
 
   // Mount workspace read-write or read-only at /workspace
@@ -217,14 +236,18 @@ export class BwrapSandboxProvider implements SandboxProvider {
       relCwd: opts.relCwd,
       readOnly: opts.readOnly,
       allowNetwork: opts.allowNetwork,
+      persistentTmpDir: opts.persistentTmpDir,
       maskedRelPaths: opts.maskedRelPaths,
       interactive: false,
     });
 
     // Apply defensive resource limits inside the sandbox before evaluating user command:
-    // -f 204800 (100 MB max file size), -n 512 (max open fds), -u 128 (max procs against fork bombs)
+    // -f 204800 (100 MB max file size), -n 1024 (max open fds), -t cpu time limit.
+    // Note: intentionally omit `ulimit -u` (RLIMIT_NPROC) because on Linux RLIMIT_NPROC is
+    // counted per-UID across the entire host session, so a low limit breaks fork()/threads
+    // whenever the user's desktop already has >128 processes/threads.
     const cpuLimit = Math.max(10, Math.min(opts.timeoutSec + 10, 600));
-    const shellWrapper = `ulimit -f 204800 2>/dev/null || true; ulimit -n 512 2>/dev/null || true; ulimit -u 128 2>/dev/null || true; ulimit -t ${cpuLimit} 2>/dev/null || true; eval "$1"`;
+    const shellWrapper = `ulimit -f 204800 2>/dev/null || true; ulimit -n 1024 2>/dev/null || true; ulimit -t ${cpuLimit} 2>/dev/null || true; eval "$1"`;
 
     const shellBin = fs.existsSync("/bin/bash") ? "/bin/bash" : "/bin/sh";
     return {
@@ -245,6 +268,7 @@ export class BwrapSandboxProvider implements SandboxProvider {
       relCwd: ".",
       readOnly: opts.readOnly,
       allowNetwork: opts.allowNetwork,
+      persistentTmpDir: opts.persistentTmpDir,
       maskedRelPaths: opts.maskedRelPaths,
       interactive: true,
       // Omit --new-session for interactive PTYs: bwrap's --new-session detaches the controlling

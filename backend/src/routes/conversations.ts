@@ -1,6 +1,10 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import fs from "node:fs";
 import path from "node:path";
+import {
+  removeConversationSandboxTmpDir,
+} from "../services/sandbox/index.js";
+import { deleteCommandRulesByScope } from "../services/commandAllowlist.js";
 import db, { DATA_DIR } from "../db.js";
 import { backendRegistry } from "../registry.js";
 import { getAdapter } from "../adapters/index.js";
@@ -1054,6 +1058,8 @@ export async function conversationsRoutes(app: FastifyInstance) {
     }
 
     removeConversationUploads(id);
+    removeConversationSandboxTmpDir(id);
+    deleteCommandRulesByScope("conversation", id);
     deleteConversation.run(id);
 
     return reply.code(204).send();
@@ -1077,6 +1083,8 @@ export async function conversationsRoutes(app: FastifyInstance) {
     if (action === "delete") {
       for (const id of ids) {
         removeConversationUploads(id);
+        removeConversationSandboxTmpDir(id);
+        deleteCommandRulesByScope("conversation", id);
         deleteConversation.run(id);
       }
       return { updated: ids.length };

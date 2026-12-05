@@ -2,12 +2,14 @@
   import { FolderOpen, Lock, LockOpen, ShieldAlert, X } from "@lucide/svelte";
   import Modal from "./ui/Modal.svelte";
   import Button from "./ui/Button.svelte";
+  import CommandRulesEditor from "./CommandRulesEditor.svelte";
   import { hasNativeWorkspacePicker, pickNativeWorkspaceDirectory } from "../api";
   import type { WorkspaceApprovalMode } from "../types";
 
   interface Props {
     isOpen: boolean;
     mode: "create" | "edit";
+    folderId?: string | null;
     name?: string;
     description?: string;
     workspacePath?: string;
@@ -28,6 +30,7 @@
   let {
     isOpen,
     mode,
+    folderId = null,
     name = $bindable(""),
     description = $bindable(""),
     workspacePath = $bindable(""),
@@ -215,6 +218,18 @@
         </div>
       {/if}
     </div>
+
+    {#if mode === "edit" && folderId}
+      <div class="rounded-xl border border-line bg-bg-inset/50 p-3">
+        <CommandRulesEditor
+          scope="folder"
+          scopeId={folderId}
+          title="Allowed Commands in This Folder"
+          description="Commands allowed for conversations inside this folder. Overrides global rules."
+          compact={true}
+        />
+      </div>
+    {/if}
 
     {#if error || pickerError}
       <div class="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger">

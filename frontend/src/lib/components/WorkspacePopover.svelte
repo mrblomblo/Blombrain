@@ -50,6 +50,7 @@
   let checkpoints = $state<WorkspaceCheckpointInfo[]>([]);
   let isLoadingCheckpoints = $state(false);
   let revertingId = $state<string | null>(null);
+  let checkpointsScrollEl = $state<HTMLDivElement | null>(null);
   let expandedDirs = $state<Record<string, boolean>>({});
   let isLoadingGitDiff = $state(false);
 
@@ -230,18 +231,25 @@
     return all.filter((f) => f.toLowerCase().includes(q)).slice(0, 200);
   });
 
-  async function refreshCheckpointsList() {
+  async function refreshCheckpointsList(opts?: { silent?: boolean }) {
     if (!chatStore.activeConversationId) {
       checkpoints = [];
       return;
     }
-    isLoadingCheckpoints = true;
+    const shouldShowLoading = !opts?.silent && checkpoints.length === 0;
+    if (shouldShowLoading) {
+      isLoadingCheckpoints = true;
+    }
     try {
       checkpoints = await fetchWorkspaceCheckpoints(chatStore.activeConversationId);
     } catch {
-      checkpoints = [];
+      if (!opts?.silent) {
+        checkpoints = [];
+      }
     } finally {
-      isLoadingCheckpoints = false;
+      if (shouldShowLoading) {
+        isLoadingCheckpoints = false;
+      }
     }
   }
 
@@ -372,11 +380,22 @@
 
   async function handleRevertCheckpoint(cp: WorkspaceCheckpointInfo) {
     if (cp.isReverted || revertingId) return;
+    const savedScrollTop = checkpointsScrollEl?.scrollTop ?? 0;
     revertingId = cp.id;
     errorMsg = null;
     try {
       await chatStore.revertCheckpoint(cp.id, cp.toolCallId);
-      await refreshCheckpointsList();
+      checkpoints = checkpoints.map((item) =>
+        item.id === cp.id ? { ...item, isReverted: true } : item,
+      );
+      await refreshCheckpointsList({ silent: true });
+      if (checkpointsScrollEl) {
+        requestAnimationFrame(() => {
+          if (checkpointsScrollEl) {
+            checkpointsScrollEl.scrollTop = savedScrollTop;
+          }
+        });
+      }
     } catch (err) {
       errorMsg = (err as Error).message || "Failed to revert checkpoint.";
     } finally {
@@ -861,8 +880,11 @@
         </div>
       {:else if activeTab === "checkpoints"}
         <!-- Edit Checkpoints & One-Click Undo -->
-        <div class="max-h-64 overflow-y-auto rounded-lg border border-line bg-bg-inset p-1.5 space-y-1">
-          {#if isLoadingCheckpoints}
+        <div
+          bind:this={checkpointsScrollEl}
+          class="max-h-64 overflow-y-auto rounded-lg border border-line bg-bg-inset p-1.5 space-y-1"
+        >
+          {#if isLoadingCheckpoints && checkpoints.length === 0}
             <div class="py-4 text-center text-[11px] text-fg-subtle">Loading checkpoints…</div>
           {:else if checkpoints.length === 0}
             <div class="py-4 text-center text-[11px] text-fg-subtle">
@@ -893,7 +915,7 @@
                     type="button"
                     onclick={() => handleRevertCheckpoint(cp)}
                     disabled={revertingId === cp.id}
-                    class="shrink-0 inline-flex items-center gap-1 rounded border border-line bg-bg-inset px-2 py-0.5 text-[10px] font-medium text-fg-muted hover:border-accent hover:text-fg transition-colors cursor-pointer disabled:opacity-40"
+                    class="shrink-0 inline-flex items-center gap-1 rounded border border-danger/40 bg-danger/10 px-2 py-0.5 text-[10px] font-medium text-danger hover:border-danger/70 hover:bg-danger/20 transition-colors cursor-pointer disabled:opacity-40"
                   >
                     <RotateCcw size={10} />
                     <span>{revertingId === cp.id ? "Reverting…" : "Revert"}</span>

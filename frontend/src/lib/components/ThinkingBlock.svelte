@@ -2,6 +2,7 @@
   import { ChevronRight, Brain, Toolbox } from "@lucide/svelte";
   import { slide } from "svelte/transition";
   import Markdown from "./Markdown.svelte";
+  import { extractLiveThinkingPreview } from "../utils/segmentParser";
 
   interface Props {
     thinkingContent?: string;
@@ -11,6 +12,7 @@
     status?: string | null;
     routerOutput?: string;
     isRouter?: boolean;
+    compact?: boolean;
   }
   const {
     thinkingContent,
@@ -20,6 +22,7 @@
     status = null,
     routerOutput,
     isRouter = false,
+    compact = false,
   }: Props = $props();
 
   let isOpen = $state(false);
@@ -38,6 +41,16 @@
       "[artifact: $1]",
     );
   });
+
+  let isActivelyThinking = $derived(
+    !isRouter && status !== "routing" && Boolean(streaming) && !thinkingDone,
+  );
+
+  let liveThinkingPreview = $derived(
+    !isOpen && isActivelyThinking
+      ? extractLiveThinkingPreview(displayThinkingContent)
+      : "",
+  );
 
   function extractBalancedJsonObjects(source: string): string[] {
     const candidates: string[] = [];
@@ -147,6 +160,9 @@
   });
 
   $effect(() => {
+    if (compact) {
+      return;
+    }
     if (status === "routing") {
       if (!userInteracted) isOpen = true;
       return;
@@ -178,7 +194,7 @@
     <button
       type="button"
       onclick={toggleOpen}
-      class="flex w-full items-center gap-1 text-fg-muted transition-colors hover:text-fg font-medium"
+      class="flex w-full items-center gap-1 text-fg-muted transition-colors hover:text-fg font-medium cursor-pointer"
     >
       <ChevronRight
         size={14}
@@ -186,23 +202,23 @@
           ? 'rotate-90'
           : ''}"
       />
-      <div class="flex items-center gap-1.5">
+      <div class="flex min-w-0 flex-1 items-center gap-1.5">
         {#if status === "routing" || isRouter}
           <Toolbox
             size={13}
-            class={status === "routing" || (streaming && !thinkingDone)
-              ? "animate-pulse text-accent"
-              : "text-fg-subtle"}
+            class="shrink-0 {status === 'routing' || (streaming && !thinkingDone)
+              ? 'animate-pulse text-accent'
+              : 'text-fg-subtle'}"
           />
         {:else}
           <Brain
             size={13}
-            class={status === "routing" || (streaming && !thinkingDone)
-              ? "animate-pulse text-accent"
-              : "text-fg-subtle"}
+            class="shrink-0 {status === 'routing' || (streaming && !thinkingDone)
+              ? 'animate-pulse text-accent'
+              : 'text-fg-subtle'}"
           />
         {/if}
-        <span>
+        <span class="shrink-0">
           {#if status === "routing"}
             Selecting tools & skills...
           {:else if isRouter}
@@ -214,6 +230,16 @@
               (interrupted){/if}
           {/if}
         </span>
+        {#if liveThinkingPreview}
+          <span class="text-fg-subtle/60 shrink-0">·</span>
+          <span
+            data-live-thinking-preview
+            class="flex min-w-0 flex-1 justify-end overflow-hidden text-[11px] font-normal text-fg-subtle"
+            title={liveThinkingPreview}
+          >
+            <span class="mr-auto whitespace-nowrap">{liveThinkingPreview}</span>
+          </span>
+        {/if}
       </div>
     </button>
 

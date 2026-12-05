@@ -599,7 +599,12 @@ export async function submitToolApproval(
   approved: boolean,
   conversationId?: string | null,
   approveAllInTurn = false,
-  options?: { allowNetwork?: boolean; editedCommand?: string },
+  options?: {
+    approvalScope?: "once" | "conversation" | "folder" | "global";
+    allowNetwork?: boolean;
+    editedCommand?: string;
+    rejectFeedback?: string;
+  },
 ): Promise<{ ok: boolean; resolved?: boolean }> {
   const res = await apiFetch("/api/chat/tool-approval", {
     method: "POST",
@@ -609,18 +614,77 @@ export async function submitToolApproval(
       approved,
       conversationId,
       approveAllInTurn,
+      ...(options?.approvalScope ? { approvalScope: options.approvalScope } : {}),
       ...(options?.allowNetwork !== undefined ? { allowNetwork: options.allowNetwork } : {}),
       ...(options?.editedCommand !== undefined ? { editedCommand: options.editedCommand } : {}),
+      ...(options?.rejectFeedback !== undefined ? { rejectFeedback: options.rejectFeedback } : {}),
     }),
   });
   return jsonOrThrow<{ ok: boolean; resolved?: boolean }>(res);
 }
+
+// ---------------------------------------------------------------------------
+// Command Approval Rules (global / per-folder / per-conversation)
+// ---------------------------------------------------------------------------
+export async function fetchCommandRules(
+  scope: import("./types").CommandApprovalScope,
+  scopeId?: string | null,
+): Promise<import("./types").CommandApprovalRule[]> {
+  const params = new URLSearchParams({ scope });
+  if (scopeId) params.set("scopeId", scopeId);
+  const res = await apiFetch(`/api/command-rules?${params.toString()}`);
+  const data = await jsonOrThrow<{ rules: import("./types").CommandApprovalRule[] }>(res);
+  return data.rules ?? [];
+}
+
+export async function createCommandRuleApi(input: {
+  scope: import("./types").CommandApprovalScope;
+  scopeId?: string | null;
+  pattern: string;
+  matchMode?: import("./types").CommandMatchMode;
+  allowNetwork?: boolean;
+  isEnabled?: boolean;
+}): Promise<import("./types").CommandApprovalRule> {
+  const res = await apiFetch("/api/command-rules", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  return jsonOrThrow<import("./types").CommandApprovalRule>(res);
+}
+
+export async function updateCommandRuleApi(
+  id: string,
+  patch: {
+    pattern?: string;
+    matchMode?: import("./types").CommandMatchMode;
+    allowNetwork?: boolean;
+    isEnabled?: boolean;
+  },
+): Promise<import("./types").CommandApprovalRule> {
+  const res = await apiFetch(`/api/command-rules/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  return jsonOrThrow<import("./types").CommandApprovalRule>(res);
+}
+
+export async function deleteCommandRuleApi(id: string): Promise<void> {
+  const res = await apiFetch(`/api/command-rules/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+  if (!res.ok && res.status !== 204) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err?.error?.message || `Failed to delete rule (${res.status})`);
+  }
+}
 export async function fetchPendingToolApprovals(
   conversationId?: string | null,
-): Promise<{ approvals: ToolExecutionEvent[] }> {
+): Promise<{ approvals: ToolExecutionEvent[]; toolStates?: ToolExecutionEvent[] }> {
   const qs = conversationId ? `?conversationId=${encodeURIComponent(conversationId)}` : "";
   const res = await apiFetch(`/api/chat/pending-approvals${qs}`);
-  return jsonOrThrow<{ approvals: ToolExecutionEvent[] }>(res);
+  return jsonOrThrow<{ approvals: ToolExecutionEvent[]; toolStates?: ToolExecutionEvent[] }>(res);
 }
 
 // ---------------------------------------------------------------------------
@@ -793,7 +857,7 @@ export interface StreamChatOptions {
   onContextTrimmed?: (evt: { droppedMessageCount: number; behavior: string }) => void;
   onContextOverflow?: (evt: { behavior: string; reason: string }) => void;
   onToolsPruned?: (evt: { prunedCount: number; remainingCount: number; droppedToolNames: string[] }) => void;
-  onArtifactCreated?: (evt: { artifactId: string; conversationId: string; filename: string; title: string; language: string }) => void;
+  onArtifactCreated?: (evt: { artifactId: string; conversationId: string; filename: string; title: string; language: string; openPanel?: boolean }) => void;
   onArtifactUpdated?: (evt: { artifactId: string; conversationId: string; filename: string; title: string; language: string }) => void;
   onScratchpadUpdated?: (evt: { conversationId: string; entries: ScratchpadEntryInfo[] }) => void;
   onDone: () => void;

@@ -5,6 +5,7 @@ import db, { DATA_DIR } from "../../../db.js";
 import type { BuiltInToolDefinition, BuiltInToolContext } from "../types.js";
 import type { ArtifactRow, AttachmentRow } from "../../../types.js";
 import { resolveSandboxedPath } from "./artifactUtils.js";
+import { resolveWorkspacePath, upsertWorkspaceFileArtifact } from "./workspaceUtils.js";
 import { extractDocumentTextAsync } from "../../documentExtractor.js";
 
 function getLanguageFromFilename(filename: string): string {
@@ -167,13 +168,14 @@ export const createArtifactToolDef: BuiltInToolDefinition = {
 export const presentArtifactToolDef: BuiltInToolDefinition = {
   name: "present_artifact",
   category: "artifact",
-  description: "Display an existing artifact as an inline card in the chat.",
+  description:
+    "Open and display an existing artifact or workspace file in the Artifact side panel and as an inline card in the chat.",
   parameters: {
     type: "object",
     properties: {
       filename: {
         type: "string",
-        description: "Filename of the artifact to present (e.g., 'index.html', 'chart.svg').",
+        description: "Filename or relative workspace path of the artifact to open and present (e.g., 'index.html', 'chart.svg').",
       },
     },
     required: ["filename"],
@@ -182,12 +184,29 @@ export const presentArtifactToolDef: BuiltInToolDefinition = {
     const convId = ctx.conversationId;
     if (!convId) return { content: "Error: conversationId missing.", isError: true };
 
-    const filename = String(args.filename || args.name || "").trim();
+    const filename = String(args.filename || args.name || args.path || "").trim();
     if (!filename) return { content: "Error: filename is required.", isError: true };
 
-    const row = db.prepare<[string, string], ArtifactRow>(
+    let row = db.prepare<[string, string], ArtifactRow>(
       "SELECT * FROM artifacts WHERE conversation_id = ? AND filename = ?"
     ).get(convId, filename);
+
+    // If not yet registered as a chat artifact, allow presenting an existing attached workspace file
+    if (!row && ctx.workspacePath) {
+      try {
+        const target = resolveWorkspacePath(ctx.workspacePath, filename);
+        if (fs.existsSync(target.realPath) && fs.statSync(target.realPath).isFile()) {
+          upsertWorkspaceFileArtifact({
+            conversationId: convId,
+            relPath: target.relPath,
+            absPath: target.realPath,
+          });
+          row = db.prepare<[string, string], ArtifactRow>(
+            "SELECT * FROM artifacts WHERE conversation_id = ? AND filename = ?"
+          ).get(convId, target.relPath);
+        }
+      } catch { }
+    }
 
     if (!row) return { content: `Error: '${filename}' not found.`, isError: true };
 
@@ -197,9 +216,10 @@ export const presentArtifactToolDef: BuiltInToolDefinition = {
       filename: row.filename,
       title: row.title,
       language: row.language,
+      openPanel: true,
     });
 
-    return { content: `Artifact '${filename}' presented in the chat UI.` };
+    return { content: `Artifact '${row.filename}' opened in the Artifact panel.` };
   },
 };
 

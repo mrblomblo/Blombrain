@@ -6,11 +6,17 @@ import {
   collectSensitiveWorkspaceFiles,
   commandLooksNetworkBound,
   diffWorkspaceSnapshots,
+  ensureConversationSandboxTmpDir,
   executeInSandbox,
   isClearlyReadOnlyOfflineCommand,
   resolveActiveSandbox,
   snapshotWorkspaceTextFiles,
 } from "../../sandbox/index.js";
+import {
+  deriveSuggestedRulePattern,
+  findMatchingCommandRule,
+  upsertCommandRule,
+} from "../../commandAllowlist.js";
 import {
   isLikelyBinaryBuffer,
   listWorkspaceEntries,
@@ -1096,20 +1102,35 @@ export const workspaceRunToolDef: BuiltInToolDefinition = {
       }
 
       const isReadOnlyAutoApproved = isClearlyReadOnlyOfflineCommand(originalCommand);
+      const matchedAllowRule = !isReadOnlyAutoApproved
+        ? findMatchingCommandRule(originalCommand, {
+            conversationId: ctx.conversationId,
+            folderId: ctx.folderId,
+          })
+        : null;
       let executedCommand = originalCommand;
       let commandEdited = false;
       let effectiveReadOnly = isReadOnlyAutoApproved ? true : !ctx.workspaceWriteEnabled;
-      const allowNetworkDefault = isReadOnlyAutoApproved ? false : Boolean(ctx.networkToolsEnabled);
+      const allowNetworkDefault = isReadOnlyAutoApproved
+        ? false
+        : matchedAllowRule
+          ? matchedAllowRule.allowNetwork
+          : Boolean(ctx.networkToolsEnabled);
       let effectiveAllowNetwork = allowNetworkDefault;
       const networkHint = !isReadOnlyAutoApproved && commandLooksNetworkBound(originalCommand);
 
-      if (!isReadOnlyAutoApproved && !ctx.autoApproveCommands) {
+      if (!isReadOnlyAutoApproved && !matchedAllowRule && !ctx.autoApproveCommands) {
+        const suggested = deriveSuggestedRulePattern(originalCommand);
         const resolution = await requestToolApprovalWithOptions({
           conversationId: ctx.conversationId,
+          folderId: ctx.folderId,
+          folderName: ctx.folderName,
           callId: ctx.callId,
           toolName: "workspace_run",
           args,
           commandPreview: originalCommand,
+          suggestedPattern: suggested.pattern,
+          suggestedMatchMode: suggested.matchMode,
           cwd: displayCwd,
           sandboxKind: resolvedSandbox.kind,
           sandboxReadOnly: effectiveReadOnly,
@@ -1125,8 +1146,12 @@ export const workspaceRunToolDef: BuiltInToolDefinition = {
         });
 
         if (resolution.decision !== "approved" && resolution.decision !== "approved_all_turn") {
+          const feedback = typeof resolution.rejectFeedback === "string" ? resolution.rejectFeedback.trim() : "";
+          const rejectContent = feedback
+            ? `User declined running command: ${originalCommand}\nUser instruction: ${feedback}\nFollow the user's instruction instead.`
+            : `User rejected running command: ${originalCommand}`;
           return {
-            content: `User rejected running command: ${originalCommand}`,
+            content: rejectContent,
             isError: true,
             commandPreview: originalCommand,
             sandboxKind: resolvedSandbox.kind,
@@ -1145,6 +1170,37 @@ export const workspaceRunToolDef: BuiltInToolDefinition = {
         }
         if (resolution.allowNetwork !== undefined) {
           effectiveAllowNetwork = Boolean(resolution.allowNetwork);
+        }
+
+        // Persist allowlist rule if user picked conversation, folder, or global always-allow
+        if (
+          resolution.approvalScope === "conversation" ||
+          resolution.approvalScope === "folder" ||
+          resolution.approvalScope === "global"
+        ) {
+          const scopeId =
+            resolution.approvalScope === "conversation"
+              ? (ctx.conversationId ?? null)
+              : resolution.approvalScope === "folder"
+                ? (ctx.folderId ?? null)
+                : null;
+          if (resolution.approvalScope === "global" || scopeId) {
+            const derived = deriveSuggestedRulePattern(executedCommand);
+            if (derived.pattern) {
+              try {
+                upsertCommandRule({
+                  scope: resolution.approvalScope,
+                  scopeId,
+                  pattern: derived.pattern,
+                  matchMode: derived.matchMode,
+                  allowNetwork: effectiveAllowNetwork,
+                  isEnabled: true,
+                });
+              } catch (ruleErr) {
+                console.error("[workspace_run] failed to persist command approval rule:", ruleErr);
+              }
+            }
+          }
         }
       }
 
@@ -1170,6 +1226,8 @@ export const workspaceRunToolDef: BuiltInToolDefinition = {
       let liveOutputBuf = "";
       let lastProgressAt = 0;
 
+      const persistentTmpDir = ensureConversationSandboxTmpDir(ctx.conversationId);
+
       const execRes = await executeInSandbox({
         command: executedCommand,
         workspaceRoot: ctx.workspacePath,
@@ -1177,6 +1235,7 @@ export const workspaceRunToolDef: BuiltInToolDefinition = {
         readOnly: effectiveReadOnly,
         allowNetwork: effectiveAllowNetwork,
         timeoutSec,
+        persistentTmpDir,
         maskedRelPaths,
         abortSignal: ctx.abortSignal,
         onOutput: (chunk) => {
@@ -1299,6 +1358,17 @@ export const workspaceRunToolDef: BuiltInToolDefinition = {
       }
       if (!execRes.stdout.trim() && !execRes.stderr.trim()) {
         parts.push("\n(no stdout/stderr output)");
+      }
+      if (
+        !effectiveAllowNetwork &&
+        execRes.exitCode !== 0 &&
+        /(?:EAI_AGAIN|ENOTFOUND|EAI_NONAME|Could not resolve host|Temporary failure in name resolution|Network is unreachable)/i.test(
+          `${execRes.stderr}\n${execRes.stdout}`,
+        )
+      ) {
+        parts.push(
+          '\n(Note: Sandbox network access was disabled for this command. The user can check "Allow network" on the approval prompt to grant network access.)',
+        );
       }
 
       return {

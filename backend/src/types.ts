@@ -298,7 +298,12 @@ export interface ToolExecutionEvent {
   reverted?: boolean;
   diffPreview?: string;
   commandPreview?: string;
+  suggestedPattern?: string;
+  suggestedMatchMode?: "prefix" | "exact";
+  folderId?: string | null;
+  folderName?: string | null;
   cwd?: string;
+  durationMs?: number;
 }
 
 export interface WorkspaceCheckpointRow {

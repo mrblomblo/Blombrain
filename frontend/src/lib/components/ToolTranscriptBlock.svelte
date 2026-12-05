@@ -13,10 +13,44 @@
     Terminal,
     Globe,
     Pencil,
+    CornerDownLeft,
   } from "@lucide/svelte";
   import { slide } from "svelte/transition";
   import { submitToolApproval } from "../api";
   import { chatStore } from "../stores/chat.svelte";
+
+  type CommandOptionKey = "once" | "conversation" | "folder" | "global" | "reject";
+
+  const SUBCOMMAND_CLIS = new Set([
+    "git", "npm", "pnpm", "yarn", "cargo", "go", "docker", "podman",
+    "kubectl", "pip", "pip3", "uv", "apt", "apt-get", "pacman", "brew", "bun", "deno",
+  ]);
+  const PACKAGE_RUNNER_CLIS = new Set(["npx", "pnpx", "bunx", "uvx"]);
+
+  function deriveClientSuggestedPattern(command: string): string {
+    const trimmed = command.trim();
+    if (!trimmed) return "";
+    if (/[\r\n\0;|&><`()]|\$\(/.test(trimmed)) return trimmed;
+    const tokens = trimmed.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? [];
+    if (tokens.length === 0) return trimmed;
+    const bin = tokens[0] ?? trimmed;
+    const baseBin = bin.split("/").pop()?.toLowerCase() ?? bin.toLowerCase();
+    if (PACKAGE_RUNNER_CLIS.has(baseBin)) {
+      const parts = [bin];
+      for (let i = 1; i < tokens.length && i <= 4; i++) {
+        const tok = tokens[i];
+        if (!tok) break;
+        parts.push(tok);
+        if (!tok.startsWith("-")) break;
+      }
+      return parts.join(" ");
+    }
+    const second = tokens[1];
+    if (SUBCOMMAND_CLIS.has(baseBin) && second && !second.startsWith("-")) {
+      return `${bin} ${second}`;
+    }
+    return bin;
+  }
 
   let { execution }: { execution: ToolExecutionEvent } = $props();
   let isExpanded = $state(false);
@@ -26,6 +60,10 @@
   let revertError = $state<string | null>(null);
   let editedCommandDraft = $state("");
   let allowNetworkChoice = $state(false);
+  let selectedCommandOption = $state<CommandOptionKey>("once");
+  let rejectFeedbackDraft = $state("");
+  let rejectFeedbackEl = $state<HTMLInputElement | null>(null);
+  let approvalCardEl = $state<HTMLDivElement | null>(null);
   let initializedApprovalCallId = $state<string | null>(null);
 
   $effect(() => {
@@ -33,10 +71,60 @@
       initializedApprovalCallId = execution.callId;
       editedCommandDraft = execution.commandPreview || "";
       allowNetworkChoice = Boolean(execution.allowNetworkDefault);
+      selectedCommandOption = "once";
+      rejectFeedbackDraft = "";
       approvalError = null;
     } else if (execution?.status !== "awaiting_approval" && initializedApprovalCallId === execution?.callId) {
       initializedApprovalCallId = null;
     }
+  });
+
+  $effect(() => {
+    if (selectedCommandOption === "reject" && rejectFeedbackEl) {
+      requestAnimationFrame(() => rejectFeedbackEl?.focus());
+    }
+  });
+
+  let livePatternPreview = $derived.by(() => {
+    if (execution?.editableCommand && editedCommandDraft.trim() !== (execution.commandPreview || "").trim()) {
+      return deriveClientSuggestedPattern(editedCommandDraft);
+    }
+    return execution?.suggestedPattern || deriveClientSuggestedPattern(editedCommandDraft || execution?.commandPreview || "");
+  });
+
+  let shortPatternLabel = $derived(
+    livePatternPreview.length > 48 ? `${livePatternPreview.slice(0, 45)}...` : livePatternPreview,
+  );
+
+  let commandApprovalOptions = $derived.by(() => {
+    const opts: Array<{ key: CommandOptionKey; label: string; sublabel?: string; showNetTag?: boolean }> = [
+      { key: "once", label: "Yes, allow this time" },
+      {
+        key: "conversation",
+        label: `Yes, and always allow '${shortPatternLabel}' in this conversation`,
+        showNetTag: true,
+      },
+    ];
+    if (execution?.folderId) {
+      opts.push({
+        key: "folder",
+        label: `Yes, and always allow '${shortPatternLabel}' in folder "${execution.folderName || "this folder"}"`,
+        showNetTag: true,
+      });
+    }
+    opts.push(
+      {
+        key: "global",
+        label: `Yes, and always allow '${shortPatternLabel}'`,
+        showNetTag: true,
+      },
+      {
+        key: "reject",
+        label: "No",
+        sublabel: "(tell the agent what to do instead)",
+      },
+    );
+    return opts;
   });
 
   let isCommandModified = $derived(
@@ -50,6 +138,124 @@
     if (!execution?.toolName) return "";
     const parts = execution.toolName.split("__");
     return parts.length > 1 ? parts.slice(1).join("__") : execution.toolName;
+  });
+
+  function shortBasename(rawPath: string): string {
+    const clean = rawPath.replace(/\\/g, "/").replace(/\/+$/, "");
+    if (!clean || clean === ".") return ".";
+    const segs = clean.split("/");
+    return segs.length > 2 ? `${segs[segs.length - 2]}/${segs[segs.length - 1]}` : clean;
+  }
+
+  let actionSummary = $derived.by((): { verb: string; detail: string; isCode?: boolean } => {
+    const name = displayName;
+    const args = execution?.args ?? {};
+    const active =
+      execution?.status === "executing" ||
+      execution?.status === "polling" ||
+      execution?.status === "awaiting_approval";
+
+    if (name === "workspace_run") {
+      const cmd = (execution?.commandPreview || (typeof args.command === "string" ? args.command : "")).trim();
+      return {
+        verb: execution?.status === "awaiting_approval" ? "Run" : active ? "Running" : "Ran",
+        detail: cmd || "command",
+        isCode: true,
+      };
+    }
+    if (name === "workspace_read") {
+      const p = typeof args.path === "string" ? shortBasename(args.path) : "";
+      return { verb: active ? "Reading" : "Read", detail: p || "file", isCode: true };
+    }
+    if (name === "workspace_edit") {
+      const p = typeof args.path === "string" ? shortBasename(args.path) : "";
+      return {
+        verb: execution?.status === "awaiting_approval" ? "Edit" : active ? "Editing" : "Edited",
+        detail: p || "file",
+        isCode: true,
+      };
+    }
+    if (name === "workspace_write") {
+      const p = typeof args.path === "string" ? shortBasename(args.path) : "";
+      return {
+        verb: execution?.status === "awaiting_approval" ? "Write" : active ? "Writing" : "Wrote",
+        detail: p || "file",
+        isCode: true,
+      };
+    }
+    if (name === "workspace_delete") {
+      const p = typeof args.path === "string" ? shortBasename(args.path) : "";
+      return {
+        verb: execution?.status === "awaiting_approval" ? "Delete" : active ? "Deleting" : "Deleted",
+        detail: p || "file",
+        isCode: true,
+      };
+    }
+    if (name === "workspace_rename") {
+      const from = typeof args.from_path === "string" ? shortBasename(args.from_path) : "";
+      const to = typeof args.to_path === "string" ? shortBasename(args.to_path) : "";
+      return {
+        verb: execution?.status === "awaiting_approval" ? "Rename" : active ? "Renaming" : "Renamed",
+        detail: from && to ? `${from} -> ${to}` : from || to || "file",
+        isCode: true,
+      };
+    }
+    if (name === "workspace_list") {
+      const p = typeof args.path === "string" && args.path.trim() && args.path.trim() !== "." ? shortBasename(args.path) : "workspace";
+      return { verb: active ? "Listing" : "Listed", detail: p, isCode: p !== "workspace" };
+    }
+    if (name === "workspace_search") {
+      const q = typeof args.query === "string" ? args.query : typeof args.pattern === "string" ? args.pattern : "";
+      return { verb: active ? "Searching" : "Searched", detail: q ? `"${q}"` : "workspace" };
+    }
+    if (name === "create_artifact" || name === "update_artifact" || name === "present_artifact") {
+      const fn = typeof args.filename === "string" ? args.filename : "";
+      const verb =
+        name === "create_artifact"
+          ? active ? "Creating" : "Created"
+          : name === "update_artifact"
+            ? active ? "Updating" : "Updated"
+            : active ? "Presenting" : "Presented";
+      return { verb, detail: fn || "artifact", isCode: Boolean(fn) };
+    }
+    if (name === "execute_skill_script") {
+      const sc = typeof args.script === "string" ? args.script : typeof args.script_name === "string" ? args.script_name : "";
+      return { verb: active ? "Running script" : "Ran script", detail: sc, isCode: Boolean(sc) };
+    }
+    if (name === "scratchpad_set" || name === "scratchpad_get") {
+      const k = typeof args.key === "string" ? args.key : "";
+      return { verb: name === "scratchpad_set" ? "Saved note" : "Read note", detail: k };
+    }
+    const hint =
+      typeof args.query === "string"
+        ? args.query
+        : typeof args.url === "string"
+          ? args.url
+          : typeof args.path === "string"
+            ? shortBasename(args.path)
+            : typeof args.filename === "string"
+              ? args.filename
+              : "";
+    return { verb: name, detail: hint };
+  });
+
+  let diffStats = $derived.by(() => {
+    if (!extractedDiffLines) return null;
+    let added = 0;
+    let removed = 0;
+    for (const line of extractedDiffLines) {
+      if (line.startsWith("+") && !line.startsWith("+++")) added++;
+      else if (line.startsWith("-") && !line.startsWith("---")) removed++;
+    }
+    if (added === 0 && removed === 0) return null;
+    return { added, removed };
+  });
+
+  let formattedToolDuration = $derived.by(() => {
+    const ms = execution?.durationMs;
+    if (typeof ms !== "number" || ms < 1000) return "";
+    const secs = ms / 1000;
+    return secs < 60 ? `${secs.toFixed(secs < 10 ? 1 : 0)}s` : `${Math.floor(secs / 60)}m ${Math.round(secs % 60)}s`;
   });
 
   let statusColorClass = $derived.by(() => {
@@ -80,7 +286,12 @@
     return res.replace(/\n```diff\n[\s\S]*?\n```$/, "").trim();
   });
 
-  async function handleApprovalDecision(approved: boolean, approveAllInTurn = false) {
+  async function handleApprovalDecision(
+    approved: boolean,
+    approveAllInTurn = false,
+    approvalScope: "once" | "conversation" | "folder" | "global" = "once",
+    rejectFeedback?: string,
+  ) {
     if (!execution?.callId || isSubmittingDecision) return;
     if (approved && execution.editableCommand && !editedCommandDraft.trim()) {
       approvalError = "Command cannot be empty.";
@@ -89,12 +300,23 @@
     isSubmittingDecision = true;
     approvalError = null;
     try {
-      const options: { allowNetwork?: boolean; editedCommand?: string } = {};
+      const options: {
+        approvalScope?: "once" | "conversation" | "folder" | "global";
+        allowNetwork?: boolean;
+        editedCommand?: string;
+        rejectFeedback?: string;
+      } = {};
       if (execution.commandPreview !== undefined) {
         options.allowNetwork = allowNetworkChoice;
+        if (approved) {
+          options.approvalScope = approvalScope;
+        }
       }
       if (approved && execution.editableCommand && editedCommandDraft.trim()) {
         options.editedCommand = editedCommandDraft.trim();
+      }
+      if (!approved && rejectFeedback && rejectFeedback.trim()) {
+        options.rejectFeedback = rejectFeedback.trim();
       }
       const res = await submitToolApproval(
         execution.callId,
@@ -104,7 +326,10 @@
         options,
       );
       if (res && res.resolved === false) {
-        approvalError = "Approval request expired or was already resolved.";
+        // Approval was already resolved or expired on the backend; dismiss the stale prompt immediately
+        chatStore.markToolApprovalSubmitted(execution.callId, approved, options);
+      } else {
+        chatStore.markToolApprovalSubmitted(execution.callId, approved, options);
       }
     } catch (err) {
       console.error("Failed to submit tool approval:", err);
@@ -113,6 +338,102 @@
       isSubmittingDecision = false;
     }
   }
+
+  function submitSelectedCommandOption() {
+    if (selectedCommandOption === "reject") {
+      void handleApprovalDecision(false, false, "once", rejectFeedbackDraft);
+    } else {
+      void handleApprovalDecision(true, false, selectedCommandOption);
+    }
+  }
+
+  function isEditableTarget(el: HTMLElement | null): boolean {
+    if (!el) return false;
+    const tag = el.tagName?.toLowerCase();
+    if (tag === "textarea" || tag === "select" || el.isContentEditable) return true;
+    if (tag === "input") {
+      const inputType = (el as HTMLInputElement).type?.toLowerCase();
+      return inputType !== "checkbox" && inputType !== "radio" && inputType !== "button";
+    }
+    return false;
+  }
+
+  function processCommandApprovalKeydown(e: KeyboardEvent, fromGlobal: boolean) {
+    if (execution?.status !== "awaiting_approval" || execution.commandPreview === undefined) return;
+    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+
+    const target = (e.target as HTMLElement | null) ?? (document.activeElement as HTMLElement | null);
+    if (isEditableTarget(target)) return;
+
+    const isInsideThisCard = Boolean(approvalCardEl && target && approvalCardEl.contains(target));
+
+    if (fromGlobal) {
+      if (isInsideThisCard) return;
+      if (document.querySelector('[role="dialog"]')) return;
+      if (target?.closest("[data-approval-card]")) return;
+      if (!approvalCardEl || approvalCardEl.offsetParent === null) return;
+      const firstCard = document.querySelector('[data-approval-card][data-command-approval="true"]');
+      if (firstCard !== approvalCardEl) return;
+    }
+
+    const opts = commandApprovalOptions;
+    if (/^[1-9]$/.test(e.key)) {
+      const num = Number(e.key);
+      if (num <= opts.length) {
+        if (e.repeat) return;
+        const targetOpt = opts[num - 1];
+        if (!targetOpt) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (selectedCommandOption === targetOpt.key && targetOpt.key !== "reject") {
+          submitSelectedCommandOption();
+        } else {
+          selectedCommandOption = targetOpt.key;
+        }
+        return;
+      }
+    }
+
+    const isNeutralFocus =
+      isInsideThisCard ||
+      target === document.body ||
+      target === document.documentElement;
+    if (!isNeutralFocus) return;
+
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      e.stopPropagation();
+      const idx = opts.findIndex((o) => o.key === selectedCommandOption);
+      const nextIdx =
+        e.key === "ArrowDown"
+          ? (idx + 1) % opts.length
+          : (idx - 1 + opts.length) % opts.length;
+      const nextOpt = opts[nextIdx];
+      if (nextOpt) selectedCommandOption = nextOpt.key;
+      return;
+    }
+
+    if (e.key === "Enter" && !e.shiftKey) {
+      const focusedButton = target?.closest("button");
+      if (focusedButton && !focusedButton.hasAttribute("data-approval-option")) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      submitSelectedCommandOption();
+    }
+  }
+
+  function handleCommandCardKeydown(e: KeyboardEvent) {
+    processCommandApprovalKeydown(e, false);
+  }
+
+  $effect(() => {
+    if (execution?.status !== "awaiting_approval" || execution.commandPreview === undefined) return;
+    const listener = (e: KeyboardEvent) => processCommandApprovalKeydown(e, true);
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
+  });
 
   async function handleRevert(e: MouseEvent) {
     e.stopPropagation();
@@ -152,7 +473,21 @@
               ? 'animate-pulse text-accent'
               : 'text-fg-subtle'}"
           />
-          <span class="truncate">{displayName}</span>
+          <span class="shrink-0 text-fg-muted">{actionSummary.verb}</span>
+          {#if actionSummary.detail}
+            <span
+              class="truncate {actionSummary.isCode ? 'font-mono text-[11px] text-fg' : 'text-fg-subtle'}"
+              title={actionSummary.detail}
+            >
+              {actionSummary.detail}
+            </span>
+          {/if}
+          {#if diffStats && execution.status !== "awaiting_approval"}
+            <span class="shrink-0 inline-flex items-center gap-1 font-mono text-[10px]">
+              <span class="text-success">+{diffStats.added}</span>
+              <span class="text-danger">-{diffStats.removed}</span>
+            </span>
+          {/if}
           {#if execution.commandEdited}
             <span
               class="shrink-0 inline-flex items-center gap-0.5 rounded bg-accent/15 border border-accent/30 px-1.5 py-0.2 text-[10px] font-medium text-accent"
@@ -174,8 +509,11 @@
         </div>
 
         <span
-          class="ml-auto shrink-0 flex items-center gap-1 text-[10px] uppercase tracking-wider text-fg-subtle"
+          class="ml-auto shrink-0 flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-fg-subtle"
         >
+          {#if formattedToolDuration && (execution.status === "completed" || execution.status === "error")}
+            <span class="hidden sm:inline font-mono lowercase text-fg-subtle/80">{formattedToolDuration}</span>
+          {/if}
           {#if execution.status === "completed"}
             <Check size={11} class="shrink-0 {statusColorClass}" />
             <span class="hidden sm:inline">Done</span>
@@ -211,7 +549,7 @@
             disabled={isReverting}
             title="Revert this workspace file change"
             aria-label="Revert workspace change"
-            class="ml-1.5 shrink-0 inline-flex items-center gap-1 rounded border border-line bg-bg-elevated px-1.5 py-0.5 text-[10px] font-medium text-fg-muted hover:border-accent hover:text-fg transition-colors cursor-pointer disabled:opacity-40"
+            class="ml-1.5 shrink-0 inline-flex items-center gap-1 rounded border border-danger/40 bg-danger/10 px-1.5 py-0.5 text-[10px] font-medium text-danger hover:border-danger/70 hover:bg-danger/20 transition-colors cursor-pointer disabled:opacity-40"
           >
             <RotateCcw size={10} />
             <span>{isReverting ? "Reverting..." : "Revert"}</span>
@@ -225,9 +563,13 @@
     {/if}
 
     {#if execution.status === "awaiting_approval"}
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
+        bind:this={approvalCardEl}
         transition:slide={{ duration: 180 }}
         data-approval-card={execution.callId}
+        data-command-approval={execution.commandPreview !== undefined ? "true" : undefined}
+        onkeydown={handleCommandCardKeydown}
         class="mt-2 ml-4 rounded-xl border {execution.sandboxKind === 'unsandboxed'
           ? 'border-danger/60'
           : 'border-warning/40'} bg-bg-elevated p-3 space-y-2.5 shadow-md"
@@ -235,10 +577,17 @@
         <!-- Header row: title + sandbox status badges -->
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-1.5 text-xs font-semibold text-fg min-w-0">
-            <ShieldAlert
-              size={14}
-              class="{execution.sandboxKind === 'unsandboxed' ? 'text-danger' : 'text-warning'} shrink-0"
-            />
+            {#if execution.commandPreview !== undefined}
+              <Terminal
+                size={14}
+                class="{execution.sandboxKind === 'unsandboxed' ? 'text-danger' : 'text-warning'} shrink-0"
+              />
+            {:else}
+              <ShieldAlert
+                size={14}
+                class="{execution.sandboxKind === 'unsandboxed' ? 'text-danger' : 'text-warning'} shrink-0"
+              />
+            {/if}
             <span class="truncate">{execution.message || `Approve ${displayName}?`}</span>
           </div>
           {#if execution.sandboxKind}
@@ -312,6 +661,121 @@
             {:else}
               <div class="text-fg break-all select-all">$ {execution.commandPreview}</div>
             {/if}
+
+            <!-- Allow network switch inside command preview -->
+            <div class="flex flex-wrap items-center gap-2 pt-1 border-t border-line/40 font-sans">
+              <label
+                class="inline-flex items-center gap-1.5 text-[11px] text-fg-muted hover:text-fg cursor-pointer select-none"
+              >
+                <span class="relative inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center">
+                  <input
+                    type="checkbox"
+                    bind:checked={allowNetworkChoice}
+                    aria-label="Allow network access for this command"
+                    class="peer sr-only"
+                  />
+                  <span
+                    class="flex h-3.5 w-3.5 items-center justify-center rounded-[4px] border transition-colors peer-focus-visible:ring-2 peer-focus-visible:ring-accent/50 {allowNetworkChoice
+                      ? 'border-accent bg-accent text-accent-fg'
+                      : 'border-line bg-bg text-transparent'}"
+                  >
+                    <Check size={10} strokeWidth={3} />
+                  </span>
+                </span>
+                <Globe size={12} class={allowNetworkChoice ? "text-accent" : "text-fg-subtle"} />
+                <span>Allow network</span>
+              </label>
+              {#if execution.networkHint && !allowNetworkChoice}
+                <span class="rounded bg-warning/15 border border-warning/30 px-1.5 py-0.2 text-[10px] text-warning">
+                  Looks network-bound
+                </span>
+              {/if}
+            </div>
+          </div>
+
+          <!-- Antigravity-style numbered approval options -->
+          <div class="flex flex-col gap-1" role="radiogroup" aria-label="Command approval options">
+            {#each commandApprovalOptions as opt, idx (opt.key)}
+              {@const isSelected = selectedCommandOption === opt.key}
+              <div class="flex flex-col gap-1">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={isSelected}
+                  data-approval-option={opt.key}
+                  onclick={() => (selectedCommandOption = opt.key)}
+                  class="flex w-full items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer {isSelected
+                    ? 'border-accent/50 bg-bg-hover/70 text-fg font-medium'
+                    : 'border-transparent bg-transparent text-fg-muted hover:bg-bg-inset/70 hover:text-fg'}"
+                >
+                  <span
+                    class="flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded border font-mono text-[10px] {isSelected
+                      ? 'border-accent/60 bg-accent/15 text-accent'
+                      : 'border-line/70 bg-bg-inset text-fg-subtle'}"
+                  >
+                    {idx + 1}
+                  </span>
+                  <span class="min-w-0 flex-1 truncate">
+                    {opt.label}
+                    {#if opt.sublabel}
+                      <span class="text-fg-subtle font-normal ml-1">{opt.sublabel}</span>
+                    {/if}
+                  </span>
+                  {#if opt.showNetTag}
+                    <span
+                      class="shrink-0 rounded px-1.5 py-0.2 font-mono text-[10px] {allowNetworkChoice
+                        ? 'bg-accent/15 text-accent'
+                        : 'bg-bg-inset text-fg-subtle'}"
+                    >
+                      {allowNetworkChoice ? "with network" : "offline"}
+                    </span>
+                  {/if}
+                </button>
+
+                {#if opt.key === "reject" && isSelected}
+                  <div class="pl-7 pr-1 pb-0.5">
+                    <input
+                      bind:this={rejectFeedbackEl}
+                      type="text"
+                      bind:value={rejectFeedbackDraft}
+                      placeholder="Tell the agent what to do instead (optional)..."
+                      aria-label="Tell the agent what to do instead"
+                      onkeydown={(e) => {
+                        if (e.key === "Enter" && !e.shiftKey) {
+                          e.preventDefault();
+                          submitSelectedCommandOption();
+                        }
+                      }}
+                      class="w-full rounded-md border border-accent/50 bg-bg px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-subtle focus:border-accent focus:outline-none"
+                    />
+                  </div>
+                {/if}
+              </div>
+            {/each}
+          </div>
+
+          <!-- Command action footer -->
+          <div
+            data-approval-actions
+            class="flex items-center justify-end gap-2 pt-1.5 border-t border-line/50"
+          >
+            <button
+              type="button"
+              onclick={() => handleApprovalDecision(false, false, "once")}
+              disabled={isSubmittingDecision}
+              class="rounded-lg px-2.5 py-1 text-xs font-medium text-fg-muted hover:bg-bg-inset hover:text-fg transition-colors cursor-pointer disabled:opacity-40"
+            >
+              Skip
+            </button>
+            <button
+              type="button"
+              onclick={submitSelectedCommandOption}
+              disabled={isSubmittingDecision || (selectedCommandOption !== "reject" && Boolean(execution.editableCommand) && !editedCommandDraft.trim())}
+              class="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1 text-xs font-semibold text-accent-fg hover:opacity-90 transition-opacity cursor-pointer disabled:opacity-40"
+            >
+              <span>Submit</span>
+              <CornerDownLeft size={12} />
+            </button>
           </div>
         {/if}
 
@@ -337,34 +801,12 @@
           </div>
         {/if}
 
-        <!-- Action bar positioned BELOW the diff/command container -->
-        <div
-          data-approval-actions
-          class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-line/50"
-        >
-          <div class="flex items-center gap-2 min-w-0">
-            {#if execution.commandPreview !== undefined}
-              <label
-                class="inline-flex items-center gap-1.5 text-[11px] text-fg-muted hover:text-fg cursor-pointer select-none"
-              >
-                <input
-                  type="checkbox"
-                  bind:checked={allowNetworkChoice}
-                  aria-label="Allow network access for this command"
-                  class="rounded border-line accent-accent cursor-pointer"
-                />
-                <Globe size={12} class={allowNetworkChoice ? "text-accent" : "text-fg-subtle"} />
-                <span>Allow network</span>
-              </label>
-              {#if execution.networkHint && !allowNetworkChoice}
-                <span class="rounded bg-warning/15 border border-warning/30 px-1.5 py-0.2 text-[10px] text-warning">
-                  Looks network-bound
-                </span>
-              {/if}
-            {/if}
-          </div>
-
-          <div class="flex items-center gap-1.5 shrink-0 ml-auto">
+        <!-- File-edit action bar -->
+        {#if execution.commandPreview === undefined}
+          <div
+            data-approval-actions
+            class="flex flex-wrap items-center justify-end gap-1.5 pt-1 border-t border-line/50"
+          >
             <button
               type="button"
               onclick={() => handleApprovalDecision(false, false)}
@@ -373,31 +815,25 @@
             >
               Reject
             </button>
-            {#if execution.commandPreview === undefined}
-              <button
-                type="button"
-                onclick={() => handleApprovalDecision(true, true)}
-                disabled={isSubmittingDecision}
-                title="Approve this edit and automatically approve remaining file edits in this turn"
-                class="rounded-lg border border-accent/40 bg-accent/10 px-2.5 py-1 text-xs font-medium text-accent hover:bg-accent/20 transition-colors cursor-pointer disabled:opacity-40"
-              >
-                Approve All (Turn)
-              </button>
-            {/if}
+            <button
+              type="button"
+              onclick={() => handleApprovalDecision(true, true)}
+              disabled={isSubmittingDecision}
+              title="Approve this edit and automatically approve remaining file edits in this turn"
+              class="rounded-lg border border-accent/40 bg-accent/10 px-2.5 py-1 text-xs font-medium text-accent hover:bg-accent/20 transition-colors cursor-pointer disabled:opacity-40"
+            >
+              Approve All (Turn)
+            </button>
             <button
               type="button"
               onclick={() => handleApprovalDecision(true, false)}
-              disabled={isSubmittingDecision || (Boolean(execution.editableCommand) && !editedCommandDraft.trim())}
+              disabled={isSubmittingDecision}
               class="rounded-lg bg-accent px-3 py-1 text-xs font-semibold text-accent-fg hover:opacity-90 transition-opacity cursor-pointer disabled:opacity-40"
             >
-              {execution.commandPreview !== undefined
-                ? isCommandModified
-                  ? "Run Edited Command"
-                  : "Approve & Run"
-                : "Approve"}
+              Approve
             </button>
           </div>
-        </div>
+        {/if}
       </div>
     {/if}
 

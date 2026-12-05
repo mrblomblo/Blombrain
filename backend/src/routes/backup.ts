@@ -105,6 +105,7 @@ export async function backupRoutes(app: FastifyInstance) {
 
       const folders = db.prepare("SELECT * FROM folders").all() as any[];
       const promptTemplates = db.prepare("SELECT * FROM prompt_templates").all() as any[];
+      const commandRules = db.prepare("SELECT * FROM command_approval_rules").all() as any[];
       const conversations = db.prepare("SELECT * FROM conversations").all() as any[];
       const messages = db.prepare("SELECT * FROM messages").all() as any[];
       const scratchpad = db.prepare("SELECT * FROM conversation_scratchpad").all() as any[];
@@ -156,6 +157,7 @@ export async function backupRoutes(app: FastifyInstance) {
           memories,
           folders,
           promptTemplates,
+          commandRules,
           conversations,
           messages,
           scratchpad,
@@ -531,6 +533,32 @@ export async function backupRoutes(app: FastifyInstance) {
                   pt.updated_at || Date.now()
                 );
                 counts.promptTemplates++;
+              } catch { }
+            }
+          }
+
+          // 6d. Command Approval Rules (restored disabled by default until reviewed by user)
+          if (Array.isArray(d.commandRules)) {
+            const stmt = db.prepare(
+              `INSERT OR IGNORE INTO command_approval_rules (
+                 id, scope, scope_id, pattern, match_mode, allow_network, is_enabled, created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`
+            );
+            for (const r of d.commandRules) {
+              if (!r.id || !r.pattern) continue;
+              const scope = r.scope === "global" || r.scope === "folder" || r.scope === "conversation" ? r.scope : null;
+              if (!scope) continue;
+              try {
+                stmt.run(
+                  r.id,
+                  scope,
+                  scope === "global" ? null : (r.scope_id ?? null),
+                  String(r.pattern).trim(),
+                  r.match_mode === "exact" ? "exact" : "prefix",
+                  r.allow_network ? 1 : 0,
+                  r.created_at || Date.now(),
+                  r.updated_at || Date.now()
+                );
               } catch { }
             }
           }

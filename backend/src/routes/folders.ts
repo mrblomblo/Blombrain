@@ -6,6 +6,7 @@ import {
   normalizeApprovalMode,
   validateWorkspaceDirectory,
 } from "../services/builtinTools/tools/workspaceUtils.js";
+import { deleteCommandRulesByScope } from "../services/commandAllowlist.js";
 
 function rowToFolder(row: FolderRow): FolderOut {
   return {
@@ -152,6 +153,7 @@ export async function foldersRoutes(app: FastifyInstance) {
     }
 
     db.prepare("UPDATE conversations SET folder_id = NULL, folder = NULL WHERE folder_id = ?").run(id);
+    deleteCommandRulesByScope("folder", id);
     db.prepare("DELETE FROM folders WHERE id = ?").run(id);
 
     return reply.code(204).send();

@@ -41,20 +41,22 @@ function sendJsonError(reply: FastifyReply, status: number, message: string) {
 const THINK_TAGS = ["think", "thought", "reason", "reasoning"];
 
 function closeUnclosedTags(content: string, tags: string[] = THINK_TAGS): string {
-  let newContent = content;
-  let totalOpen = 0;
-  let totalClose = 0;
-  for (const tag of tags) {
-    totalOpen += (newContent.match(new RegExp(`<${tag}>`, "gi")) || []).length;
-    totalClose += (newContent.match(new RegExp(`</${tag}>`, "gi")) || []).length;
+  if (!content) return content;
+  // Ignore tags inside structured transcript blocks, fenced code blocks, and inline code spans
+  const stripped = content
+    .replace(/<router_execution>[\s\S]*?<\/router_execution>/gi, "")
+    .replace(/<tool_execution>[\s\S]*?<\/tool_execution>/gi, "")
+    .replace(/<context_notice>[\s\S]*?<\/context_notice>/gi, "")
+    .replace(/```[\s\S]*?```/g, "")
+    .replace(/`[^`\n]*`/g, "");
+
+  const tagPattern = new RegExp(`<(\\/?)(?:${tags.join("|")})>`, "gi");
+  let inThink = false;
+  let match: RegExpExecArray | null;
+  while ((match = tagPattern.exec(stripped)) !== null) {
+    inThink = match[1] !== "/";
   }
-  if (totalOpen > totalClose) {
-    const diff = totalOpen - totalClose;
-    for (let i = 0; i < diff; i++) {
-      newContent += "\n</think>\n";
-    }
-  }
-  return newContent;
+  return inThink ? `${content}\n</think>\n` : content;
 }
 
 function isCompleteJson(text: string): boolean {
@@ -209,6 +211,48 @@ function extractTextToolCalls(
     return match;
   });
 
+  // 3. Match Qwen-style XML tool calls: <tool_call><function=name><parameter=k>v</parameter></function></tool_call>
+  const qwenXmlToolRegex = /<tool_call>\s*<function=([a-zA-Z0-9_-]+)>([\s\S]*?)<\/function>\s*<\/tool_call>/gi;
+  cleanContent = cleanContent.replace(qwenXmlToolRegex, (match: string, toolName: string, body: string) => {
+    try {
+      if (allowedToolNames && !allowedToolNames.has(toolName)) {
+        return match;
+      }
+      const args: Record<string, any> = {};
+      const paramRegex = /<parameter=([a-zA-Z0-9_-]+)>([\s\S]*?)<\/parameter>/gi;
+      let pMatch: RegExpExecArray | null;
+      while ((pMatch = paramRegex.exec(body)) !== null) {
+        const key = pMatch[1].trim();
+        const rawVal = pMatch[2].replace(/^\r?\n/, "").replace(/\r?\n$/, "");
+        const trimmed = rawVal.trim();
+        if (trimmed === "true") args[key] = true;
+        else if (trimmed === "false") args[key] = false;
+        else if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) args[key] = Number(trimmed);
+        else if (
+          (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+          (trimmed.startsWith("[") && trimmed.endsWith("]"))
+        ) {
+          try {
+            args[key] = JSON.parse(trimmed);
+          } catch {
+            args[key] = rawVal;
+          }
+        } else {
+          args[key] = rawVal;
+        }
+      }
+      toolCalls.push({
+        id: `fallback_qwen_xml_${Date.now()}_${toolCalls.length}`,
+        name: toolName,
+        arguments: args,
+      });
+      return "";
+    } catch (e) {
+      console.warn("[chat] Failed to parse Qwen XML tool_call tag:", e);
+    }
+    return match;
+  });
+
   // Restore protected code blocks
   codePlaceholders.forEach((block, idx) => {
     cleanContent = cleanContent.replace(`__CODE_BLOCK_${idx}__`, block);
@@ -227,6 +271,7 @@ export interface ActiveStream {
   attachmentIds?: string[];
   assistantContent: string;
   activeToolEvent?: Record<string, any> | null;
+  toolEvents: Map<string, Record<string, any>>;
   reasoningMode: "oob" | "inband" | null;
   thinkingStartMs: number;
   usageStats: any;
@@ -756,25 +801,43 @@ export async function chatRoutes(app: FastifyInstance) {
     const convId = typeof query.conversationId === "string" && query.conversationId.trim()
       ? query.conversationId.trim()
       : undefined;
-    return reply.send({ approvals: getPendingApprovals(convId) });
+    const stream = convId ? activeStreams.get(convId) : undefined;
+    const toolStates = stream ? Array.from(stream.toolEvents.values()) : [];
+    return reply.send({ approvals: getPendingApprovals(convId), toolStates });
   });
 
   app.post("/api/chat/tool-approval", async (req: FastifyRequest, reply: FastifyReply) => {
-    const { callId, approved, approveAllInTurn, allowNetwork, editedCommand } = (req.body ?? {}) as {
+    const {
+      callId,
+      approved,
+      approveAllInTurn,
+      approvalScope,
+      allowNetwork,
+      editedCommand,
+      rejectFeedback,
+    } = (req.body ?? {}) as {
       conversationId?: string;
       callId?: string;
       approved?: boolean;
       approveAllInTurn?: boolean;
+      approvalScope?: "once" | "conversation" | "folder" | "global";
       allowNetwork?: boolean;
       editedCommand?: string;
+      rejectFeedback?: string;
     };
     if (!callId || typeof callId !== "string") {
       return sendJsonError(reply, 400, "callId is required");
     }
     const decision = approveAllInTurn ? "approved_all_turn" : approved ? "approved" : "rejected";
+    const normalizedScope =
+      approvalScope === "conversation" || approvalScope === "folder" || approvalScope === "global"
+        ? approvalScope
+        : "once";
     const resolved = resolveToolApproval(callId, decision, {
+      approvalScope: normalizedScope,
       allowNetwork: typeof allowNetwork === "boolean" ? allowNetwork : undefined,
       editedCommand: typeof editedCommand === "string" ? editedCommand : undefined,
+      rejectFeedback: typeof rejectFeedback === "string" ? rejectFeedback : undefined,
     });
     return reply.send({ ok: true, resolved });
   });
@@ -821,7 +884,13 @@ export async function chatRoutes(app: FastifyInstance) {
         })}\n\n`);
       }
 
-      if (existingStream.activeToolEvent) {
+      if (existingStream.toolEvents.size > 0) {
+        for (const ev of existingStream.toolEvents.values()) {
+          if (ev.status === "awaiting_approval" || ev.status === "executing" || ev.status === "polling") {
+            reply.raw.write(`data: ${JSON.stringify(ev)}\n\n`);
+          }
+        }
+      } else if (existingStream.activeToolEvent) {
         reply.raw.write(`data: ${JSON.stringify(existingStream.activeToolEvent)}\n\n`);
       }
 
@@ -993,6 +1062,20 @@ export async function chatRoutes(app: FastifyInstance) {
     let streamRef: ActiveStream | null = null;
     let approvalKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
 
+    // 4KB SSE comment flush forces WebKitGTK/libsoup and reverse-proxy buffers to deliver
+    // small tool/approval state transitions immediately instead of holding them in flight.
+    const SSE_FLUSH_PADDING = `: ${" ".repeat(4096)}\n\n`;
+
+    function hasActiveToolInFlight(): boolean {
+      if (!streamRef || streamRef.isDone) return false;
+      for (const ev of streamRef.toolEvents.values()) {
+        if (ev.status === "awaiting_approval" || ev.status === "executing" || ev.status === "polling") {
+          return true;
+        }
+      }
+      return false;
+    }
+
     function stopApprovalKeepalive() {
       if (approvalKeepaliveTimer) {
         clearInterval(approvalKeepaliveTimer);
@@ -1001,9 +1084,9 @@ export async function chatRoutes(app: FastifyInstance) {
     }
 
     function startApprovalKeepalive() {
-      stopApprovalKeepalive();
+      if (approvalKeepaliveTimer) return;
       approvalKeepaliveTimer = setInterval(() => {
-        if (!streamRef || streamRef.isDone || streamRef.activeToolEvent?.status !== "awaiting_approval") {
+        if (!hasActiveToolInFlight()) {
           stopApprovalKeepalive();
           return;
         }
@@ -1014,31 +1097,44 @@ export async function chatRoutes(app: FastifyInstance) {
     }
 
     function broadcastChunk(sseChunk: string) {
-      let isApprovalEvent = false;
-      if (streamRef && sseChunk.includes('"tool_execution"')) {
+      let needsImmediateFlush = false;
+      if (streamRef && (sseChunk.includes('"tool_execution"') || sseChunk.includes('"tool_progress"'))) {
         try {
           const parsed = JSON.parse(sseChunk);
-          if (parsed?.type === "tool_execution") {
+          if (parsed?.type === "tool_execution" && parsed.callId) {
+            streamRef.toolEvents.set(parsed.callId, parsed);
+            needsImmediateFlush = true;
             if (parsed.status === "executing" || parsed.status === "awaiting_approval" || parsed.status === "polling") {
               streamRef.activeToolEvent = parsed;
-              if (parsed.status === "awaiting_approval") {
-                isApprovalEvent = true;
-              } else {
+              startApprovalKeepalive();
+            } else {
+              if (streamRef.activeToolEvent?.callId === parsed.callId) {
+                streamRef.activeToolEvent = null;
+              }
+              if (!hasActiveToolInFlight()) {
                 stopApprovalKeepalive();
               }
-            } else {
-              streamRef.activeToolEvent = null;
-              stopApprovalKeepalive();
             }
+          } else if (parsed?.type === "tool_progress" && parsed.callId) {
+            const prev = streamRef.toolEvents.get(parsed.callId);
+            if (prev && (prev.status === "executing" || prev.status === "polling")) {
+              streamRef.toolEvents.set(parsed.callId, {
+                ...prev,
+                message: parsed.message ?? prev.message,
+                liveOutput: parsed.liveOutput ?? prev.liveOutput,
+                progress: parsed.progress ?? prev.progress,
+                total: parsed.total ?? prev.total,
+              });
+            }
+            needsImmediateFlush = true;
           }
         } catch { }
       }
-      const line = isApprovalEvent ? `data: ${sseChunk}\n\n: flush\n\n` : `data: ${sseChunk}\n\n`;
+      const line = needsImmediateFlush
+        ? `data: ${sseChunk}\n\n${SSE_FLUSH_PADDING}`
+        : `data: ${sseChunk}\n\n`;
       for (const sub of subscribers) {
         if (!sub.raw.writableEnded) sub.raw.write(line);
-      }
-      if (isApprovalEvent) {
-        startApprovalKeepalive();
       }
     }
 
@@ -1169,6 +1265,7 @@ export async function chatRoutes(app: FastifyInstance) {
       attachmentIds,
       assistantContent,
       activeToolEvent: null,
+      toolEvents: new Map<string, Record<string, any>>(),
       reasoningMode: null,
       thinkingStartMs: 0,
       usageStats: undefined,
@@ -1441,7 +1538,7 @@ export async function chatRoutes(app: FastifyInstance) {
         `ARTIFACT & CHAT FILE TOOLS${effectiveWorkspace.path ? " (chat-only sandbox, separate from the read-only local project workspace)" : ""}:\n` +
         `- When generating HTML web pages, SVG graphics, scripts, or standalone markdown documents as chat artifacts, call \`create_artifact\` (once per artifact) instead of printing raw standalone HTML or SVG inside markdown code blocks unless explicitly requested.\n` +
         `- CRITICAL: In your visible text response, you MUST include \`[artifact: filename]\` where the newly created artifact card should appear (example: "Here is the chart:\\n[artifact: chart.svg]").\n` +
-        `- To re-display an existing artifact, call \`present_artifact\` and include \`[present: filename]\` in your reply (never call \`present_artifact\` if \`create_artifact\` was already called for it in the same turn).\n` +
+        `- To open and display an artifact in the side panel for the user, call \`present_artifact\` (creating or editing a file does not automatically open the panel).\n` +
         `- To inspect chat artifacts or user-uploaded attachments, use \`list_files\`, \`read_file\`, and \`find_in_file\`. To update an existing chat artifact, use \`edit_file\` (matching raw content only; NEVER include \`N | \` line-number prefixes from \`read_file\`) or \`write_file\`.`;
 
       appendSystemBlock(artifactGuidance);
@@ -1452,7 +1549,7 @@ export async function chatRoutes(app: FastifyInstance) {
         ? `READ-WRITE (${effectiveWorkspace.approvalMode === "ask" ? "user approval required per write/edit" : "automatic write/edit"}; you MUST use \`workspace_list\`, \`workspace_search\`, \`workspace_read\`, \`workspace_write\`, \`workspace_edit\`, \`workspace_delete\`, \`workspace_rename\`, and \`workspace_run\` for all project file operations)`
         : "READ-ONLY (you may inspect files using `workspace_list`, `workspace_search`, and `workspace_read`; local workspace file edits and writes are disabled)";
       const writeArtifactNote = effectiveWorkspace.writeEnabled
-        ? `\n- Files created or modified with \`workspace_write\` or \`workspace_edit\` are written directly to the local project directory AND automatically opened/previewed as live Artifacts in the UI. You may reference them inline with \`[artifact: relative/path]\`.`
+        ? `\n- Files created or modified with \`workspace_write\` or \`workspace_edit\` are written directly to the local project directory and registered as Artifacts (the side panel will not auto-open; call \`present_artifact\` when you want to open a file in the preview panel for the user). You may reference them inline with \`[artifact: relative/path]\`.`
         : "";
       appendSystemBlock(
         `ATTACHED PROJECT WORKSPACE:\n` +
@@ -1872,8 +1969,19 @@ export async function chatRoutes(app: FastifyInstance) {
     const { builtInToolRegistry: _registry } = await import("../services/builtinTools/index.js");
     let turnWriteApproved = false;
 
+    const convFolderRow = db
+      .prepare<[string], { id: string; name: string }>(
+        `SELECT f.id, f.name
+         FROM conversations c
+         JOIN folders f ON f.id = c.folder_id
+         WHERE c.id = ?`,
+      )
+      .get(conversationId);
+
     const builtInCtx = {
       conversationId,
+      folderId: convFolderRow?.id ?? null,
+      folderName: convFolderRow?.name ?? null,
       activeSkillIds: activeSkills.map((s) => s.id),
       activeSkills,
       abortSignal: abortController.signal,
@@ -2133,6 +2241,7 @@ export async function chatRoutes(app: FastifyInstance) {
           arguments: Record<string, any>;
           parseError?: string;
         }): Promise<ExecutedToolRecord> => {
+          const toolExecStartedAt = Date.now();
           const callId = tc.callId;
           const builtInTool = builtInToolRegistry.getTool(tc.name);
           const isBuiltInTool = !!builtInTool;
@@ -2267,6 +2376,7 @@ export async function chatRoutes(app: FastifyInstance) {
             ...(result.sandboxReadOnly !== undefined ? { sandboxReadOnly: result.sandboxReadOnly } : {}),
             ...(result.allowNetwork !== undefined ? { allowNetwork: result.allowNetwork } : {}),
             ...(result.cwd ? { cwd: result.cwd } : {}),
+            durationMs: Math.max(0, Date.now() - toolExecStartedAt),
             status,
           };
 
@@ -2323,7 +2433,9 @@ export async function chatRoutes(app: FastifyInstance) {
               argsBytes >= 1024 ? `${(argsBytes / 1024).toFixed(1)} KB` : `${argsBytes} B`;
             const detail = partialPath
               ? `Preparing ${partialPath} (${sizeLabel})...`
-              : `Preparing arguments (${sizeLabel})...`;
+              : argsBytes > 0
+                ? `Preparing arguments (${sizeLabel})...`
+                : "Preparing arguments...";
             broadcastChunk(JSON.stringify({
               type: "tool_execution",
               callId,
@@ -2339,7 +2451,25 @@ export async function chatRoutes(app: FastifyInstance) {
             const dedupKey = `${name}::${JSON.stringify(readyArgs)}`;
             if (earlySeenCallKeys.has(dedupKey)) return;
             earlySeenCallKeys.add(dedupKey);
+            const queuedBehindEarlier = earlyExecutedMap.size > 0;
             streamedCallMeta.set(id, { toolName: name, args: readyArgs });
+            if (queuedBehindEarlier) {
+              const queuedSummary =
+                typeof readyArgs?.command === "string" && readyArgs.command.trim()
+                  ? `Queued: ${readyArgs.command.trim().slice(0, 120)}`
+                  : typeof readyArgs?.path === "string" && readyArgs.path.trim()
+                    ? `Queued: ${readyArgs.path.trim()}`
+                    : "Queued (waiting for previous tool)...";
+              broadcastChunk(JSON.stringify({
+                type: "tool_execution",
+                callId: id,
+                toolName: name,
+                args: readyArgs,
+                cacheable: false,
+                message: queuedSummary,
+                status: "executing",
+              }));
+            }
             const execPromise = earlyExecChain.then(() =>
               executeSingleToolCall({
                 callId: id,

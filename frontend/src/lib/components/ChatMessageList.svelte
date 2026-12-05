@@ -15,6 +15,7 @@
     FolderOpen,
     Pencil,
     MessageSquare,
+    ShieldAlert,
   } from "@lucide/svelte";
   import FolderModal from "./FolderModal.svelte";
   import { getCleanVisibleText } from "../utils/segmentParser";
@@ -116,6 +117,11 @@
   );
 
   let activeMessages = $derived(chatStore.activePath);
+  let hasPendingApproval = $derived(
+    activeMessages.some((m) =>
+      m.toolExecutions?.some((t) => t.status === "awaiting_approval"),
+    ),
+  );
   let lastConversationId = $state<string | null>(null);
   let userHasScrolledUp = $state(false);
   let editingMessageIds = $state<Record<string, boolean>>({});
@@ -601,16 +607,26 @@
     >
       <button
         type="button"
+        data-jump-to-bottom
+        data-pending-approval={hasPendingApproval ? "true" : undefined}
         onclick={() => {
           userHasScrolledUp = false;
           scrollToBottom(false);
         }}
-        aria-label="Scroll to bottom"
-        title="Jump to latest message"
-        class="pointer-events-auto flex items-center gap-1.5 rounded-full border border-line bg-bg-elevated/95 px-3 py-1.5 text-xs font-medium text-fg shadow-md backdrop-blur-sm hover:border-accent hover:text-accent transition-all cursor-pointer"
+        aria-label={hasPendingApproval ? "Jump to pending approval" : "Scroll to bottom"}
+        title={hasPendingApproval ? "Jump to pending approval prompt" : "Jump to latest message"}
+        class="pointer-events-auto flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium shadow-md backdrop-blur-sm transition-all cursor-pointer {hasPendingApproval
+          ? 'border-warning/60 bg-bg-elevated/95 text-warning hover:border-warning hover:bg-warning/10'
+          : 'border-line bg-bg-elevated/95 text-fg hover:border-accent hover:text-accent'}"
       >
-        <ArrowDown size={13} />
-        <span>Jump to bottom</span>
+        {#if hasPendingApproval}
+          <ShieldAlert size={13} class="shrink-0 animate-pulse" />
+          <span>Waiting for approval</span>
+          <ArrowDown size={13} class="shrink-0" />
+        {:else}
+          <ArrowDown size={13} />
+          <span>Jump to bottom</span>
+        {/if}
       </button>
     </div>
   {/if}
@@ -619,6 +635,7 @@
 <FolderModal
   isOpen={editingFolderOpen}
   mode="edit"
+  folderId={activeFolder?.id ?? null}
   bind:name={editingFolderName}
   bind:description={editingFolderDesc}
   bind:workspacePath={editingFolderWorkspacePath}

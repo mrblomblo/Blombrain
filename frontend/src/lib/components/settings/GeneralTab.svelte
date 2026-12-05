@@ -21,6 +21,7 @@ import { createQuery, useQueryClient } from "@tanstack/svelte-query";
   import { confirmStore } from "../../stores/confirmStore.svelte";
   import { copyToClipboard } from "../../utils/clipboard";
   import Dropdown, { type DropdownOption } from "../ui/Dropdown.svelte";
+  import CommandRulesEditor from "../CommandRulesEditor.svelte";
   import ModelDropdown from "../ui/ModelDropdown.svelte";
   import ToggleSwitch from "../ui/ToggleSwitch.svelte";
   import Button from "../ui/Button.svelte";
@@ -646,6 +647,14 @@ import { createQuery, useQueryClient } from "@tanstack/svelte-query";
         label="Allow unsandboxed fallback"
       />
     </div>
+
+    <div class="h-px bg-line/60"></div>
+
+    <CommandRulesEditor
+      scope="global"
+      title="Always-Allowed Commands"
+      description="Global rules for workspace terminal commands. Matching commands run automatically using each rule's remembered network setting."
+    />
   </div>
 
   <!-- Web Browser Access Section -->

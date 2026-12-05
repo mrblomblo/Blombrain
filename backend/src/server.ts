@@ -9,6 +9,7 @@ import { speechResourceManager } from "./services/speech.js";
 import { backendProcessManager } from "./services/backendProcesses.js";
 import { webServerManager } from "./services/webServer.js";
 import { terminalManager } from "./services/terminalManager.js";
+import { pruneOrphanedSandboxTmpDirs } from "./services/sandbox/index.js";
 
 // --- Configuration (env-overridable; sane defaults for local dev) ---------
 
@@ -53,6 +54,7 @@ async function main() {
 
   await tryLoadSqliteVec();
   initModelSync();
+  pruneOrphanedSandboxTmpDirs();
 
   if (existsSync(FRONTEND_DIST)) {
     app.log.info(`Serving built frontend from ${FRONTEND_DIST}`);

@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import type {
   SandboxExecOptions,
@@ -25,6 +26,7 @@ function buildCommonDockerArgs(opts: {
   readOnly: boolean;
   allowNetwork: boolean;
   dockerImage?: string;
+  persistentTmpDir?: string;
   maskedRelPaths: string[];
   interactive: boolean;
 }): string[] {
@@ -34,6 +36,15 @@ function buildCommonDockerArgs(opts: {
       ? path.posix.join("/workspace", opts.relCwd.replace(/\\/g, "/"))
       : "/workspace";
 
+  const tmpArgs: string[] = [];
+  if (opts.persistentTmpDir) {
+    const resolvedTmp = path.resolve(opts.persistentTmpDir);
+    fs.mkdirSync(path.join(resolvedTmp, "home"), { recursive: true, mode: 0o700 });
+    tmpArgs.push("-v", `${resolvedTmp}:/tmp:rw`);
+  } else {
+    tmpArgs.push("--tmpfs", "/tmp:rw,nosuid,size=128m");
+  }
+
   const args: string[] = [
     "run",
     "--rm",
@@ -42,8 +53,7 @@ function buildCommonDockerArgs(opts: {
     "--security-opt=no-new-privileges",
     "--pids-limit=128",
     "--memory=512m",
-    "--tmpfs",
-    "/tmp:rw,nosuid,size=128m",
+    ...tmpArgs,
   ];
 
   if (opts.interactive) {
@@ -131,6 +141,7 @@ export class DockerSandboxProvider implements SandboxProvider {
       readOnly: opts.readOnly,
       allowNetwork: opts.allowNetwork,
       dockerImage: opts.dockerImage,
+      persistentTmpDir: opts.persistentTmpDir,
       maskedRelPaths: opts.maskedRelPaths,
       interactive: false,
     });
@@ -149,6 +160,7 @@ export class DockerSandboxProvider implements SandboxProvider {
       readOnly: opts.readOnly,
       allowNetwork: opts.allowNetwork,
       dockerImage: opts.dockerImage,
+      persistentTmpDir: opts.persistentTmpDir,
       maskedRelPaths: opts.maskedRelPaths,
       interactive: true,
     });

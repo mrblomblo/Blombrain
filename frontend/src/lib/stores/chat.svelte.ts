@@ -174,18 +174,18 @@ function parseThinking(raw: string): { content: string; thinkingContent?: string
 function hasUnclosedThinkTag(raw: string): boolean {
   if (!raw) return false;
   const sanitized = raw
-    .replace(/<tool_execution>[\s\S]*?<\/tool_execution>/g, "")
-    .replace(/<router_execution>[\s\S]*?<\/router_execution>/g, "");
-  const lower = sanitized.toLowerCase();
-  let lastOpen = -1;
-  let lastClose = -1;
-  for (const tag of THINK_TAG_NAMES) {
-    const o = lower.lastIndexOf(`<${tag}>`);
-    if (o > lastOpen) lastOpen = o;
-    const c = lower.lastIndexOf(`</${tag}>`);
-    if (c > lastClose) lastClose = c;
+    .replace(/<tool_execution>[\s\S]*?<\/tool_execution>/gi, "")
+    .replace(/<router_execution>[\s\S]*?<\/router_execution>/gi, "")
+    .replace(/<context_notice>[\s\S]*?<\/context_notice>/gi, "")
+    .replace(/```[\s\S]*?```/g, "")
+    .replace(/`[^`\n]*`/g, "");
+  const rx = new RegExp(`<(\\/?)(?:${THINK_TAG_NAMES.join("|")})>`, "gi");
+  let inThink = false;
+  let match: RegExpExecArray | null;
+  while ((match = rx.exec(sanitized)) !== null) {
+    inThink = match[1] !== "/";
   }
-  return lastOpen !== -1 && lastOpen > lastClose;
+  return inThink;
 }
 
 function parseClosedToolExecutionsMap(rawContent: string): Map<string, ToolExecutionEvent> {
@@ -678,6 +678,7 @@ class ChatStore {
   private streamingConvId: string | null = null;
   private streamingAssistantId: string | null = null;
   private autoNameController: AbortController | null = null;
+  private submittedApprovalCallIds = new Set<string>();
 
   private loadBranchSelections(convId: string) {
     try {
@@ -1106,6 +1107,41 @@ class ChatStore {
       this.conversationWorkspaceApprovalMode = approvalMode;
       this.effectiveWorkspaceWriteEnabled = writeEnabled;
       this.effectiveWorkspaceApprovalMode = approvalMode;
+    }
+  }
+
+  markToolApprovalSubmitted(
+    callId: string,
+    approved: boolean,
+    options?: { allowNetwork?: boolean; editedCommand?: string },
+  ) {
+    this.submittedApprovalCallIds.add(callId);
+    for (const msg of this.messages) {
+      if (!msg.toolExecutions) continue;
+      const idx = msg.toolExecutions.findIndex((t) => t.callId === callId);
+      if (idx === -1) continue;
+      const prev = msg.toolExecutions[idx];
+      if (prev.status !== "awaiting_approval") continue;
+      const next = [...msg.toolExecutions];
+      next[idx] = {
+        ...prev,
+        status: "executing",
+        message: approved
+          ? prev.commandPreview !== undefined
+            ? `Running (${prev.sandboxKind || "sandbox"})...`
+            : "Approved, applying..."
+          : "Rejected, finishing...",
+        ...(options?.allowNetwork !== undefined ? { allowNetwork: options.allowNetwork } : {}),
+        ...(approved && options?.editedCommand
+          ? {
+              commandPreview: options.editedCommand,
+              ...(prev.commandPreview && options.editedCommand !== prev.commandPreview
+                ? { originalCommand: prev.commandPreview, commandEdited: true }
+                : {}),
+            }
+          : {}),
+      };
+      msg.toolExecutions = next;
     }
   }
 
@@ -1715,6 +1751,7 @@ class ChatStore {
 
     this.isStreaming = true;
     this.wasAborted = false;
+    this.submittedApprovalCallIds.clear();
     this.streamingConvId = this.activeConversationId;
     this.streamingAssistantId = currentAsstId;
     artifactStore.resetUserClosed();
@@ -1732,9 +1769,18 @@ class ChatStore {
       assistantMessage.thinkingDone = parsed.thinkingDone;
     }
 
+    const settledCallIds = new Set<string>();
     const handleToolExecutionEvent = (evt: ToolExecutionEvent) => {
       const msg = this.messages.find((m) => m.id === currentAsstId);
       if (!msg) return;
+
+      const isTerminal =
+        evt.status === "completed" || evt.status === "error" || evt.status === "cancelled";
+
+      if (!isTerminal && settledCallIds.has(evt.callId)) return;
+      if (evt.status === "awaiting_approval" && this.submittedApprovalCallIds.has(evt.callId)) {
+        return;
+      }
 
       const existing = msg.toolExecutions ? [...msg.toolExecutions] : [];
       const idx = existing.findIndex((t) => t.callId === evt.callId);
@@ -1749,7 +1795,9 @@ class ChatStore {
         rawBuffer += "\n</think>\n";
       }
 
-      if (evt.status === "completed" || evt.status === "error" || evt.status === "cancelled") {
+      if (isTerminal && !settledCallIds.has(evt.callId)) {
+        settledCallIds.add(evt.callId);
+        this.submittedApprovalCallIds.delete(evt.callId);
         rawBuffer += `\n<tool_execution>${JSON.stringify(evt)}</tool_execution>\n`;
         if (
           (evt.status === "completed" || evt.status === "error") &&
@@ -1769,8 +1817,8 @@ class ChatStore {
       msg.content = rawBuffer;
     };
 
-    // Fallback approval sync: if WebKitGTK/libsoup buffers a large awaiting_approval SSE frame
-    // while the backend pauses waiting for user confirmation, pull pending approvals directly.
+    // Fallback approval & tool-state sync: if WebKitGTK/libsoup buffers an SSE frame
+    // while tools are waiting for approval or running, pull pending approvals and live tool states directly.
     let approvalPollInFlight = false;
     const approvalPollTimer = setInterval(async () => {
       if (approvalPollInFlight || !this.isStreaming) return;
@@ -1781,11 +1829,45 @@ class ChatStore {
       approvalPollInFlight = true;
       try {
         const res = await fetchPendingToolApprovals(convId);
-        if (Array.isArray(res?.approvals) && res.approvals.length > 0) {
+        const pendingIds = new Set<string>();
+        if (Array.isArray(res?.approvals)) {
           for (const pending of res.approvals) {
+            pendingIds.add(pending.callId);
+            if (this.submittedApprovalCallIds.has(pending.callId)) continue;
             const current = msg.toolExecutions?.find((t) => t.callId === pending.callId);
             if (!current || current.status === "executing") {
               handleToolExecutionEvent(pending);
+            }
+          }
+        }
+        if (Array.isArray(res?.toolStates)) {
+          for (const stateEvt of res.toolStates) {
+            if (!stateEvt?.callId) continue;
+            if (stateEvt.status === "awaiting_approval" && this.submittedApprovalCallIds.has(stateEvt.callId)) {
+              continue;
+            }
+            const current = msg.toolExecutions?.find((t) => t.callId === stateEvt.callId);
+            const stateIsTerminal =
+              stateEvt.status === "completed" ||
+              stateEvt.status === "error" ||
+              stateEvt.status === "cancelled";
+            if (stateIsTerminal && !settledCallIds.has(stateEvt.callId)) {
+              handleToolExecutionEvent(stateEvt);
+            } else if (
+              current &&
+              current.status === "awaiting_approval" &&
+              !pendingIds.has(stateEvt.callId) &&
+              stateEvt.status !== "awaiting_approval"
+            ) {
+              handleToolExecutionEvent(stateEvt);
+            } else if (
+              current &&
+              current.status === "executing" &&
+              stateEvt.status === "executing" &&
+              ((stateEvt.liveOutput && stateEvt.liveOutput !== current.liveOutput) ||
+                (stateEvt.message && stateEvt.message !== current.message))
+            ) {
+              handleToolExecutionEvent(stateEvt);
             }
           }
         }
@@ -1793,7 +1875,7 @@ class ChatStore {
       } finally {
         approvalPollInFlight = false;
       }
-    }, 1000);
+    }, 750);
 
     try {
       await streamChatCompletion({
@@ -1841,26 +1923,27 @@ class ChatStore {
       },
       onToolExecution: handleToolExecutionEvent,
       onToolProgress: (evt) => {
+        if (settledCallIds.has(evt.callId)) return;
         const msg = this.messages.find((m) => m.id === currentAsstId);
         if (!msg) return;
 
-        if (!msg.toolExecutions) msg.toolExecutions = [];
-        const idx = msg.toolExecutions.findIndex((t) => t.callId === evt.callId);
+        const existing = msg.toolExecutions ? [...msg.toolExecutions] : [];
+        const idx = existing.findIndex((t) => t.callId === evt.callId);
 
         if (idx >= 0) {
-          msg.toolExecutions[idx] = {
-            ...msg.toolExecutions[idx],
+          existing[idx] = {
+            ...existing[idx],
             status: evt.liveOutput !== undefined ? "executing" : "polling",
             progress: evt.progress,
             total: evt.total,
-            message: evt.message,
-            liveOutput: evt.liveOutput ?? msg.toolExecutions[idx].liveOutput,
+            message: evt.message ?? existing[idx].message,
+            liveOutput: evt.liveOutput ?? existing[idx].liveOutput,
             jobId: evt.jobId,
             elapsedMs: evt.elapsedMs,
             attempts: evt.attempts,
           };
         } else {
-          msg.toolExecutions.push({
+          existing.push({
             callId: evt.callId,
             toolName: evt.toolName ?? "",
             args: (evt as any).args ?? {},
@@ -1874,6 +1957,7 @@ class ChatStore {
             attempts: evt.attempts,
           });
         }
+        msg.toolExecutions = existing;
       },
       onContentReplace: (content) => {
         const msg = this.messages.find((m) => m.id === currentAsstId);
@@ -1921,7 +2005,11 @@ class ChatStore {
           title: evt.title,
           lang: evt.language,
         });
-        artifactStore.loadArtifact(evt.artifactId, evt.conversationId, evt.filename, evt.title, evt.language);
+        if (evt.openPanel) {
+          artifactStore.loadArtifact(evt.artifactId, evt.conversationId, evt.filename, evt.title, evt.language);
+        } else {
+          artifactStore.refreshArtifactContent(evt.artifactId);
+        }
         artifactStore.loadConversationArtifacts(evt.conversationId);
       },
       onArtifactUpdated: (evt) => {
@@ -2229,7 +2317,11 @@ class ChatStore {
           title: evt.title,
           lang: evt.language,
         });
-        artifactStore.loadArtifact(evt.artifactId, evt.conversationId, evt.filename, evt.title, evt.language);
+        if (evt.openPanel) {
+          artifactStore.loadArtifact(evt.artifactId, evt.conversationId, evt.filename, evt.title, evt.language);
+        } else {
+          artifactStore.refreshArtifactContent(evt.artifactId);
+        }
         artifactStore.loadConversationArtifacts(evt.conversationId);
       },
       onArtifactUpdated: (evt) => {

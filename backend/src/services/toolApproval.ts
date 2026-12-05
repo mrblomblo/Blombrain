@@ -1,9 +1,12 @@
 export type ApprovalDecision = "approved" | "approved_all_turn" | "rejected";
+export type ApprovalPersistScope = "once" | "conversation" | "folder" | "global";
 
 export interface ApprovalResolution {
   decision: ApprovalDecision;
+  approvalScope?: ApprovalPersistScope;
   allowNetwork?: boolean;
   editedCommand?: string;
+  rejectFeedback?: string;
 }
 
 export interface PendingToolApproval {
@@ -29,26 +32,37 @@ export function getPendingApprovals(conversationId?: string): Record<string, any
 export function resolveToolApproval(
   callId: string,
   decision: ApprovalDecision,
-  options?: { allowNetwork?: boolean; editedCommand?: string }
+  options?: {
+    approvalScope?: ApprovalPersistScope;
+    allowNetwork?: boolean;
+    editedCommand?: string;
+    rejectFeedback?: string;
+  }
 ): boolean {
   const entry = pendingApprovals.get(callId);
   if (!entry) return false;
   pendingApprovals.delete(callId);
   entry.resolve({
     decision,
+    approvalScope: options?.approvalScope,
     allowNetwork: options?.allowNetwork,
     editedCommand: options?.editedCommand,
+    rejectFeedback: options?.rejectFeedback,
   });
   return true;
 }
 
 export interface RequestToolApprovalParams {
   conversationId?: string;
+  folderId?: string | null;
+  folderName?: string | null;
   callId?: string;
   toolName: string;
   args: Record<string, any>;
   diffPreview?: string;
   commandPreview?: string;
+  suggestedPattern?: string;
+  suggestedMatchMode?: "prefix" | "exact";
   cwd?: string;
   message?: string;
   sandboxKind?: string;
@@ -89,6 +103,10 @@ export async function requestToolApprovalWithOptions(
       : {}),
     ...(params.networkHint !== undefined ? { networkHint: params.networkHint } : {}),
     ...(params.editableCommand ? { editableCommand: true } : {}),
+    ...(params.suggestedPattern ? { suggestedPattern: params.suggestedPattern } : {}),
+    ...(params.suggestedMatchMode ? { suggestedMatchMode: params.suggestedMatchMode } : {}),
+    ...(params.folderId ? { folderId: params.folderId } : {}),
+    ...(params.folderName ? { folderName: params.folderName } : {}),
   };
 
   return new Promise<ApprovalResolution>((resolve) => {

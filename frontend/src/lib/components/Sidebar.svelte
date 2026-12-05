@@ -20,9 +20,15 @@
     Folder,
     CheckSquare,
     Check,
+    Play,
+    Square,
+    RotateCw,
+    Terminal,
   } from "@lucide/svelte";
   import {
     fetchBackends,
+    controlBackendProcess,
+    fetchBackendLogs,
     fetchConversations,
     fetchFolders,
     createFolder,
@@ -38,8 +44,10 @@
   import { chatStore } from "../stores/chat.svelte";
   import { confirmStore } from "../stores/confirmStore.svelte";
   import { desktopWindow } from "../stores/window.svelte";
-  import type { ConversationSummary, FolderInfo } from "../types";
+  import type { BackendInfo, ConversationSummary, FolderInfo } from "../types";
   import Dropdown from "./ui/Dropdown.svelte";
+  import Modal from "./ui/Modal.svelte";
+  import Button from "./ui/Button.svelte";
   import TextInputModal from "./ui/TextInputModal.svelte";
   import FolderModal from "./FolderModal.svelte";
   import MoveToFolderModal from "./MoveToFolderModal.svelte";
@@ -61,10 +69,28 @@
 
   const queryClient = useQueryClient();
 
+  let showBackends = $state(false);
+  let busyBackendIds = $state<Record<string, boolean>>({});
+  let openBackendLogsId = $state<string | null>(null);
+
   const backendsQuery = createQuery(() => ({
     queryKey: ["backends"],
     queryFn: fetchBackends,
-    refetchInterval: 10_000,
+    refetchInterval: (query) => {
+      const data = query.state.data;
+      if (
+        (showBackends || openBackendLogsId !== null) &&
+        Array.isArray(data) &&
+        data.some(
+          (b) =>
+            (b.launchCommand || b.stopCommand) &&
+            (b.process?.state === "running" || b.process?.state === "stopping"),
+        )
+      ) {
+        return 3000;
+      }
+      return 10_000;
+    },
   }));
 
   const convsQuery = createQuery(() => ({
@@ -80,7 +106,6 @@
   }));
 
   let deletingId = $state<string | null>(null);
-  let showBackends = $state(false);
   let foldersSectionOpen = $state(true);
   let chatsSectionOpen = $state(true);
   let renameConv = $state<ConversationSummary | null>(null);
@@ -105,6 +130,58 @@
   let isBatchWorking = $state(false);
   let visibleLimit = $state(40);
   let sidebarError = $state<string | null>(null);
+
+  const backendLogsQuery = createQuery(() => ({
+    queryKey: ["backendLogs", openBackendLogsId],
+    queryFn: () => fetchBackendLogs(openBackendLogsId!),
+    enabled: openBackendLogsId !== null,
+    refetchInterval: 2000,
+  }));
+
+  let logsBackend = $derived(
+    openBackendLogsId
+      ? (backendsQuery.data ?? []).find((b) => b.id === openBackendLogsId) ?? null
+      : null,
+  );
+
+  async function handleBackendProcessAction(
+    b: BackendInfo,
+    action: "start" | "stop" | "restart",
+  ) {
+    sidebarError = null;
+    busyBackendIds = { ...busyBackendIds, [b.id]: true };
+    try {
+      await controlBackendProcess(b.id, action);
+      await queryClient.invalidateQueries({ queryKey: ["backends"] });
+      await queryClient.invalidateQueries({ queryKey: ["models"] });
+      if (openBackendLogsId === b.id) {
+        await queryClient.invalidateQueries({ queryKey: ["backendLogs", openBackendLogsId] });
+      }
+    } catch (err) {
+      sidebarError =
+        err instanceof Error ? err.message : `Failed to ${action} command.`;
+    } finally {
+      const next = { ...busyBackendIds };
+      delete next[b.id];
+      busyBackendIds = next;
+    }
+  }
+
+  function backendProcessLabel(b: BackendInfo): string {
+    const p = b.process;
+    if (!p) return "stopped";
+    if (p.state === "running") return p.pid ? `running (${p.pid})` : "running";
+    if (p.state === "stopping") return "stopping...";
+    if (p.state === "failed") return "failed";
+    if (p.state === "exited") {
+      return p.exitCode !== null
+        ? `exited (${p.exitCode})`
+        : p.signal
+          ? `exited (${p.signal})`
+          : "exited";
+    }
+    return "stopped";
+  }
 
   const searchHitsQuery = createQuery(() => ({
     queryKey: ["conversationSearch", searchQuery.trim(), showArchived],
@@ -1230,7 +1307,8 @@
       {#if showBackends}
         <div
           transition:slide={{ duration: 150 }}
-          class="mt-1 flex flex-col gap-1 max-h-36 overflow-y-auto"
+          data-sidebar-backends
+          class="mt-1 flex flex-col gap-1 max-h-48 overflow-y-auto"
         >
           {#if backendsQuery.isLoading}
             <p class="text-xs text-fg-muted">Loading…</p>
@@ -1240,26 +1318,131 @@
             <p class="text-xs text-fg-muted">No backends configured.</p>
           {:else}
             {#each backendsQuery.data ?? [] as backend (backend.id)}
+              {@const rowBusy = Boolean(busyBackendIds[backend.id])}
+              {@const procRunning = backend.process?.state === "running"}
+              {@const procStopping = backend.process?.state === "stopping"}
               <div
-                class="flex items-center gap-2 rounded-md px-2 py-1 text-xs"
+                data-sidebar-backend={backend.id}
+                class="flex flex-col gap-1 rounded-md px-2 py-1 text-xs {backend.launchCommand || backend.stopCommand
+                  ? 'bg-bg/50 border border-line/50'
+                  : ''}"
                 class:opacity-55={!backend.isEnabled}
                 title={backend.status === "disabled" ? "Disabled" : backend.status}
               >
-                <span
-                  class="h-1.5 w-1.5 shrink-0 rounded-full"
-                  class:bg-success={backend.status === "online"}
-                  class:bg-danger={backend.status === "offline"}
-                  class:bg-fg-subtle={backend.status === "unknown" || backend.status === "disabled"}
-                ></span>
-                <span class="flex-1 truncate text-fg-muted">{backend.name}</span>
-                {#if !backend.isEnabled}
-                  <span class="shrink-0 font-mono text-[9px] text-fg-subtle">off</span>
-                {:else if backend.process?.state === "running"}
-                  <span class="shrink-0 font-mono text-[9px] text-accent">proc</span>
+                <div class="flex items-center gap-2 min-w-0">
+                  <span
+                    class="h-1.5 w-1.5 shrink-0 rounded-full"
+                    class:bg-success={backend.status === "online"}
+                    class:bg-danger={backend.status === "offline"}
+                    class:bg-fg-subtle={backend.status === "unknown" || backend.status === "disabled"}
+                  ></span>
+                  <span class="flex-1 truncate text-fg-muted">{backend.name}</span>
+                  {#if !backend.isEnabled}
+                    <span class="shrink-0 font-mono text-[9px] text-fg-subtle">off</span>
+                  {/if}
+                  <span class="shrink-0 font-mono text-[10px] text-fg-subtle"
+                    >{backend.prefix}</span
+                  >
+                </div>
+
+                {#if backend.launchCommand || backend.stopCommand}
+                  <div class="flex items-center justify-between gap-1 border-t border-line/50 pt-1">
+                    {#if backend.launchCommand}
+                      <span
+                        class="truncate rounded px-1 py-0.2 font-mono text-[9px] {procRunning
+                          ? 'bg-success/15 text-success'
+                          : backend.process?.state === 'failed' ||
+                              backend.process?.state === 'exited'
+                            ? 'bg-danger/15 text-danger'
+                            : 'bg-bg text-fg-subtle'}"
+                        title={backend.process?.error || backendProcessLabel(backend)}
+                      >
+                        {backendProcessLabel(backend)}
+                      </span>
+                    {:else}
+                      <span class="rounded bg-bg px-1 py-0.2 font-mono text-[9px] text-fg-subtle">
+                        stop cmd
+                      </span>
+                    {/if}
+
+                    <div class="flex shrink-0 items-center gap-0.5">
+                      {#if backend.launchCommand}
+                        {#if procRunning || procStopping}
+                          <button
+                            type="button"
+                            onclick={() => handleBackendProcessAction(backend, "restart")}
+                            disabled={rowBusy || !backend.isEnabled}
+                            title="Restart launch command"
+                            aria-label="Restart {backend.name} process"
+                            class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-fg-muted transition-colors cursor-pointer hover:bg-bg-elevated hover:text-fg disabled:pointer-events-none disabled:opacity-40"
+                          >
+                            <RotateCw size={11} />
+                          </button>
+                          <button
+                            type="button"
+                            onclick={() => handleBackendProcessAction(backend, "stop")}
+                            disabled={rowBusy || procStopping}
+                            title="Stop launch command"
+                            aria-label="Stop {backend.name} process"
+                            class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-fg-muted transition-colors cursor-pointer hover:bg-bg-elevated hover:text-danger disabled:pointer-events-none disabled:opacity-40"
+                          >
+                            <Square size={11} />
+                          </button>
+                        {:else}
+                          <button
+                            type="button"
+                            onclick={() => handleBackendProcessAction(backend, "start")}
+                            disabled={rowBusy || !backend.isEnabled}
+                            title={backend.isEnabled
+                              ? "Start launch command"
+                              : "Enable backend to start its command"}
+                            aria-label="Start {backend.name} process"
+                            class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-fg-muted transition-colors cursor-pointer hover:bg-bg-elevated hover:text-success disabled:pointer-events-none disabled:opacity-40"
+                          >
+                            <Play size={11} />
+                          </button>
+                          {#if backend.stopCommand}
+                            <button
+                              type="button"
+                              onclick={() => handleBackendProcessAction(backend, "stop")}
+                              disabled={rowBusy || procStopping}
+                              title="Run stop command"
+                              aria-label="Stop {backend.name} process"
+                              class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-fg-muted transition-colors cursor-pointer hover:bg-bg-elevated hover:text-danger disabled:pointer-events-none disabled:opacity-40"
+                            >
+                              <Square size={11} />
+                            </button>
+                          {/if}
+                        {/if}
+                      {:else if backend.stopCommand}
+                        <button
+                          type="button"
+                          onclick={() => handleBackendProcessAction(backend, "stop")}
+                          disabled={rowBusy || procStopping}
+                          title="Run stop command"
+                          aria-label="Stop {backend.name} process"
+                          class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-fg-muted transition-colors cursor-pointer hover:bg-bg-elevated hover:text-danger disabled:pointer-events-none disabled:opacity-40"
+                        >
+                          <Square size={11} />
+                        </button>
+                      {/if}
+                      <button
+                        type="button"
+                        onclick={() =>
+                          (openBackendLogsId = openBackendLogsId === backend.id ? null : backend.id)}
+                        title="Toggle process logs"
+                        aria-label="Toggle logs for {backend.name}"
+                        class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] transition-colors cursor-pointer hover:bg-bg-elevated {openBackendLogsId ===
+                        backend.id
+                          ? 'bg-bg-elevated text-accent'
+                          : 'text-fg-muted hover:text-fg'}"
+                      >
+                        <Terminal size={11} />
+                        <span>Logs</span>
+                      </button>
+                    </div>
+                  </div>
                 {/if}
-                <span class="shrink-0 font-mono text-[10px] text-fg-subtle"
-                  >{backend.prefix}</span
-                >
               </div>
             {/each}
           {/if}
@@ -1302,6 +1485,7 @@
 <FolderModal
   isOpen={folderModalMode !== null}
   mode={folderModalMode ?? "create"}
+  folderId={editingFolder?.id ?? null}
   bind:name={folderFormName}
   bind:description={folderFormDesc}
   bind:workspacePath={folderFormWorkspacePath}
@@ -1326,3 +1510,122 @@
   oncreatefolder={handleQuickCreateFolderFromMove}
   onclose={() => (moveTargetIds = null)}
 />
+
+<Modal
+  isOpen={openBackendLogsId !== null}
+  title="{logsBackend?.name ?? 'Backend'} Process Logs"
+  maxWidth="max-w-2xl"
+  onclose={() => (openBackendLogsId = null)}
+>
+  {#if logsBackend}
+    {@const modalBusy = Boolean(busyBackendIds[logsBackend.id])}
+    {@const modalRunning = logsBackend.process?.state === "running"}
+    {@const modalStopping = logsBackend.process?.state === "stopping"}
+    <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-bg-elevated px-3 py-2 text-xs">
+      <div class="flex min-w-0 flex-1 items-center gap-2">
+        <span
+          class="shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] {modalRunning
+            ? 'bg-success/15 text-success'
+            : logsBackend.process?.state === 'failed' ||
+                logsBackend.process?.state === 'exited'
+              ? 'bg-danger/15 text-danger'
+              : 'bg-bg text-fg-subtle'}"
+        >
+          {backendProcessLabel(logsBackend)}
+        </span>
+        {#if logsBackend.launchCommand}
+          <span class="truncate font-mono text-[11px] text-fg-muted" title={logsBackend.launchCommand}>
+            $ {logsBackend.launchCommand}
+          </span>
+        {:else if logsBackend.stopCommand}
+          <span class="truncate font-mono text-[11px] text-fg-muted" title={logsBackend.stopCommand}>
+            $ {logsBackend.stopCommand}
+          </span>
+        {/if}
+      </div>
+      <div class="flex shrink-0 items-center gap-1">
+        {#if logsBackend.launchCommand}
+          {#if modalRunning || modalStopping}
+            <button
+              type="button"
+              onclick={() => handleBackendProcessAction(logsBackend, "restart")}
+              disabled={modalBusy || !logsBackend.isEnabled}
+              title="Restart launch command"
+              aria-label="Restart {logsBackend.name} process"
+              class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-fg-muted transition-colors cursor-pointer hover:bg-bg hover:text-fg disabled:pointer-events-none disabled:opacity-40"
+            >
+              <RotateCw size={11} />
+            </button>
+            <button
+              type="button"
+              onclick={() => handleBackendProcessAction(logsBackend, "stop")}
+              disabled={modalBusy || modalStopping}
+              title="Stop launch command"
+              aria-label="Stop {logsBackend.name} process"
+              class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-fg-muted transition-colors cursor-pointer hover:bg-bg hover:text-danger disabled:pointer-events-none disabled:opacity-40"
+            >
+              <Square size={11} />
+            </button>
+          {:else}
+            <button
+              type="button"
+              onclick={() => handleBackendProcessAction(logsBackend, "start")}
+              disabled={modalBusy || !logsBackend.isEnabled}
+              title={logsBackend.isEnabled
+                ? "Start launch command"
+                : "Enable backend to start its command"}
+              aria-label="Start {logsBackend.name} process"
+              class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-fg-muted transition-colors cursor-pointer hover:bg-bg hover:text-success disabled:pointer-events-none disabled:opacity-40"
+            >
+              <Play size={11} />
+            </button>
+            {#if logsBackend.stopCommand}
+              <button
+                type="button"
+                onclick={() => handleBackendProcessAction(logsBackend, "stop")}
+                disabled={modalBusy || modalStopping}
+                title="Run stop command"
+                aria-label="Stop {logsBackend.name} process"
+                class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-fg-muted transition-colors cursor-pointer hover:bg-bg hover:text-danger disabled:pointer-events-none disabled:opacity-40"
+              >
+                <Square size={11} />
+              </button>
+            {/if}
+          {/if}
+        {:else if logsBackend.stopCommand}
+          <button
+            type="button"
+            onclick={() => handleBackendProcessAction(logsBackend, "stop")}
+            disabled={modalBusy || modalStopping}
+            title="Run stop command"
+            aria-label="Stop {logsBackend.name} process"
+            class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-fg-muted transition-colors cursor-pointer hover:bg-bg hover:text-danger disabled:pointer-events-none disabled:opacity-40"
+          >
+            <Square size={11} />
+          </button>
+        {/if}
+      </div>
+    </div>
+  {/if}
+
+  <div
+    data-sidebar-backend-logs
+    class="rounded-md border border-line bg-bg-inset p-3 font-mono text-[11px] text-fg-muted"
+  >
+    {#if backendLogsQuery.isLoading}
+      <p class="text-fg-subtle">Loading logs...</p>
+    {:else if (backendLogsQuery.data?.lines ?? []).length === 0}
+      <p class="text-fg-subtle">No process output yet.</p>
+    {:else}
+      <pre class="max-h-80 overflow-auto whitespace-pre-wrap break-all">{(
+          backendLogsQuery.data?.lines ?? []
+        ).join("\n")}</pre>
+    {/if}
+  </div>
+
+  {#snippet footer()}
+    <Button variant="ghost" outline size="sm" onclick={() => (openBackendLogsId = null)}>
+      Close
+    </Button>
+  {/snippet}
+</Modal>

@@ -24,6 +24,7 @@ import { backupRoutes } from "./routes/backup.js";
 import { speechRoutes } from "./routes/speech.js";
 import { promptTemplatesRoutes } from "./routes/promptTemplates.js";
 import { terminalRoutes } from "./routes/terminal.js";
+import { commandRulesRoutes } from "./routes/commandRules.js";
 import { verifyUploadViewToken } from "./services/uploadTokens.js";
 import { verifyPreviewToken } from "./services/previewTokens.js";
 
@@ -266,6 +267,7 @@ export async function createBlombrainApp(opts: AppServerOptions): Promise<Fastif
   await app.register(speechRoutes);
   await app.register(promptTemplatesRoutes);
   await app.register(terminalRoutes);
+  await app.register(commandRulesRoutes);
 
   if (existsSync(FRONTEND_DIST)) {
     await app.register(fastifyStatic, { root: FRONTEND_DIST });
