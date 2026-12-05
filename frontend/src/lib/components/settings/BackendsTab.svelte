@@ -41,7 +41,7 @@
         Array.isArray(data) &&
         data.some(
           (b) =>
-            b.launchCommand &&
+            (b.launchCommand || b.stopCommand) &&
             (b.process?.state === "running" || b.process?.state === "stopping"),
         )
       ) {
@@ -79,6 +79,7 @@
   let formApiType = $state<string>("openai");
   let formClearKey = $state(false);
   let formLaunchCommand = $state("");
+  let formStopCommand = $state("");
   let formLaunchCwd = $state("");
   let formIsEnabled = $state(true);
 
@@ -107,6 +108,7 @@
     formApiType = "openai";
     formClearKey = false;
     formLaunchCommand = "";
+    formStopCommand = "";
     formLaunchCwd = "";
     formIsEnabled = true;
     formError = null;
@@ -123,6 +125,7 @@
     formApiType = b.apiType ?? "openai";
     formClearKey = false;
     formLaunchCommand = b.launchCommand ?? "";
+    formStopCommand = b.stopCommand ?? "";
     formLaunchCwd = b.launchCwd ?? "";
     formIsEnabled = b.isEnabled;
     formError = null;
@@ -149,6 +152,7 @@
 
     try {
       const launchCommand = formLaunchCommand.trim() || null;
+      const stopCommand = formStopCommand.trim() || null;
       const launchCwd = formLaunchCwd.trim() || null;
       if (formMode === "add") {
         await createBackend({
@@ -159,6 +163,7 @@
           apiKey: formApiKey.trim() || undefined,
           apiType: formApiType,
           launchCommand,
+          stopCommand,
           launchCwd,
           isEnabled: formIsEnabled,
         });
@@ -170,6 +175,7 @@
           apiKey: formClearKey ? "" : formApiKey.trim() || undefined,
           apiType: formApiType,
           launchCommand: launchCommand ?? "",
+          stopCommand: stopCommand ?? "",
           launchCwd: launchCwd ?? "",
           isEnabled: formIsEnabled,
         });
@@ -368,63 +374,107 @@
               </div>
             </div>
 
-            {#if b.launchCommand}
+            {#if b.launchCommand || b.stopCommand}
               <div
                 class="flex flex-wrap items-center justify-between gap-2 border-t border-line/70 pt-2 text-xs"
               >
-                <div class="flex min-w-0 flex-1 items-center gap-2">
-                  <span
-                    class="shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] {procRunning
-                      ? 'bg-success/15 text-success'
-                      : b.process?.state === 'failed' ||
-                          b.process?.state === 'exited'
-                        ? 'bg-danger/15 text-danger'
-                        : 'bg-bg text-fg-subtle'}"
-                  >
-                    {processLabel(b)}
-                  </span>
-                  <span
-                    class="truncate font-mono text-[11px] text-fg-muted"
-                    title={b.launchCommand}
-                  >
-                    $ {b.launchCommand}
-                  </span>
+                <div class="flex min-w-0 flex-1 flex-col gap-0.5">
+                  {#if b.launchCommand}
+                    <div class="flex min-w-0 items-center gap-2">
+                      <span
+                        class="shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] {procRunning
+                          ? 'bg-success/15 text-success'
+                          : b.process?.state === 'failed' ||
+                              b.process?.state === 'exited'
+                            ? 'bg-danger/15 text-danger'
+                            : 'bg-bg text-fg-subtle'}"
+                      >
+                        {processLabel(b)}
+                      </span>
+                      <span
+                        class="truncate font-mono text-[11px] text-fg-muted"
+                        title={b.launchCommand}
+                      >
+                        $ {b.launchCommand}
+                      </span>
+                    </div>
+                  {/if}
+                  {#if b.stopCommand}
+                    <div class="flex min-w-0 items-center gap-2">
+                      <span
+                        class="shrink-0 rounded bg-bg px-1.5 py-0.5 font-mono text-[10px] text-fg-subtle"
+                      >
+                        stop cmd
+                      </span>
+                      <span
+                        class="truncate font-mono text-[11px] text-fg-muted"
+                        title={b.stopCommand}
+                      >
+                        $ {b.stopCommand}
+                      </span>
+                    </div>
+                  {/if}
                 </div>
 
                 <div class="flex shrink-0 items-center gap-1">
-                  {#if procRunning || procStopping}
-                    <button
-                      type="button"
-                      onclick={() => handleProcessAction(b, "restart")}
-                      disabled={rowBusy || !b.isEnabled}
-                      title="Restart launch command"
-                      aria-label="Restart {b.name} process"
-                      class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-fg-muted transition-colors cursor-pointer hover:bg-bg hover:text-fg disabled:pointer-events-none disabled:opacity-40"
-                    >
-                      <RotateCw size={11} />
-                    </button>
+                  {#if b.launchCommand}
+                    {#if procRunning || procStopping}
+                      <button
+                        type="button"
+                        onclick={() => handleProcessAction(b, "restart")}
+                        disabled={rowBusy || !b.isEnabled}
+                        title="Restart launch command"
+                        aria-label="Restart {b.name} process"
+                        class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-fg-muted transition-colors cursor-pointer hover:bg-bg hover:text-fg disabled:pointer-events-none disabled:opacity-40"
+                      >
+                        <RotateCw size={11} />
+                      </button>
+                      <button
+                        type="button"
+                        onclick={() => handleProcessAction(b, "stop")}
+                        disabled={rowBusy || procStopping}
+                        title="Stop launch command"
+                        aria-label="Stop {b.name} process"
+                        class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-fg-muted transition-colors cursor-pointer hover:bg-bg hover:text-danger disabled:pointer-events-none disabled:opacity-40"
+                      >
+                        <Square size={11} />
+                      </button>
+                    {:else}
+                      <button
+                        type="button"
+                        onclick={() => handleProcessAction(b, "start")}
+                        disabled={rowBusy || !b.isEnabled}
+                        title={b.isEnabled
+                          ? "Start launch command"
+                          : "Enable backend to start its command"}
+                        aria-label="Start {b.name} process"
+                        class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-fg-muted transition-colors cursor-pointer hover:bg-bg hover:text-success disabled:pointer-events-none disabled:opacity-40"
+                      >
+                        <Play size={11} />
+                      </button>
+                      {#if b.stopCommand}
+                        <button
+                          type="button"
+                          onclick={() => handleProcessAction(b, "stop")}
+                          disabled={rowBusy || procStopping}
+                          title="Run stop command"
+                          aria-label="Stop {b.name} process"
+                          class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-fg-muted transition-colors cursor-pointer hover:bg-bg hover:text-danger disabled:pointer-events-none disabled:opacity-40"
+                        >
+                          <Square size={11} />
+                        </button>
+                      {/if}
+                    {/if}
+                  {:else if b.stopCommand}
                     <button
                       type="button"
                       onclick={() => handleProcessAction(b, "stop")}
                       disabled={rowBusy || procStopping}
-                      title="Stop launch command"
+                      title="Run stop command"
                       aria-label="Stop {b.name} process"
                       class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-fg-muted transition-colors cursor-pointer hover:bg-bg hover:text-danger disabled:pointer-events-none disabled:opacity-40"
                     >
                       <Square size={11} />
-                    </button>
-                  {:else}
-                    <button
-                      type="button"
-                      onclick={() => handleProcessAction(b, "start")}
-                      disabled={rowBusy || !b.isEnabled}
-                      title={b.isEnabled
-                        ? "Start launch command"
-                        : "Enable backend to start its command"}
-                      aria-label="Start {b.name} process"
-                      class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-fg-muted transition-colors cursor-pointer hover:bg-bg hover:text-success disabled:pointer-events-none disabled:opacity-40"
-                    >
-                      <Play size={11} />
                     </button>
                   {/if}
                   <button
@@ -560,7 +610,24 @@
           </p>
         </div>
 
-        {#if formLaunchCommand.trim()}
+        <div class="flex flex-col gap-1">
+          <label for="be-stop-cmd" class="text-xs text-fg-muted">
+            Stop / shutoff command
+            <span class="text-fg-subtle">(optional)</span>
+          </label>
+          <input
+            id="be-stop-cmd"
+            bind:value={formStopCommand}
+            placeholder="docker stop llama-server"
+            class="h-8 rounded-md border border-line bg-bg px-3 font-mono text-xs text-fg focus-visible:border-accent transition-colors duration-200"
+          />
+          <p class="text-[11px] text-fg-subtle">
+            Runs when you press Stop or Restart, disable this backend, or close
+            Blombrain.
+          </p>
+        </div>
+
+        {#if formLaunchCommand.trim() || formStopCommand.trim()}
           <div class="flex flex-col gap-1">
             <label for="be-launch-cwd" class="text-xs text-fg-muted">
               Working directory

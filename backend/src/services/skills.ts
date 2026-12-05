@@ -3,34 +3,12 @@ import path from "node:path";
 import crypto from "node:crypto";
 import db, { DATA_DIR } from "../db.js";
 import type { SkillRow, SkillOut, SkillWriteBody } from "../types.js";
+import { parseSkillMarkdown } from "../utils/skillFrontmatter.js";
+
+export { parseSkillMarkdown };
 
 export function computeContentHash(content: string): string {
   return crypto.createHash("sha256").update(content, "utf-8").digest("hex");
-}
-
-export function parseSkillMarkdown(markdown: string): { name: string; description: string; instructions: string } {
-  let name = "";
-  let description = "";
-  let instructions = markdown;
-
-  if (markdown.startsWith("---")) {
-    const parts = markdown.split("---");
-    if (parts.length >= 3) {
-      const frontmatter = parts[1];
-      instructions = parts.slice(2).join("---").trim();
-      for (const line of frontmatter.split("\n")) {
-        const colonIndex = line.indexOf(":");
-        if (colonIndex !== -1) {
-          const key = line.slice(0, colonIndex).trim();
-          const val = line.slice(colonIndex + 1).trim().replace(/^['"]|['"]$/g, "");
-          if (key === "name") name = val;
-          if (key === "description") description = val;
-        }
-      }
-    }
-  }
-
-  return { name, description, instructions };
 }
 
 /**

@@ -18,6 +18,7 @@ function rowToResolved(row: BackendRow): ResolvedBackend {
     apiType: (row.api_type as "openai" | "ollama" | "lmstudio") ?? "openai",
     isEnabled: row.is_enabled === undefined || row.is_enabled === null ? true : row.is_enabled !== 0,
     launchCommand: normalizeOptionalText(row.launch_command),
+    stopCommand: normalizeOptionalText(row.stop_command),
     launchCwd: normalizeOptionalText(row.launch_cwd),
   };
 }
@@ -58,8 +59,8 @@ class BackendRegistry {
 
   add(body: BackendWriteBody & { id: string }): ResolvedBackend {
     db.prepare(
-      `INSERT INTO backends (id, name, base_url, prefix, api_key, api_type, is_enabled, launch_command, launch_cwd)
-       VALUES (@id, @name, @baseUrl, @prefix, @apiKey, @apiType, @isEnabled, @launchCommand, @launchCwd)`,
+      `INSERT INTO backends (id, name, base_url, prefix, api_key, api_type, is_enabled, launch_command, stop_command, launch_cwd)
+       VALUES (@id, @name, @baseUrl, @prefix, @apiKey, @apiType, @isEnabled, @launchCommand, @stopCommand, @launchCwd)`,
     ).run({
       id: body.id,
       name: body.name,
@@ -69,6 +70,7 @@ class BackendRegistry {
       apiType: body.apiType ?? "openai",
       isEnabled: body.isEnabled === false ? 0 : 1,
       launchCommand: normalizeOptionalText(body.launchCommand),
+      stopCommand: normalizeOptionalText(body.stopCommand),
       launchCwd: normalizeOptionalText(body.launchCwd),
     });
     return this.getById(body.id)!;
@@ -93,6 +95,8 @@ class BackendRegistry {
 
     const nextLaunchCommand =
       body.launchCommand === undefined ? existing.launchCommand : normalizeOptionalText(body.launchCommand);
+    const nextStopCommand =
+      body.stopCommand === undefined ? existing.stopCommand : normalizeOptionalText(body.stopCommand);
     const nextLaunchCwd =
       body.launchCwd === undefined ? existing.launchCwd : normalizeOptionalText(body.launchCwd);
     const nextEnabled = body.isEnabled === undefined ? existing.isEnabled : body.isEnabled;
@@ -104,7 +108,7 @@ class BackendRegistry {
       db.prepare(
         `UPDATE backends
          SET name = @name, base_url = @baseUrl, prefix = @prefix, api_key = @apiKey, api_type = @apiType,
-             is_enabled = @isEnabled, launch_command = @launchCommand, launch_cwd = @launchCwd
+             is_enabled = @isEnabled, launch_command = @launchCommand, stop_command = @stopCommand, launch_cwd = @launchCwd
          WHERE id = @id`,
       ).run({
         id,
@@ -115,6 +119,7 @@ class BackendRegistry {
         apiType: body.apiType ?? existing.apiType ?? "openai",
         isEnabled: nextEnabled ? 1 : 0,
         launchCommand: nextLaunchCommand,
+        stopCommand: nextStopCommand,
         launchCwd: nextLaunchCwd,
       });
 

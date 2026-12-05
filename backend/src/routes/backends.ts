@@ -20,22 +20,37 @@ function toBackendInfo(b: ResolvedBackend, status: BackendInfo["status"] = "unkn
     apiType: b.apiType ?? "openai",
     isEnabled: b.isEnabled,
     launchCommand: b.launchCommand,
+    stopCommand: b.stopCommand,
     launchCwd: b.launchCwd,
-    process: b.launchCommand ? backendProcessManager.getInfo(b.id) : null,
+    process: b.launchCommand || b.stopCommand ? backendProcessManager.getInfo(b.id) : null,
   };
 }
 
-type LifecycleSnapshot = Pick<ResolvedBackend, "isEnabled" | "launchCommand" | "launchCwd">;
+type LifecycleSnapshot = Pick<ResolvedBackend, "isEnabled" | "launchCommand" | "stopCommand" | "launchCwd">;
 
 /**
- * Brings the managed launch command in line with a backend's new configuration:
- * disabling (or removing the command) stops it, enabling starts it, and changing the
- * command or working directory restarts a running process.
+ * Brings the managed launch/stop commands in line with a backend's new configuration:
+ * disabling (or removing the launch command) stops it (running any stopCommand), enabling starts it,
+ * and changing the launch command or working directory restarts a running process.
  */
 async function applyLifecycle(before: LifecycleSnapshot, after: ResolvedBackend): Promise<void> {
   try {
-    if (!after.isEnabled || !after.launchCommand) {
-      await backendProcessManager.stop(after.id);
+    if (!after.isEnabled) {
+      if (before.isEnabled || backendProcessManager.isRunning(after.id)) {
+        await backendProcessManager.stop(after.id, undefined, {
+          stopCommand: after.stopCommand ?? before.stopCommand,
+          cwd: after.launchCwd ?? before.launchCwd,
+        });
+      }
+      return;
+    }
+    if (!after.launchCommand) {
+      if (before.launchCommand || backendProcessManager.isRunning(after.id)) {
+        await backendProcessManager.stop(after.id, undefined, {
+          stopCommand: after.stopCommand ?? before.stopCommand,
+          cwd: after.launchCwd ?? before.launchCwd,
+        });
+      }
       return;
     }
     const justEnabled = !before.isEnabled;
@@ -101,7 +116,7 @@ export async function backendsRoutes(app: FastifyInstance) {
 
     try {
       const created = backendRegistry.add(body as BackendWriteBody & { id: string });
-      await applyLifecycle({ isEnabled: false, launchCommand: null, launchCwd: null }, created);
+      await applyLifecycle({ isEnabled: false, launchCommand: null, stopCommand: null, launchCwd: null }, created);
       const status = await syncSingleBackend(created);
       return reply.code(201).send(toBackendInfo(created, status));
     } catch (err) {
@@ -186,10 +201,16 @@ export async function backendsRoutes(app: FastifyInstance) {
     return { lines: backendProcessManager.getLogs(id) };
   });
 
-  /** DELETE /api/backends/:id -- remove a backend (stopping its launch command first). */
+  /** DELETE /api/backends/:id -- remove a backend (stopping its launch command / running stop command first). */
   app.delete("/api/backends/:id", async (req: FastifyRequest, reply: FastifyReply) => {
     const { id } = req.params as { id: string };
-    await backendProcessManager.stop(id);
+    const existing = backendRegistry.getById(id);
+    if (existing && (existing.isEnabled || backendProcessManager.isRunning(id))) {
+      await backendProcessManager.stop(id, undefined, {
+        stopCommand: existing.stopCommand,
+        cwd: existing.launchCwd,
+      });
+    }
     const removed = backendRegistry.remove(id);
     if (!removed) {
       return reply.code(404).send({ error: { message: `Backend "${id}" not found.` } });

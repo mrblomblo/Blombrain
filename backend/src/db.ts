@@ -1,8 +1,9 @@
 import Database from "better-sqlite3";
 import crypto from "node:crypto";
-import { copyFileSync, cpSync, existsSync, mkdirSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { DATA_DIR, MIGRATE_FROM_DIR } from "./paths.js";
+import { parseSkillMarkdown } from "./utils/skillFrontmatter.js";
 
 export { DATA_DIR };
 
@@ -774,7 +775,43 @@ const migration11: Migration = {
   },
 };
 
-const migrations: Migration[] = [migration1, migration2, migration3, migration4, migration5, migration6, migration7, migration8, migration9, migration10, migration11];
+const migration12: Migration = {
+  version: 12,
+  description: "Add backends.stop_command and repair multiline YAML skill descriptions",
+  run: () => {
+    const backendCols = (db.pragma("table_info(backends)") as { name: string }[]).map((c) => c.name);
+    if (!backendCols.includes("stop_command")) {
+      db.exec(`ALTER TABLE backends ADD COLUMN stop_command TEXT`);
+    }
+
+    // Repair any already-imported skills whose description was parsed as a bare YAML block scalar indicator
+    try {
+      const brokenSkills = db
+        .prepare("SELECT id, description, dir_path FROM skills WHERE dir_path IS NOT NULL")
+        .all() as Array<{ id: string; description: string; dir_path: string }>;
+      const upd = db.prepare("UPDATE skills SET description = ?, instructions = ? WHERE id = ?");
+      const blockIndicatorRe = /^[|>](?:[+-]\d*|\d+[+-]?)?$/;
+      for (const sk of brokenSkills) {
+        if (!blockIndicatorRe.test((sk.description ?? "").trim())) continue;
+        const candidates = [
+          path.join(sk.dir_path, "SKILL.md"),
+          path.join(sk.dir_path, "skill.md"),
+        ];
+        const skillMdPath = candidates.find((p) => existsSync(p));
+        if (!skillMdPath) continue;
+        try {
+          const raw = readFileSync(skillMdPath, "utf-8");
+          const parsed = parseSkillMarkdown(raw);
+          if (parsed.description && !blockIndicatorRe.test(parsed.description.trim())) {
+            upd.run(parsed.description, parsed.instructions, sk.id);
+          }
+        } catch { }
+      }
+    } catch { }
+  },
+};
+
+const migrations: Migration[] = [migration1, migration2, migration3, migration4, migration5, migration6, migration7, migration8, migration9, migration10, migration11, migration12];
 
 const currentVersion = db.pragma("user_version", { simple: true }) as number;
 

@@ -31,7 +31,7 @@
   }));
 
   let activeMode = $state<"list" | "import" | "manual">("list");
-  let previewSkill = $state<SkillInfo | null>(null);
+  let previewSkillId = $state<string | null>(null);
   let editingId = $state<string | null>(null);
 
   let isDragging = $state(false);
@@ -82,6 +82,7 @@
   }
 
   function startEdit(skill: SkillInfo) {
+    previewSkillId = null;
     editingId = skill.id;
     name = skill.name;
     description = skill.description;
@@ -309,6 +310,9 @@
 
     try {
       await deleteSkill(skill.id);
+      if (previewSkillId === skill.id) {
+        previewSkillId = null;
+      }
       await queryClient.invalidateQueries({ queryKey: ["skills"] });
     } catch (err: any) {
       alert("Failed to delete skill: " + (err?.message || String(err)));
@@ -343,34 +347,6 @@
       </div>
     {/if}
   </div>
-
-  {#if previewSkill}
-    <div class="rounded-xl border border-line bg-bg-elevated p-4 space-y-3">
-      <div class="flex items-center justify-between">
-        <h4 class="text-sm font-semibold text-fg flex items-center gap-2">
-          <BookOpen size={16} /> Skill Review: {previewSkill.name}
-        </h4>
-        <Button variant="ghost" size="sm" onclick={() => (previewSkill = null)}>
-          Close Preview
-        </Button>
-      </div>
-      <p class="text-xs text-fg-subtle">{previewSkill.description}</p>
-      {#if previewSkill.dirPath}
-        <div class="text-[11px] font-mono text-fg-muted truncate">
-          <span class="font-semibold text-fg-subtle">Directory:</span>
-          {previewSkill.dirPath}
-        </div>
-      {/if}
-      <div
-        class="flex items-center gap-2 text-[10px] font-mono text-fg-subtle bg-bg p-2 rounded border border-line/50"
-      >
-        <ShieldCheck size={12} class="text-success" />
-        <span>Content Hash: {previewSkill.contentHash.slice(0, 16)}…</span>
-      </div>
-      <pre
-        class="max-h-60 overflow-y-auto rounded-md border border-line bg-bg p-3 text-xs font-mono text-fg whitespace-pre-wrap">{previewSkill.instructions}</pre>
-    </div>
-  {/if}
 
   {#if activeMode === "import"}
     <div
@@ -580,65 +556,104 @@
   {:else if skillsQuery.data && skillsQuery.data.length > 0}
     <div class="space-y-3">
       {#each skillsQuery.data as skill (skill.id)}
-        <div
-          class="flex items-center justify-between rounded-xl border border-line bg-bg-elevated p-3.5"
-        >
-          <div class="flex items-center gap-3">
-            <div
-              class="flex h-9 w-9 items-center justify-center rounded-lg bg-bg-inset border border-line text-fg-muted"
-            >
-              <BookOpen size={18} />
+        {#if previewSkillId === skill.id}
+          <div class="rounded-xl border border-line bg-bg-elevated p-4 space-y-3">
+            <div class="flex items-center justify-between gap-3">
+              <h4 class="min-w-0 text-sm font-semibold text-fg flex items-center gap-2">
+                <BookOpen size={16} class="shrink-0" />
+                <span class="truncate">Skill Review: {skill.name}</span>
+              </h4>
+              <Button
+                variant="ghost"
+                size="sm"
+                class="shrink-0"
+                onclick={() => (previewSkillId = null)}
+              >
+                Close Preview
+              </Button>
             </div>
-            <div>
-              <div class="flex items-center gap-2">
-                <span class="font-medium text-sm text-fg">{skill.name}</span>
-                {#if !skill.isEnabled}
-                  <span
-                    class="rounded bg-bg-inset px-1.5 py-0.5 text-[10px] font-medium text-fg-subtle"
-                  >
-                    Disabled
-                  </span>
-                {/if}
+            <p class="text-xs text-fg-subtle whitespace-pre-line">{skill.description}</p>
+            {#if skill.dirPath}
+              <div class="text-[11px] font-mono text-fg-muted truncate" title={skill.dirPath}>
+                <span class="font-semibold text-fg-subtle">Directory:</span>
+                {skill.dirPath}
               </div>
-              <p class="text-xs text-fg-subtle truncate max-w-md mt-0.5">
-                {skill.description}
-              </p>
+            {/if}
+            <div
+              class="flex items-center gap-2 text-[10px] font-mono text-fg-subtle bg-bg p-2 rounded border border-line/50"
+            >
+              <ShieldCheck size={12} class="text-success shrink-0" />
+              <span class="truncate">Content Hash: {skill.contentHash.slice(0, 16)}…</span>
+            </div>
+            <pre
+              class="max-h-60 overflow-y-auto rounded-md border border-line bg-bg p-3 text-xs font-mono text-fg whitespace-pre-wrap">{skill.instructions}</pre>
+          </div>
+        {:else}
+          <div
+            class="flex items-center justify-between gap-3 rounded-xl border border-line bg-bg-elevated p-3.5"
+          >
+            <div class="flex min-w-0 flex-1 items-center gap-3">
+              <div
+                class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-bg-inset border border-line text-fg-muted"
+              >
+                <BookOpen size={18} />
+              </div>
+              <div class="min-w-0 flex-1">
+                <div class="flex min-w-0 items-center gap-2">
+                  <span class="font-medium text-sm text-fg truncate">{skill.name}</span>
+                  {#if !skill.isEnabled}
+                    <span
+                      class="shrink-0 rounded bg-bg-inset px-1.5 py-0.5 text-[10px] font-medium text-fg-subtle"
+                    >
+                      Disabled
+                    </span>
+                  {/if}
+                </div>
+                <p
+                  class="text-xs text-fg-subtle truncate mt-0.5"
+                  title={skill.description}
+                >
+                  {skill.description}
+                </p>
+              </div>
+            </div>
+
+            <div class="flex shrink-0 items-center gap-2">
+              <ToggleSwitch
+                id="skill-enable-{skill.id}"
+                checked={skill.isEnabled}
+                onchange={(checked) => handleToggleEnabled(skill, checked)}
+                label="Enable {skill.name}"
+              />
+              <Button
+                variant="default"
+                size="icon"
+                class="h-7! w-7!"
+                title="Preview {skill.name}"
+                aria-label="Preview {skill.name}"
+                onclick={() => (previewSkillId = skill.id)}
+              >
+                <Eye size={14} />
+              </Button>
+              <Button
+                variant="default"
+                size="sm"
+                aria-label="Edit {skill.name}"
+                onclick={() => startEdit(skill)}
+              >
+                Edit
+              </Button>
+              <button
+                type="button"
+                onclick={() => handleDelete(skill)}
+                aria-label="Delete {skill.name}"
+                class="flex h-7 w-7 items-center justify-center rounded-md text-fg-muted transition-colors cursor-pointer hover:bg-bg hover:text-danger disabled:pointer-events-none disabled:opacity-40"
+              >
+                <Trash2 size={13} />
+              </button>
             </div>
           </div>
-
-          <div class="flex items-center gap-2">
-            <ToggleSwitch
-              id="skill-enable-{skill.id}"
-              checked={skill.isEnabled}
-              onchange={(checked) => handleToggleEnabled(skill, checked)}
-              label="Enable {skill.name}"
-            />
-            <Button
-              variant="ghost"
-              size="sm"
-              aria-label="Preview {skill.name}"
-              onclick={() => (previewSkill = skill)}
-            >
-              <Eye size={14} class="mr-1" /> Preview
-            </Button>
-            <Button
-              variant="default"
-              size="sm"
-              aria-label="Edit {skill.name}"
-              onclick={() => startEdit(skill)}
-            >
-              Edit
-            </Button>
-            <button
-              type="button"
-              onclick={() => handleDelete(skill)}
-              aria-label="Delete {skill.name}"
-              class="flex h-7 w-7 items-center justify-center rounded-md text-fg-muted transition-colors cursor-pointer hover:bg-bg hover:text-danger disabled:pointer-events-none disabled:opacity-40"
-            >
-              <Trash2 size={13} />
-            </button>
-          </div>
-        </div>
+        {/if}
       {/each}
     </div>
   {:else if activeMode === "list"}

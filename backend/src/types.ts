@@ -12,6 +12,7 @@ export interface BackendRow {
   api_type: "openai" | "ollama" | "lmstudio";
   is_enabled?: number;
   launch_command?: string | null;
+  stop_command?: string | null;
   launch_cwd?: string | null;
 }
 
@@ -27,6 +28,8 @@ export interface ResolvedBackend {
   isEnabled: boolean;
   /** Shell command started with the app and stopped when the backend is disabled. */
   launchCommand: string | null;
+  /** Optional shell command executed when stopping, restarting, disabling, or closing Blombrain. */
+  stopCommand: string | null;
   launchCwd: string | null;
 }
 
@@ -53,8 +56,9 @@ export interface BackendInfo {
   apiType: "openai" | "ollama" | "lmstudio";
   isEnabled: boolean;
   launchCommand: string | null;
+  stopCommand: string | null;
   launchCwd: string | null;
-  /** Null when the backend has no launch command configured. */
+  /** Null when the backend has neither a launch nor a stop command configured. */
   process: BackendProcessInfo | null;
 }
 
@@ -68,6 +72,8 @@ export interface BackendWriteBody {
   apiType?: "openai" | "ollama" | "lmstudio";
   /** undefined keeps the current value; null or "" clears it. */
   launchCommand?: string | null;
+  /** undefined keeps the current value; null or "" clears it. */
+  stopCommand?: string | null;
   launchCwd?: string | null;
   isEnabled?: boolean;
 }

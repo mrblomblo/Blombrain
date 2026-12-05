@@ -19,6 +19,7 @@ export interface BackendInfo {
   apiType?: string;
   isEnabled: boolean;
   launchCommand: string | null;
+  stopCommand: string | null;
   launchCwd: string | null;
   process: BackendProcessInfo | null;
 }
@@ -38,6 +39,7 @@ export interface BackendCreateBody {
   apiKey?: string;
   apiType?: string;
   launchCommand?: string | null;
+  stopCommand?: string | null;
   launchCwd?: string | null;
   isEnabled?: boolean;
 }
@@ -50,6 +52,7 @@ export interface BackendUpdateBody {
   apiKey?: string;
   apiType?: string;
   launchCommand?: string | null;
+  stopCommand?: string | null;
   launchCwd?: string | null;
   isEnabled?: boolean;
 }

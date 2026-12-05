@@ -654,7 +654,7 @@ describe("Workspace Attachment & Security Utilities", () => {
 
     // 16. Verify xhigh reasoning effort passes through openAIAdapter
     const xhighReq = await openAIAdapter.buildRequest({
-      backend: { id: "b1", name: "Test", baseUrl: "http://127.0.0.1:1234", prefix: "t", apiType: "openai", isEnabled: true, launchCommand: null, launchCwd: null },
+      backend: { id: "b1", name: "Test", baseUrl: "http://127.0.0.1:1234", prefix: "t", apiType: "openai", isEnabled: true, launchCommand: null, stopCommand: null, launchCwd: null },
       modelId: "test-model",
       messages: [{ role: "user", content: "hi" }],
       extraParams: { reasoning_effort: "xhigh" },

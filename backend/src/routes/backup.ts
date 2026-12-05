@@ -305,8 +305,8 @@ export async function backupRoutes(app: FastifyInstance) {
             // inserted DISABLED: a backup file must never make the app run a shell command
             // until the user has reviewed it and explicitly enabled the backend.
             const stmt = db.prepare(
-              `INSERT INTO backends (id, name, base_url, prefix, api_key, api_type, is_enabled, launch_command, launch_cwd)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+              `INSERT INTO backends (id, name, base_url, prefix, api_key, api_type, is_enabled, launch_command, stop_command, launch_cwd)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(id) DO UPDATE SET
                  name = excluded.name,
                  base_url = excluded.base_url,
@@ -319,6 +319,8 @@ export async function backupRoutes(app: FastifyInstance) {
               try {
                 const launchCommand =
                   typeof b.launch_command === "string" && b.launch_command.trim() ? b.launch_command.trim() : null;
+                const stopCommand =
+                  typeof b.stop_command === "string" && b.stop_command.trim() ? b.stop_command.trim() : null;
                 const launchCwd =
                   typeof b.launch_cwd === "string" && b.launch_cwd.trim() ? b.launch_cwd.trim() : null;
                 stmt.run(
@@ -328,8 +330,9 @@ export async function backupRoutes(app: FastifyInstance) {
                   b.prefix,
                   b.api_key ?? null,
                   b.api_type || "openai",
-                  launchCommand || b.is_enabled === 0 ? 0 : 1,
+                  launchCommand || stopCommand || b.is_enabled === 0 ? 0 : 1,
                   launchCommand,
+                  stopCommand,
                   launchCwd
                 );
                 counts.backends++;
