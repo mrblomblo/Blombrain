@@ -135,7 +135,7 @@ const WORKSPACE_TOOL_ALIASES: Record<string, string> = {
   execute_command: "workspace_run",
 };
 
-const WORKSPACE_READ_TOOLS = new Set(["workspace_list", "workspace_read", "workspace_search"]);
+const WORKSPACE_READ_TOOLS = new Set(["workspace_list", "workspace_read", "workspace_search", "workspace_run"]);
 const WORKSPACE_ALL_TOOLS = new Set([
   "workspace_list",
   "workspace_read",

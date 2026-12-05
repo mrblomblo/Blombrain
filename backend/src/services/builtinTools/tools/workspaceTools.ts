@@ -1,8 +1,16 @@
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { BuiltInToolContext, BuiltInToolDefinition } from "../types.js";
-import { requestToolApproval } from "../../toolApproval.js";
+import { requestToolApproval, requestToolApprovalWithOptions } from "../../toolApproval.js";
+import {
+  collectSensitiveWorkspaceFiles,
+  commandLooksNetworkBound,
+  diffWorkspaceSnapshots,
+  executeInSandbox,
+  isClearlyReadOnlyOfflineCommand,
+  resolveActiveSandbox,
+  snapshotWorkspaceTextFiles,
+} from "../../sandbox/index.js";
 import {
   isLikelyBinaryBuffer,
   listWorkspaceEntries,
@@ -1034,13 +1042,13 @@ export const workspaceRunToolDef: BuiltInToolDefinition = {
   name: "workspace_run",
   category: "workspace",
   description:
-    "Propose and run a shell verification command (such as 'npm test', 'cargo check', 'pytest', or a linter/build script) inside the attached project workspace. Requires explicit user approval per command before execution.",
+    "Run a terminal command inside the attached project workspace within an OS/container sandbox (supports standard shell commands such as curl, rm, touch, cat, echo, grep, find, git, python3, npm test, cargo check, pipes, and redirections). Clearly read-only offline inspection commands auto-approve in a read-only offline sandbox; write, network, or build commands require user approval before execution.",
   parameters: {
     type: "object",
     properties: {
       command: {
         type: "string",
-        description: "The shell command to execute inside the workspace.",
+        description: "The shell command to execute inside the sandboxed workspace.",
       },
       cwd: {
         type: "string",
@@ -1053,23 +1061,15 @@ export const workspaceRunToolDef: BuiltInToolDefinition = {
     },
     required: ["command"],
   },
-  isAvailable: (ctx?: BuiltInToolContext) =>
-    Boolean(ctx?.workspacePath && ctx?.workspaceWriteEnabled),
+  isAvailable: (ctx?: BuiltInToolContext) => Boolean(ctx?.workspacePath),
   cacheable: false,
   execute: async (args: Record<string, any>, ctx: BuiltInToolContext) => {
     if (!ctx.workspacePath) {
       return { content: "Error: No workspace is attached to this conversation.", isError: true };
     }
-    if (!ctx.workspaceWriteEnabled) {
-      return {
-        content:
-          "Error: Workspace write access is disabled (read-only mode). Enable write access in the workspace controls to run commands.",
-        isError: true,
-      };
-    }
 
-    const command = String(args.command || "").trim();
-    if (!command) {
+    const originalCommand = String(args.command || "").trim();
+    if (!originalCommand) {
       return { content: "Error: 'command' parameter is required.", isError: true };
     }
 
@@ -1085,124 +1085,238 @@ export const workspaceRunToolDef: BuiltInToolDefinition = {
       }
 
       const displayCwd = cwdTarget.relPath || ".";
+      const resolvedSandbox = await resolveActiveSandbox();
+      if (!resolvedSandbox.kind) {
+        return {
+          content: `Error: Cannot execute terminal command because no working sandbox is available. ${resolvedSandbox.detail}`,
+          isError: true,
+          commandPreview: originalCommand,
+          cwd: displayCwd,
+        };
+      }
 
-      if (!ctx.autoApproveCommands) {
-        const decision = await requestToolApproval({
+      const isReadOnlyAutoApproved = isClearlyReadOnlyOfflineCommand(originalCommand);
+      let executedCommand = originalCommand;
+      let commandEdited = false;
+      let effectiveReadOnly = isReadOnlyAutoApproved ? true : !ctx.workspaceWriteEnabled;
+      const allowNetworkDefault = isReadOnlyAutoApproved ? false : Boolean(ctx.networkToolsEnabled);
+      let effectiveAllowNetwork = allowNetworkDefault;
+      const networkHint = !isReadOnlyAutoApproved && commandLooksNetworkBound(originalCommand);
+
+      if (!isReadOnlyAutoApproved && !ctx.autoApproveCommands) {
+        const resolution = await requestToolApprovalWithOptions({
           conversationId: ctx.conversationId,
           callId: ctx.callId,
           toolName: "workspace_run",
           args,
-          commandPreview: command,
+          commandPreview: originalCommand,
           cwd: displayCwd,
-          message: `Approve running '${command}' in '${displayCwd}'?`,
+          sandboxKind: resolvedSandbox.kind,
+          sandboxReadOnly: effectiveReadOnly,
+          allowNetworkDefault,
+          networkHint,
+          editableCommand: true,
+          message:
+            resolvedSandbox.kind === "unsandboxed"
+              ? `Approve running UNSANDBOXED command in '${displayCwd}'?`
+              : `Approve running command in '${displayCwd}'?`,
           emitEvent: ctx.emitEvent,
           abortSignal: ctx.abortSignal,
         });
-        if (decision !== "approved" && decision !== "approved_all_turn") {
+
+        if (resolution.decision !== "approved" && resolution.decision !== "approved_all_turn") {
           return {
-            content: `User rejected running command: ${command}`,
+            content: `User rejected running command: ${originalCommand}`,
             isError: true,
-            commandPreview: command,
+            commandPreview: originalCommand,
+            sandboxKind: resolvedSandbox.kind,
+            sandboxReadOnly: effectiveReadOnly,
+            allowNetwork: effectiveAllowNetwork,
             cwd: displayCwd,
           };
         }
-        ctx.emitEvent?.("tool_execution", {
-          callId: ctx.callId,
-          toolName: "workspace_run",
-          args,
-          cacheable: false,
-          commandPreview: command,
-          cwd: displayCwd,
-          status: "executing",
-        });
+
+        if (typeof resolution.editedCommand === "string" && resolution.editedCommand.trim()) {
+          const trimmedEdited = resolution.editedCommand.trim();
+          if (trimmedEdited !== originalCommand) {
+            executedCommand = trimmedEdited;
+            commandEdited = true;
+          }
+        }
+        if (resolution.allowNetwork !== undefined) {
+          effectiveAllowNetwork = Boolean(resolution.allowNetwork);
+        }
       }
 
-      return await new Promise((resolve) => {
-        const MAX_OUTPUT_BYTES = 64 * 1024;
-        let outBuf = "";
-        let errBuf = "";
-        let timedOut = false;
-
-        const child = spawn(command, {
-          cwd: cwdTarget.realPath,
-          shell: true,
-          env: { ...process.env, CI: "1" },
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-
-        const timer = setTimeout(() => {
-          timedOut = true;
-          try {
-            child.kill("SIGTERM");
-            setTimeout(() => {
-              try {
-                child.kill("SIGKILL");
-              } catch { }
-            }, 1500);
-          } catch { }
-        }, timeoutSec * 1000);
-
-        const onAbort = () => {
-          try {
-            child.kill("SIGTERM");
-          } catch { }
-        };
-        ctx.abortSignal?.addEventListener("abort", onAbort, { once: true });
-
-        child.stdout?.on("data", (chunk: Buffer) => {
-          if (outBuf.length < MAX_OUTPUT_BYTES) {
-            outBuf += chunk.toString("utf-8").slice(0, MAX_OUTPUT_BYTES - outBuf.length);
-          }
-        });
-
-        child.stderr?.on("data", (chunk: Buffer) => {
-          if (errBuf.length < MAX_OUTPUT_BYTES) {
-            errBuf += chunk.toString("utf-8").slice(0, MAX_OUTPUT_BYTES - errBuf.length);
-          }
-        });
-
-        child.on("error", (err) => {
-          clearTimeout(timer);
-          ctx.abortSignal?.removeEventListener("abort", onAbort);
-          resolve({
-            content: `Error spawning command '${command}': ${err.message}`,
-            isError: true,
-            commandPreview: command,
-            cwd: displayCwd,
-          });
-        });
-
-        child.on("close", (code, signal) => {
-          clearTimeout(timer);
-          ctx.abortSignal?.removeEventListener("abort", onAbort);
-          const parts: string[] = [
-            `Command: ${command}`,
-            `Directory: ${displayCwd}`,
-            timedOut
-              ? `Status: Timed out after ${timeoutSec}s`
-              : `Exit code: ${code ?? "null"}${signal ? ` (signal ${signal})` : ""}`,
-          ];
-          if (outBuf.trim()) {
-            parts.push(`\n--- stdout ---\n${outBuf.trim()}`);
-          }
-          if (errBuf.trim()) {
-            parts.push(`\n--- stderr ---\n${errBuf.trim()}`);
-          }
-          if (!outBuf.trim() && !errBuf.trim()) {
-            parts.push("\n(no stdout/stderr output)");
-          }
-          resolve({
-            content: parts.join("\n"),
-            isError: timedOut || (code !== 0 && code !== null),
-            commandPreview: command,
-            cwd: displayCwd,
-          });
-        });
+      ctx.emitEvent?.("tool_execution", {
+        callId: ctx.callId,
+        toolName: "workspace_run",
+        args,
+        cacheable: false,
+        commandPreview: executedCommand,
+        ...(commandEdited ? { originalCommand, commandEdited: true } : {}),
+        sandboxKind: resolvedSandbox.kind,
+        sandboxReadOnly: effectiveReadOnly,
+        allowNetwork: effectiveAllowNetwork,
+        cwd: displayCwd,
+        status: "executing",
       });
+
+      const maskedRelPaths = collectSensitiveWorkspaceFiles(ctx.workspacePath);
+      const beforeSnapshot = !effectiveReadOnly
+        ? snapshotWorkspaceTextFiles(ctx.workspacePath)
+        : null;
+
+      let liveOutputBuf = "";
+      let lastProgressAt = 0;
+
+      const execRes = await executeInSandbox({
+        command: executedCommand,
+        workspaceRoot: ctx.workspacePath,
+        relCwd: displayCwd,
+        readOnly: effectiveReadOnly,
+        allowNetwork: effectiveAllowNetwork,
+        timeoutSec,
+        maskedRelPaths,
+        abortSignal: ctx.abortSignal,
+        onOutput: (chunk) => {
+          liveOutputBuf += chunk.text;
+          if (liveOutputBuf.length > 8192) {
+            liveOutputBuf = liveOutputBuf.slice(-8192);
+          }
+          const now = Date.now();
+          if (now - lastProgressAt >= 180) {
+            lastProgressAt = now;
+            ctx.emitEvent?.("tool_progress", {
+              callId: ctx.callId,
+              toolName: "workspace_run",
+              args,
+              liveOutput: liveOutputBuf,
+              message: `Running (${resolvedSandbox.kind})...`,
+            });
+          }
+        },
+      });
+
+      // Track workspace file side effects (artifacts + revert checkpoints) for mutating commands
+      const changedSummaries: string[] = [];
+      let primaryCheckpointId: string | undefined;
+
+      if (!effectiveReadOnly && beforeSnapshot) {
+        const afterSnapshot = snapshotWorkspaceTextFiles(ctx.workspacePath);
+        const diff = diffWorkspaceSnapshots(beforeSnapshot, afterSnapshot);
+        const MAX_TRACKED_CHANGES = 40;
+        let trackedCount = 0;
+
+        for (const created of diff.created) {
+          if (trackedCount >= MAX_TRACKED_CHANGES) break;
+          trackedCount++;
+          changedSummaries.push(`+ ${created.relPath}`);
+          const cp = recordWorkspaceCheckpoint({
+            conversationId: ctx.conversationId,
+            toolName: "workspace_run",
+            workspaceRoot: ctx.workspacePath,
+            relPath: created.relPath,
+            action: "create",
+            previousContent: null,
+            newContent: created.content,
+          });
+          if (!primaryCheckpointId) primaryCheckpointId = cp;
+          upsertWorkspaceFileArtifact({
+            conversationId: ctx.conversationId,
+            relPath: created.relPath,
+            absPath: created.absPath,
+            emitEvent: ctx.emitEvent,
+          });
+        }
+
+        for (const mod of diff.modified) {
+          if (trackedCount >= MAX_TRACKED_CHANGES) break;
+          trackedCount++;
+          changedSummaries.push(`~ ${mod.after.relPath}`);
+          const cp = recordWorkspaceCheckpoint({
+            conversationId: ctx.conversationId,
+            toolName: "workspace_run",
+            workspaceRoot: ctx.workspacePath,
+            relPath: mod.after.relPath,
+            action: "overwrite",
+            previousContent: mod.before.content,
+            newContent: mod.after.content,
+          });
+          if (!primaryCheckpointId) primaryCheckpointId = cp;
+          upsertWorkspaceFileArtifact({
+            conversationId: ctx.conversationId,
+            relPath: mod.after.relPath,
+            absPath: mod.after.absPath,
+            emitEvent: ctx.emitEvent,
+          });
+        }
+
+        for (const del of diff.deleted) {
+          if (trackedCount >= MAX_TRACKED_CHANGES) break;
+          trackedCount++;
+          changedSummaries.push(`- ${del.relPath}`);
+          const cp = recordWorkspaceCheckpoint({
+            conversationId: ctx.conversationId,
+            toolName: "workspace_run",
+            workspaceRoot: ctx.workspacePath,
+            relPath: del.relPath,
+            action: "delete",
+            previousContent: del.content,
+            newContent: null,
+          });
+          if (!primaryCheckpointId) primaryCheckpointId = cp;
+          removeWorkspaceFileArtifact(ctx.conversationId, del.relPath);
+        }
+      }
+
+      const modeDesc = `${execRes.sandboxKind} (${effectiveReadOnly ? "read-only" : "read-write"}, ${effectiveAllowNetwork ? "network" : "offline"})`;
+      const parts: string[] = [];
+      if (commandEdited) {
+        parts.push(`Original proposed command: ${originalCommand}`);
+        parts.push(`User-edited command executed: ${executedCommand}`);
+      } else {
+        parts.push(`Command: ${executedCommand}`);
+      }
+      parts.push(`Directory: ${displayCwd}`);
+      parts.push(`Sandbox: ${modeDesc}`);
+      parts.push(
+        execRes.timedOut
+          ? `Status: Timed out after ${timeoutSec}s`
+          : execRes.aborted
+            ? `Status: Aborted by user`
+            : `Exit code: ${execRes.exitCode ?? "null"}${execRes.signal ? ` (signal ${execRes.signal})` : ""}`
+      );
+
+      if (changedSummaries.length > 0) {
+        parts.push(`Workspace changes: ${changedSummaries.join(", ")}`);
+      }
+      if (execRes.stdout.trim()) {
+        parts.push(`\n--- stdout ---\n${execRes.stdout.trim()}`);
+      }
+      if (execRes.stderr.trim()) {
+        parts.push(`\n--- stderr ---\n${execRes.stderr.trim()}`);
+      }
+      if (!execRes.stdout.trim() && !execRes.stderr.trim()) {
+        parts.push("\n(no stdout/stderr output)");
+      }
+
+      return {
+        content: parts.join("\n"),
+        isError: execRes.timedOut || execRes.aborted || (execRes.exitCode !== 0 && execRes.exitCode !== null),
+        commandPreview: executedCommand,
+        ...(commandEdited ? { originalCommand, commandEdited: true } : {}),
+        sandboxKind: execRes.sandboxKind,
+        sandboxReadOnly: effectiveReadOnly,
+        allowNetwork: effectiveAllowNetwork,
+        ...(primaryCheckpointId ? { checkpointId: primaryCheckpointId } : {}),
+        cwd: displayCwd,
+      };
     } catch (err: any) {
       return {
         content: `Error running workspace command: ${err?.message || String(err)}`,
         isError: true,
+        commandPreview: originalCommand,
       };
     }
   },

@@ -757,7 +757,24 @@ const migration10: Migration = {
   },
 };
 
-const migrations: Migration[] = [migration1, migration2, migration3, migration4, migration5, migration6, migration7, migration8, migration9, migration10];
+const migration11: Migration = {
+  version: 11,
+  description: "Add workspace terminal sandbox settings (sandbox_provider, sandbox_docker_image, sandbox_allow_unsandboxed) to global_settings",
+  run: () => {
+    const gsCols = (db.pragma("table_info(global_settings)") as { name: string }[]).map((c) => c.name);
+    if (!gsCols.includes("sandbox_provider")) {
+      db.exec(`ALTER TABLE global_settings ADD COLUMN sandbox_provider TEXT NOT NULL DEFAULT 'auto'`);
+    }
+    if (!gsCols.includes("sandbox_docker_image")) {
+      db.exec(`ALTER TABLE global_settings ADD COLUMN sandbox_docker_image TEXT NOT NULL DEFAULT 'alpine:3.21'`);
+    }
+    if (!gsCols.includes("sandbox_allow_unsandboxed")) {
+      db.exec(`ALTER TABLE global_settings ADD COLUMN sandbox_allow_unsandboxed INTEGER NOT NULL DEFAULT 0`);
+    }
+  },
+};
+
+const migrations: Migration[] = [migration1, migration2, migration3, migration4, migration5, migration6, migration7, migration8, migration9, migration10, migration11];
 
 const currentVersion = db.pragma("user_version", { simple: true }) as number;
 

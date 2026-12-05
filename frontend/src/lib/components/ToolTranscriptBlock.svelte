@@ -8,8 +8,11 @@
     XCircle,
     Ban,
     ShieldAlert,
+    ShieldCheck,
     RotateCcw,
     Terminal,
+    Globe,
+    Pencil,
   } from "@lucide/svelte";
   import { slide } from "svelte/transition";
   import { submitToolApproval } from "../api";
@@ -21,6 +24,27 @@
   let approvalError = $state<string | null>(null);
   let isReverting = $state(false);
   let revertError = $state<string | null>(null);
+  let editedCommandDraft = $state("");
+  let allowNetworkChoice = $state(false);
+  let initializedApprovalCallId = $state<string | null>(null);
+
+  $effect(() => {
+    if (execution?.status === "awaiting_approval" && execution.callId !== initializedApprovalCallId) {
+      initializedApprovalCallId = execution.callId;
+      editedCommandDraft = execution.commandPreview || "";
+      allowNetworkChoice = Boolean(execution.allowNetworkDefault);
+      approvalError = null;
+    } else if (execution?.status !== "awaiting_approval" && initializedApprovalCallId === execution?.callId) {
+      initializedApprovalCallId = null;
+    }
+  });
+
+  let isCommandModified = $derived(
+    Boolean(
+      execution?.editableCommand &&
+        editedCommandDraft.trim() !== (execution.commandPreview || "").trim(),
+    ),
+  );
 
   let displayName = $derived.by(() => {
     if (!execution?.toolName) return "";
@@ -58,14 +82,26 @@
 
   async function handleApprovalDecision(approved: boolean, approveAllInTurn = false) {
     if (!execution?.callId || isSubmittingDecision) return;
+    if (approved && execution.editableCommand && !editedCommandDraft.trim()) {
+      approvalError = "Command cannot be empty.";
+      return;
+    }
     isSubmittingDecision = true;
     approvalError = null;
     try {
+      const options: { allowNetwork?: boolean; editedCommand?: string } = {};
+      if (execution.commandPreview !== undefined) {
+        options.allowNetwork = allowNetworkChoice;
+      }
+      if (approved && execution.editableCommand && editedCommandDraft.trim()) {
+        options.editedCommand = editedCommandDraft.trim();
+      }
       const res = await submitToolApproval(
         execution.callId,
         approved,
         chatStore.activeConversationId,
         approveAllInTurn,
+        options,
       );
       if (res && res.resolved === false) {
         approvalError = "Approval request expired or was already resolved.";
@@ -117,6 +153,24 @@
               : 'text-fg-subtle'}"
           />
           <span class="truncate">{displayName}</span>
+          {#if execution.commandEdited}
+            <span
+              class="shrink-0 inline-flex items-center gap-0.5 rounded bg-accent/15 border border-accent/30 px-1.5 py-0.2 text-[10px] font-medium text-accent"
+              title={execution.originalCommand ? `Original: ${execution.originalCommand}` : "Command edited before running"}
+            >
+              <Pencil size={9} />
+              <span>Edited</span>
+            </span>
+          {/if}
+          {#if execution.sandboxKind && execution.status !== "awaiting_approval"}
+            <span
+              class="hidden sm:inline-flex shrink-0 items-center rounded border px-1.5 py-0.2 font-mono text-[10px] {execution.sandboxKind === 'unsandboxed'
+                ? 'border-danger/40 bg-danger/10 text-danger'
+                : 'border-line bg-bg-inset text-fg-subtle'}"
+            >
+              {execution.sandboxKind}
+            </span>
+          {/if}
         </div>
 
         <span
@@ -173,42 +227,41 @@
     {#if execution.status === "awaiting_approval"}
       <div
         transition:slide={{ duration: 180 }}
-        class="mt-2 ml-4 rounded-xl border border-warning/40 bg-bg-elevated p-3 space-y-2.5 shadow-md"
+        data-approval-card={execution.callId}
+        class="mt-2 ml-4 rounded-xl border {execution.sandboxKind === 'unsandboxed'
+          ? 'border-danger/60'
+          : 'border-warning/40'} bg-bg-elevated p-3 space-y-2.5 shadow-md"
       >
+        <!-- Header row: title + sandbox status badges -->
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-1.5 text-xs font-semibold text-fg min-w-0">
-            <ShieldAlert size={14} class="text-warning shrink-0" />
+            <ShieldAlert
+              size={14}
+              class="{execution.sandboxKind === 'unsandboxed' ? 'text-danger' : 'text-warning'} shrink-0"
+            />
             <span class="truncate">{execution.message || `Approve ${displayName}?`}</span>
           </div>
-          <div class="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onclick={() => handleApprovalDecision(false, false)}
-              disabled={isSubmittingDecision}
-              class="rounded-lg border border-line bg-bg-inset px-2.5 py-1 text-xs font-medium text-fg-muted hover:bg-danger/15 hover:border-danger/50 hover:text-danger transition-colors cursor-pointer disabled:opacity-40"
-            >
-              Reject
-            </button>
-            {#if !execution.commandPreview}
-              <button
-                type="button"
-                onclick={() => handleApprovalDecision(true, true)}
-                disabled={isSubmittingDecision}
-                title="Approve this edit and automatically approve remaining file edits in this turn"
-                class="rounded-lg border border-accent/40 bg-accent/10 px-2.5 py-1 text-xs font-medium text-accent hover:bg-accent/20 transition-colors cursor-pointer disabled:opacity-40"
+          {#if execution.sandboxKind}
+            <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+              <span
+                class="inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10px] {execution.sandboxKind === 'unsandboxed'
+                  ? 'border-danger/50 bg-danger/15 text-danger font-semibold'
+                  : 'border-line bg-bg-inset text-fg-muted'}"
               >
-                Approve All (Turn)
-              </button>
-            {/if}
-            <button
-              type="button"
-              onclick={() => handleApprovalDecision(true, false)}
-              disabled={isSubmittingDecision}
-              class="rounded-lg bg-accent px-3 py-1 text-xs font-semibold text-accent-fg hover:opacity-90 transition-opacity cursor-pointer disabled:opacity-40"
-            >
-              {execution.commandPreview ? "Approve & Run" : "Approve"}
-            </button>
-          </div>
+                <ShieldCheck size={10} />
+                <span>
+                  {execution.sandboxKind === "unsandboxed"
+                    ? "UNSANDBOXED"
+                    : `Sandbox: ${execution.sandboxKind}`}
+                </span>
+              </span>
+              {#if execution.sandboxReadOnly !== undefined}
+                <span class="rounded-md border border-line bg-bg-inset px-1.5 py-0.5 font-mono text-[10px] text-fg-subtle">
+                  {execution.sandboxReadOnly ? "read-only" : "read-write"}
+                </span>
+              {/if}
+            </div>
+          {/if}
         </div>
 
         {#if approvalError}
@@ -217,18 +270,56 @@
           </div>
         {/if}
 
-        {#if execution.commandPreview}
-          <div class="rounded-lg border border-line bg-bg-inset p-2 font-mono text-[11px] space-y-1">
-            <div class="flex items-center gap-1.5 text-fg-subtle text-[10px]">
-              <Terminal size={11} class="text-accent" />
-              <span>Working directory: {execution.cwd || "."}</span>
+        <!-- Preview container (Command or Diff) -->
+        {#if execution.commandPreview !== undefined}
+          <div
+            data-approval-preview
+            class="rounded-lg border border-line bg-bg-inset p-2 font-mono text-[11px] space-y-1.5"
+          >
+            <div class="flex items-center justify-between gap-2 text-fg-subtle text-[10px]">
+              <div class="flex items-center gap-1.5 min-w-0">
+                <Terminal size={11} class="text-accent shrink-0" />
+                <span class="truncate">Working directory: {execution.cwd || "."}</span>
+              </div>
+              {#if execution.editableCommand}
+                <div class="flex items-center gap-1.5 shrink-0">
+                  {#if isCommandModified}
+                    <span class="text-accent font-sans font-medium">Edited</span>
+                    <button
+                      type="button"
+                      onclick={() => (editedCommandDraft = execution.commandPreview || "")}
+                      class="font-sans text-[10px] text-fg-subtle hover:text-fg underline cursor-pointer"
+                    >
+                      Reset
+                    </button>
+                  {:else}
+                    <span class="font-sans text-[10px] text-fg-subtle">Editable before running</span>
+                  {/if}
+                </div>
+              {/if}
             </div>
-            <div class="text-fg break-all select-all">$ {execution.commandPreview}</div>
+            {#if execution.editableCommand}
+              <div class="flex items-start gap-1.5">
+                <span class="text-accent select-none pt-1">$</span>
+                <textarea
+                  bind:value={editedCommandDraft}
+                  rows={Math.min(6, Math.max(1, editedCommandDraft.split("\n").length))}
+                  spellcheck={false}
+                  aria-label="Edit command before approval"
+                  class="w-full resize-y rounded border border-line/70 bg-bg px-2 py-1 font-mono text-[11px] text-fg focus:border-accent focus:outline-none"
+                ></textarea>
+              </div>
+            {:else}
+              <div class="text-fg break-all select-all">$ {execution.commandPreview}</div>
+            {/if}
           </div>
         {/if}
 
         {#if extractedDiffLines}
-          <div class="max-h-56 overflow-auto rounded-lg border border-line bg-bg font-mono text-[11px] p-1.5">
+          <div
+            data-approval-preview
+            class="max-h-56 overflow-auto rounded-lg border border-line bg-bg font-mono text-[11px] p-1.5"
+          >
             {#each extractedDiffLines as dLine}
               <div
                 class="whitespace-pre-wrap break-all px-1.5 py-0.2 rounded-xs {dLine.startsWith('+') &&
@@ -245,12 +336,80 @@
             {/each}
           </div>
         {/if}
+
+        <!-- Action bar positioned BELOW the diff/command container -->
+        <div
+          data-approval-actions
+          class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-line/50"
+        >
+          <div class="flex items-center gap-2 min-w-0">
+            {#if execution.commandPreview !== undefined}
+              <label
+                class="inline-flex items-center gap-1.5 text-[11px] text-fg-muted hover:text-fg cursor-pointer select-none"
+              >
+                <input
+                  type="checkbox"
+                  bind:checked={allowNetworkChoice}
+                  aria-label="Allow network access for this command"
+                  class="rounded border-line accent-accent cursor-pointer"
+                />
+                <Globe size={12} class={allowNetworkChoice ? "text-accent" : "text-fg-subtle"} />
+                <span>Allow network</span>
+              </label>
+              {#if execution.networkHint && !allowNetworkChoice}
+                <span class="rounded bg-warning/15 border border-warning/30 px-1.5 py-0.2 text-[10px] text-warning">
+                  Looks network-bound
+                </span>
+              {/if}
+            {/if}
+          </div>
+
+          <div class="flex items-center gap-1.5 shrink-0 ml-auto">
+            <button
+              type="button"
+              onclick={() => handleApprovalDecision(false, false)}
+              disabled={isSubmittingDecision}
+              class="rounded-lg border border-line bg-bg-inset px-2.5 py-1 text-xs font-medium text-fg-muted hover:bg-danger/15 hover:border-danger/50 hover:text-danger transition-colors cursor-pointer disabled:opacity-40"
+            >
+              Reject
+            </button>
+            {#if execution.commandPreview === undefined}
+              <button
+                type="button"
+                onclick={() => handleApprovalDecision(true, true)}
+                disabled={isSubmittingDecision}
+                title="Approve this edit and automatically approve remaining file edits in this turn"
+                class="rounded-lg border border-accent/40 bg-accent/10 px-2.5 py-1 text-xs font-medium text-accent hover:bg-accent/20 transition-colors cursor-pointer disabled:opacity-40"
+              >
+                Approve All (Turn)
+              </button>
+            {/if}
+            <button
+              type="button"
+              onclick={() => handleApprovalDecision(true, false)}
+              disabled={isSubmittingDecision || (Boolean(execution.editableCommand) && !editedCommandDraft.trim())}
+              class="rounded-lg bg-accent px-3 py-1 text-xs font-semibold text-accent-fg hover:opacity-90 transition-opacity cursor-pointer disabled:opacity-40"
+            >
+              {execution.commandPreview !== undefined
+                ? isCommandModified
+                  ? "Run Edited Command"
+                  : "Approve & Run"
+                : "Approve"}
+            </button>
+          </div>
+        </div>
       </div>
     {/if}
 
     {#if execution.status === "executing" && execution.message}
       <div class="mt-1 pl-5 text-[11px] font-mono text-fg-subtle truncate">
         {execution.message}
+      </div>
+    {/if}
+
+    {#if execution.status === "executing" && execution.liveOutput}
+      <div class="mt-1.5 ml-4 max-h-40 overflow-auto rounded-lg border border-line bg-bg-inset p-2 font-mono text-[11px] text-fg-muted whitespace-pre-wrap break-all">
+        {execution.liveOutput}
       </div>
     {/if}
 

@@ -5,6 +5,7 @@ import cors from "@fastify/cors";
 import fastifyStatic from "@fastify/static";
 import fastifyMultipart from "@fastify/multipart";
 import cookie from "@fastify/cookie";
+import websocket from "@fastify/websocket";
 import db from "./db.js";
 import { FRONTEND_DIST } from "./paths.js";
 import { backendsRoutes } from "./routes/backends.js";
@@ -22,6 +23,7 @@ import { memoriesRoutes } from "./routes/memories.js";
 import { backupRoutes } from "./routes/backup.js";
 import { speechRoutes } from "./routes/speech.js";
 import { promptTemplatesRoutes } from "./routes/promptTemplates.js";
+import { terminalRoutes } from "./routes/terminal.js";
 import { verifyUploadViewToken } from "./services/uploadTokens.js";
 import { verifyPreviewToken } from "./services/previewTokens.js";
 
@@ -126,6 +128,7 @@ export async function createBlombrainApp(opts: AppServerOptions): Promise<Fastif
     limits: { fileSize: opts.maxUploadMb * 1024 * 1024 },
   });
   await app.register(cookie);
+  await app.register(websocket);
 
   app.get("/api/health", async (_req, reply) => {
     return reply.send({ ok: true, desktop: opts.isDesktopInternal });
@@ -262,6 +265,7 @@ export async function createBlombrainApp(opts: AppServerOptions): Promise<Fastif
   await app.register(backupRoutes);
   await app.register(speechRoutes);
   await app.register(promptTemplatesRoutes);
+  await app.register(terminalRoutes);
 
   if (existsSync(FRONTEND_DIST)) {
     await app.register(fastifyStatic, { root: FRONTEND_DIST });

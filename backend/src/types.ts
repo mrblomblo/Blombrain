@@ -607,6 +607,7 @@ export type CtxOverflowBehavior = "truncate_middle" | "rolling" | "stop";
 export type ReasoningInjectionMode = "all" | "latest" | "none";
 export type SpeechProviderType = "browser" | "openai_compatible" | "local_cli";
 export type SpeechDeviceType = "cpu" | "gpu";
+export type SandboxProviderMode = "auto" | "bwrap" | "seatbelt" | "docker";
 
 export interface GlobalSettingsRow {
   id: string;
@@ -639,6 +640,9 @@ export interface GlobalSettingsRow {
   web_enabled?: number;
   web_host?: string;
   web_port?: number;
+  sandbox_provider?: string;
+  sandbox_docker_image?: string;
+  sandbox_allow_unsandboxed?: number;
 }
 
 export interface GlobalSettingsOut {
@@ -672,6 +676,9 @@ export interface GlobalSettingsOut {
   webEnabled: boolean;
   webHost: string;
   webPort: number;
+  sandboxProvider: SandboxProviderMode;
+  sandboxDockerImage: string;
+  sandboxAllowUnsandboxed: boolean;
 }
 
 export interface GlobalSettingsWriteBody {
@@ -704,5 +711,8 @@ export interface GlobalSettingsWriteBody {
   webEnabled?: boolean;
   webHost?: string;
   webPort?: number;
+  sandboxProvider?: SandboxProviderMode;
+  sandboxDockerImage?: string;
+  sandboxAllowUnsandboxed?: boolean;
   password?: string;
 }

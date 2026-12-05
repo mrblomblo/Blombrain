@@ -170,6 +170,15 @@ export interface ToolExecutionEvent {
   reverted?: boolean;
   diffPreview?: string;
   commandPreview?: string;
+  originalCommand?: string;
+  commandEdited?: boolean;
+  sandboxKind?: string;
+  sandboxReadOnly?: boolean;
+  allowNetwork?: boolean;
+  allowNetworkDefault?: boolean;
+  networkHint?: boolean;
+  editableCommand?: boolean;
+  liveOutput?: string;
   cwd?: string;
 }
 
@@ -464,4 +473,43 @@ export interface PromptTemplateInfo {
   content: string;
   createdAt: number;
   updatedAt: number;
+}
+
+export type SandboxProviderMode = "auto" | "bwrap" | "seatbelt" | "docker";
+
+export interface SandboxProviderAvailability {
+  available: boolean;
+  detail: string;
+}
+
+export interface SandboxStatus {
+  platform: string;
+  configuredProvider: SandboxProviderMode;
+  dockerImage: string;
+  allowUnsandboxedFallback: boolean;
+  activeKind: "bwrap" | "seatbelt" | "docker" | "unsandboxed" | null;
+  available: boolean;
+  detail: string;
+  providers: {
+    bwrap: SandboxProviderAvailability;
+    seatbelt: SandboxProviderAvailability;
+    docker: SandboxProviderAvailability;
+  };
+}
+
+export type TerminalMode = "host" | "sandbox";
+
+export interface TerminalSessionInfo {
+  id: string;
+  workspaceKey: string;
+  mode: TerminalMode;
+  sandboxKind?: string;
+  title: string;
+  cwd: string;
+  createdAt: number;
+  alive: boolean;
+  exitCode: number | null;
+  cols: number;
+  rows: number;
+  usingPty: boolean;
 }

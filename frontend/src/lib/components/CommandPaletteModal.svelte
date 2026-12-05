@@ -12,6 +12,7 @@
   import { chatStore } from "../stores/chat.svelte";
   import { settingsStore } from "../stores/settings.svelte";
   import { artifactStore } from "../stores/artifact.svelte";
+  import { terminalStore } from "../stores/terminal.svelte";
   import { desktopWindow } from "../stores/window.svelte";
   import { THEMES, THEME_LABELS, type ThemeName } from "../theme.svelte";
   import {
@@ -29,6 +30,7 @@
     FileText,
     Sparkles,
     RefreshCw,
+    Terminal,
   } from "@lucide/svelte";
   import { fade, fly } from "svelte/transition";
 
@@ -130,6 +132,20 @@
         icon: PanelLeft,
         action: () => {
           onToggleSidebar();
+          onClose();
+        },
+      },
+      {
+        id: "act-toggle-terminal",
+        group: "Actions",
+        label: terminalStore.isOpen ? "Hide Bottom Terminal" : "Open Bottom Terminal",
+        shortcut: "Ctrl+J",
+        icon: Terminal,
+        action: () => {
+          void terminalStore.toggle(chatStore.effectiveWorkspacePath, {
+            readOnly: !chatStore.effectiveWorkspaceWriteEnabled,
+            allowNetwork: settingsStore.networkToolsEnabled,
+          });
           onClose();
         },
       },
@@ -401,6 +417,7 @@
     { keys: "Ctrl/Cmd + F", desc: "Find in Current Conversation" },
     { keys: "Ctrl/Cmd + Shift + O", desc: "Start a New Chat" },
     { keys: "Ctrl/Cmd + B", desc: "Toggle Sidebar" },
+    { keys: "Ctrl/Cmd + J", desc: "Toggle Bottom Terminal Panel" },
     { keys: "Ctrl/Cmd + ,", desc: "Open Settings" },
     { keys: "Ctrl/Cmd + .", desc: "Toggle Artifact Panel" },
     { keys: "Ctrl/Cmd + /", desc: "View Keyboard Shortcuts" },

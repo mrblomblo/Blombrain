@@ -4,6 +4,12 @@ import bcrypt from "bcryptjs";
 import crypto from "crypto";
 import db from "../db.js";
 import { webServerManager } from "../services/webServer.js";
+import {
+  clearSandboxDetectionCache,
+  getSandboxStatus,
+  normalizeSandboxProviderPreference,
+  sanitizeDockerImage,
+} from "../services/sandbox/index.js";
 import type { GlobalSettingsRow, GlobalSettingsOut, GlobalSettingsWriteBody, AttachmentRow } from "../types.js";
 
 function isSecureRequest(req: FastifyRequest): boolean {
@@ -54,6 +60,9 @@ function rowToSettings(row: GlobalSettingsRow): GlobalSettingsOut {
     webEnabled: !!row.web_enabled,
     webHost: row.web_host || "127.0.0.1",
     webPort: row.web_port ?? 4300,
+    sandboxProvider: normalizeSandboxProviderPreference(row.sandbox_provider),
+    sandboxDockerImage: sanitizeDockerImage(row.sandbox_docker_image),
+    sandboxAllowUnsandboxed: !!row.sandbox_allow_unsandboxed,
   };
 }
 
@@ -71,6 +80,12 @@ export async function settingsRoutes(app: FastifyInstance) {
   // GET /api/settings/web-status
   app.get("/api/settings/web-status", async (_req, reply) => {
     return reply.send(webServerManager.getStatus());
+  });
+  // GET /api/settings/sandbox-status
+  app.get<{ Querystring: { refresh?: string } }>("/api/settings/sandbox-status", async (req, reply) => {
+    const forceRefresh = req.query?.refresh === "1" || req.query?.refresh === "true";
+    const status = await getSandboxStatus(forceRefresh);
+    return reply.send(status);
   });
   // GET /api/instance-info (Public)
   app.get("/api/instance-info", async (_req, reply) => {
@@ -236,9 +251,22 @@ export async function settingsRoutes(app: FastifyInstance) {
       }
     }
 
+    const sandboxProvider =
+      body.sandboxProvider !== undefined
+        ? normalizeSandboxProviderPreference(body.sandboxProvider)
+        : normalizeSandboxProviderPreference(current.sandbox_provider);
+    const sandboxDockerImage =
+      body.sandboxDockerImage !== undefined
+        ? sanitizeDockerImage(body.sandboxDockerImage)
+        : sanitizeDockerImage(current.sandbox_docker_image);
+    const sandboxAllowUnsandboxed =
+      body.sandboxAllowUnsandboxed !== undefined
+        ? (body.sandboxAllowUnsandboxed ? 1 : 0)
+        : (current.sandbox_allow_unsandboxed ?? 0);
+
     db.prepare(`
       UPDATE global_settings
-      SET user_name = ?, user_avatar = ?, theme = ?, auto_name_mode = ?, auto_name_model = ?, tool_routing_mode = ?, tool_routing_model = ?, ctx_overflow_behavior = ?, reasoning_injection_mode = ?, network_tools_enabled = ?, artifact_network_enabled = ?, disabled_builtin_tools = ?, memory_enabled = ?, cross_chat_recall_enabled = ?, cross_chat_include_archived = ?, embedding_model = ?, stt_provider = ?, stt_endpoint = ?, stt_model = ?, stt_device = ?, tts_provider = ?, tts_endpoint = ?, tts_model = ?, tts_voice = ?, tts_device = ?, speech_idle_timeout_sec = ?, web_enabled = ?, web_host = ?, web_port = ?
+      SET user_name = ?, user_avatar = ?, theme = ?, auto_name_mode = ?, auto_name_model = ?, tool_routing_mode = ?, tool_routing_model = ?, ctx_overflow_behavior = ?, reasoning_injection_mode = ?, network_tools_enabled = ?, artifact_network_enabled = ?, disabled_builtin_tools = ?, memory_enabled = ?, cross_chat_recall_enabled = ?, cross_chat_include_archived = ?, embedding_model = ?, stt_provider = ?, stt_endpoint = ?, stt_model = ?, stt_device = ?, tts_provider = ?, tts_endpoint = ?, tts_model = ?, tts_voice = ?, tts_device = ?, speech_idle_timeout_sec = ?, web_enabled = ?, web_host = ?, web_port = ?, sandbox_provider = ?, sandbox_docker_image = ?, sandbox_allow_unsandboxed = ?
       WHERE id = 'default'
     `).run(
       userName,
@@ -269,8 +297,19 @@ export async function settingsRoutes(app: FastifyInstance) {
       speechIdleTimeoutSec,
       webEnabled,
       webHost,
-      webPort
+      webPort,
+      sandboxProvider,
+      sandboxDockerImage,
+      sandboxAllowUnsandboxed
     );
+
+    if (
+      body.sandboxProvider !== undefined ||
+      body.sandboxDockerImage !== undefined ||
+      body.sandboxAllowUnsandboxed !== undefined
+    ) {
+      clearSandboxDetectionCache();
+    }
 
     if (
       body.webEnabled !== undefined ||

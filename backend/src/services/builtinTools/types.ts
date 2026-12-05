@@ -18,6 +18,7 @@ export interface BuiltInToolContext {
   workspacePath?: string | null;
   workspaceWriteEnabled?: boolean;
   workspaceApprovalMode?: "auto" | "ask";
+  networkToolsEnabled?: boolean;
   autoApproveCommands?: boolean;
   isTurnWriteApproved?: () => boolean;
   markTurnWriteApproved?: () => void;
@@ -30,6 +31,11 @@ export interface BuiltInToolResult {
   checkpointId?: string;
   diffPreview?: string;
   commandPreview?: string;
+  originalCommand?: string;
+  commandEdited?: boolean;
+  sandboxKind?: string;
+  sandboxReadOnly?: boolean;
+  allowNetwork?: boolean;
   cwd?: string;
 }
 

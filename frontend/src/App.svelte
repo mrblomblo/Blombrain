@@ -10,6 +10,7 @@
     Trash2,
     Plus,
     X,
+    Terminal,
   } from "@lucide/svelte";
   import { fly, fade } from "svelte/transition";
   import { quintOut, cubicOut } from "svelte/easing";
@@ -20,6 +21,7 @@
   import AttachmentModal from "./lib/components/AttachmentModal.svelte";
   import ConfirmModal from "./lib/components/ConfirmModal.svelte";
   import ArtifactPanel from "./lib/components/ArtifactPanel.svelte";
+  import TerminalPanel from "./lib/components/TerminalPanel.svelte";
   import LoginScreen from "./lib/components/LoginScreen.svelte";
   import CommandPaletteModal from "./lib/components/CommandPaletteModal.svelte";
   import PromptTemplatesModal from "./lib/components/PromptTemplatesModal.svelte";
@@ -36,6 +38,7 @@
   } from "./lib/stores/chat.svelte";
   import { settingsStore } from "./lib/stores/settings.svelte";
   import { artifactStore } from "./lib/stores/artifact.svelte";
+  import { terminalStore } from "./lib/stores/terminal.svelte";
   import { authStore, checkAuth } from "./lib/stores/auth.svelte";
   import { desktopWindow } from "./lib/stores/window.svelte";
 
@@ -91,6 +94,12 @@
     } else if (key === "b") {
       e.preventDefault();
       desktopSidebarOpen = !desktopSidebarOpen;
+    } else if (key === "j") {
+      e.preventDefault();
+      void terminalStore.toggle(chatStore.effectiveWorkspacePath, {
+        readOnly: !chatStore.effectiveWorkspaceWriteEnabled,
+        allowNetwork: settingsStore.networkToolsEnabled,
+      });
     } else if (key === ",") {
       e.preventDefault();
       settingsOpen = !settingsOpen;
@@ -324,10 +333,11 @@
         </div>
       {/if}
 
-      <!-- Main Content Area with conditional Artifact Panel -->
+      <!-- Main Content Column (Upper Chat + Artifact Split, Lower Resizable Terminal) -->
+      <div class="flex min-w-0 flex-1 flex-col h-full overflow-hidden">
       <div
         bind:clientWidth={mainAreaWidth}
-        class="relative flex min-w-0 flex-1 h-full overflow-hidden"
+        class="relative flex min-w-0 min-h-0 flex-1 overflow-hidden"
       >
         <!-- Main Content Pane -->
         <main
@@ -651,6 +661,23 @@
 
               <button
                 type="button"
+                onclick={() =>
+                  void terminalStore.toggle(chatStore.effectiveWorkspacePath, {
+                    readOnly: !chatStore.effectiveWorkspaceWriteEnabled,
+                    allowNetwork: settingsStore.networkToolsEnabled,
+                  })}
+                aria-label="Toggle bottom terminal panel"
+                title="Toggle Terminal Panel (Ctrl+J)"
+                class="flex h-8 items-center gap-1.5 rounded-lg border px-2 text-xs transition-colors cursor-pointer {terminalStore.isOpen
+                  ? 'border-accent bg-accent/15 text-accent font-medium'
+                  : 'border-line bg-bg-elevated text-fg-muted hover:text-fg hover:bg-bg-hover'}"
+              >
+                <Terminal size={13} />
+                <span class="hidden @[720px]:inline">Terminal</span>
+              </button>
+
+              <button
+                type="button"
                 onclick={() => {
                   commandPaletteView = "commands";
                   commandPaletteOpen = true;
@@ -695,6 +722,10 @@
             <ArtifactPanel />
           </aside>
         {/if}
+      </div>
+
+      <!-- Resizable Bottom Interactive Terminal Panel -->
+      <TerminalPanel />
       </div>
     </div>
 

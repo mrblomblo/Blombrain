@@ -1752,11 +1752,12 @@ class ChatStore {
       if (evt.status === "completed" || evt.status === "error" || evt.status === "cancelled") {
         rawBuffer += `\n<tool_execution>${JSON.stringify(evt)}</tool_execution>\n`;
         if (
-          evt.status === "completed" &&
+          (evt.status === "completed" || evt.status === "error") &&
           (evt.toolName === "workspace_write" ||
             evt.toolName === "workspace_edit" ||
             evt.toolName === "workspace_delete" ||
-            evt.toolName === "workspace_rename")
+            evt.toolName === "workspace_rename" ||
+            evt.toolName === "workspace_run")
         ) {
           void this.refreshWorkspaceFiles();
         }
@@ -1849,10 +1850,11 @@ class ChatStore {
         if (idx >= 0) {
           msg.toolExecutions[idx] = {
             ...msg.toolExecutions[idx],
-            status: "polling",
+            status: evt.liveOutput !== undefined ? "executing" : "polling",
             progress: evt.progress,
             total: evt.total,
             message: evt.message,
+            liveOutput: evt.liveOutput ?? msg.toolExecutions[idx].liveOutput,
             jobId: evt.jobId,
             elapsedMs: evt.elapsedMs,
             attempts: evt.attempts,
@@ -1862,10 +1864,11 @@ class ChatStore {
             callId: evt.callId,
             toolName: evt.toolName ?? "",
             args: (evt as any).args ?? {},
-            status: "polling",
+            status: evt.liveOutput !== undefined ? "executing" : "polling",
             progress: evt.progress,
             total: evt.total,
             message: evt.message,
+            liveOutput: evt.liveOutput,
             jobId: evt.jobId,
             elapsedMs: evt.elapsedMs,
             attempts: evt.attempts,
@@ -2059,11 +2062,12 @@ class ChatStore {
       if (evt.status === "completed" || evt.status === "error" || evt.status === "cancelled") {
         rawBuffer += `\n<tool_execution>${JSON.stringify(evt)}</tool_execution>\n`;
         if (
-          evt.status === "completed" &&
+          (evt.status === "completed" || evt.status === "error") &&
           (evt.toolName === "workspace_write" ||
             evt.toolName === "workspace_edit" ||
             evt.toolName === "workspace_delete" ||
-            evt.toolName === "workspace_rename")
+            evt.toolName === "workspace_rename" ||
+            evt.toolName === "workspace_run")
         ) {
           void this.refreshWorkspaceFiles();
         }
@@ -2149,10 +2153,11 @@ class ChatStore {
         if (idx >= 0) {
           msg.toolExecutions[idx] = {
             ...msg.toolExecutions[idx],
-            status: "polling",
+            status: evt.liveOutput !== undefined ? "executing" : "polling",
             progress: evt.progress,
             total: evt.total,
             message: evt.message,
+            liveOutput: evt.liveOutput ?? msg.toolExecutions[idx].liveOutput,
             jobId: evt.jobId,
             elapsedMs: evt.elapsedMs,
             attempts: evt.attempts,
@@ -2162,10 +2167,11 @@ class ChatStore {
             callId: evt.callId,
             toolName: evt.toolName ?? "",
             args: (evt as any).args ?? {},
-            status: "polling",
+            status: evt.liveOutput !== undefined ? "executing" : "polling",
             progress: evt.progress,
             total: evt.total,
             message: evt.message,
+            liveOutput: evt.liveOutput,
             jobId: evt.jobId,
             elapsedMs: evt.elapsedMs,
             attempts: evt.attempts,

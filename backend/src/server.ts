@@ -8,6 +8,7 @@ import { mcpManager } from "./services/mcp.js";
 import { speechResourceManager } from "./services/speech.js";
 import { backendProcessManager } from "./services/backendProcesses.js";
 import { webServerManager } from "./services/webServer.js";
+import { terminalManager } from "./services/terminalManager.js";
 
 // --- Configuration (env-overridable; sane defaults for local dev) ---------
 
@@ -76,6 +77,7 @@ async function main() {
 
     try { stopModelSync(); } catch { }
     try { mcpManager.stopAllServers(); } catch { }
+    try { terminalManager.killAllSessions(); } catch { }
     try { await speechResourceManager.eject("all"); } catch { }
     try { await backendProcessManager.stopAll(3500); } catch { }
     try { await webServerManager.stop(); } catch { }

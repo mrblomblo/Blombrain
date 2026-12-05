@@ -8,6 +8,7 @@ import {
   type SpeechProviderType,
   type SpeechDeviceType,
 } from "../api";
+import type { SandboxProviderMode } from "../types";
 import { themeStore, type ThemeName } from "../theme.svelte";
 
 class SettingsStore {
@@ -40,6 +41,9 @@ class SettingsStore {
   webEnabled = $state<boolean>(false);
   webHost = $state<string>("127.0.0.1");
   webPort = $state<number>(4300);
+  sandboxProvider = $state<SandboxProviderMode>("auto");
+  sandboxDockerImage = $state<string>("alpine:3.21");
+  sandboxAllowUnsandboxed = $state<boolean>(false);
   loaded = $state(false);
 
   async init() {
@@ -74,6 +78,9 @@ class SettingsStore {
       this.webEnabled = !!data.webEnabled;
       this.webHost = data.webHost ?? "127.0.0.1";
       this.webPort = data.webPort ?? 4300;
+      this.sandboxProvider = data.sandboxProvider ?? "auto";
+      this.sandboxDockerImage = data.sandboxDockerImage ?? "alpine:3.21";
+      this.sandboxAllowUnsandboxed = !!data.sandboxAllowUnsandboxed;
       themeStore.set(this.theme);
       this.loaded = true;
     } catch (err) {
@@ -112,6 +119,9 @@ class SettingsStore {
       webEnabled: boolean;
       webHost: string;
       webPort: number;
+      sandboxProvider: SandboxProviderMode;
+      sandboxDockerImage: string;
+      sandboxAllowUnsandboxed: boolean;
       password?: string;
     }>,
   ) {
@@ -145,6 +155,9 @@ class SettingsStore {
       webEnabled: this.webEnabled,
       webHost: this.webHost,
       webPort: this.webPort,
+      sandboxProvider: this.sandboxProvider,
+      sandboxDockerImage: this.sandboxDockerImage,
+      sandboxAllowUnsandboxed: this.sandboxAllowUnsandboxed,
     };
 
     if (patch.userName !== undefined) this.userName = patch.userName;
@@ -179,6 +192,9 @@ class SettingsStore {
     if (patch.webEnabled !== undefined) this.webEnabled = patch.webEnabled;
     if (patch.webHost !== undefined) this.webHost = patch.webHost;
     if (patch.webPort !== undefined) this.webPort = patch.webPort;
+    if (patch.sandboxProvider !== undefined) this.sandboxProvider = patch.sandboxProvider;
+    if (patch.sandboxDockerImage !== undefined) this.sandboxDockerImage = patch.sandboxDockerImage;
+    if (patch.sandboxAllowUnsandboxed !== undefined) this.sandboxAllowUnsandboxed = patch.sandboxAllowUnsandboxed;
 
     try {
       await updateGlobalSettings(patch);
@@ -213,6 +229,9 @@ class SettingsStore {
       this.webEnabled = prev.webEnabled;
       this.webHost = prev.webHost;
       this.webPort = prev.webPort;
+      this.sandboxProvider = prev.sandboxProvider;
+      this.sandboxDockerImage = prev.sandboxDockerImage;
+      this.sandboxAllowUnsandboxed = prev.sandboxAllowUnsandboxed;
       console.error("Failed to persist settings to server:", err);
       throw err;
     }

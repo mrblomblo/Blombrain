@@ -33,6 +33,10 @@ import type {
   SpeechDeviceType,
   WorkspaceApprovalMode,
   WorkspaceCheckpointInfo,
+  SandboxProviderMode,
+  SandboxStatus,
+  TerminalMode,
+  TerminalSessionInfo,
   WorkspaceFilesResponse,
   WorkspaceFilePreviewResponse,
   WorkspaceGitStatusResponse,
@@ -595,11 +599,19 @@ export async function submitToolApproval(
   approved: boolean,
   conversationId?: string | null,
   approveAllInTurn = false,
+  options?: { allowNetwork?: boolean; editedCommand?: string },
 ): Promise<{ ok: boolean; resolved?: boolean }> {
   const res = await apiFetch("/api/chat/tool-approval", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ callId, approved, conversationId, approveAllInTurn }),
+    body: JSON.stringify({
+      callId,
+      approved,
+      conversationId,
+      approveAllInTurn,
+      ...(options?.allowNetwork !== undefined ? { allowNetwork: options.allowNetwork } : {}),
+      ...(options?.editedCommand !== undefined ? { editedCommand: options.editedCommand } : {}),
+    }),
   });
   return jsonOrThrow<{ ok: boolean; resolved?: boolean }>(res);
 }
@@ -1051,6 +1063,9 @@ export interface GlobalSettingsOut {
   webEnabled: boolean;
   webHost: string;
   webPort: number;
+  sandboxProvider: SandboxProviderMode;
+  sandboxDockerImage: string;
+  sandboxAllowUnsandboxed: boolean;
 }
 
 export interface WebServerStatus {
@@ -1069,6 +1084,11 @@ export interface WebServerStatus {
 export async function fetchWebServerStatus(): Promise<WebServerStatus> {
   const res = await apiFetch("/api/settings/web-status");
   return jsonOrThrow<WebServerStatus>(res);
+}
+
+export async function fetchSandboxStatus(refresh = false): Promise<SandboxStatus> {
+  const res = await apiFetch(`/api/settings/sandbox-status${refresh ? "?refresh=1" : ""}`);
+  return jsonOrThrow<SandboxStatus>(res);
 }
 
 export async function fetchGlobalSettings(): Promise<GlobalSettingsOut> {
@@ -1106,6 +1126,9 @@ export async function updateGlobalSettings(
     webEnabled: boolean;
     webHost: string;
     webPort: number;
+    sandboxProvider: SandboxProviderMode;
+    sandboxDockerImage: string;
+    sandboxAllowUnsandboxed: boolean;
     password?: string;
   }>,
 ): Promise<GlobalSettingsOut> {
@@ -1115,6 +1138,49 @@ export async function updateGlobalSettings(
     body: JSON.stringify(patch),
   });
   return jsonOrThrow<GlobalSettingsOut>(res);
+}
+
+export async function listTerminalSessions(
+  workspaceKey?: string,
+): Promise<{ sessions: TerminalSessionInfo[] }> {
+  const q = workspaceKey ? `?workspaceKey=${encodeURIComponent(workspaceKey)}` : "";
+  const res = await apiFetch(`/api/terminal/sessions${q}`);
+  return jsonOrThrow<{ sessions: TerminalSessionInfo[] }>(res);
+}
+
+export async function createTerminalSession(params: {
+  workspacePath?: string | null;
+  mode?: TerminalMode;
+  readOnly?: boolean;
+  allowNetwork?: boolean;
+  cols?: number;
+  rows?: number;
+}): Promise<TerminalSessionInfo> {
+  const res = await apiFetch("/api/terminal/sessions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  return jsonOrThrow<TerminalSessionInfo>(res);
+}
+
+export async function clearTerminalSession(id: string): Promise<{ ok: boolean }> {
+  const res = await apiFetch(`/api/terminal/sessions/${encodeURIComponent(id)}/clear`, {
+    method: "POST",
+  });
+  return jsonOrThrow<{ ok: boolean }>(res);
+}
+
+export async function deleteTerminalSession(id: string): Promise<{ ok: boolean }> {
+  const res = await apiFetch(`/api/terminal/sessions/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+  return jsonOrThrow<{ ok: boolean }>(res);
+}
+
+export function getTerminalWsUrl(sessionId: string): string {
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${window.location.host}/api/terminal/${encodeURIComponent(sessionId)}/ws`;
 }
 
 export async function fetchInstanceInfo(): Promise<{ theme: string }> {

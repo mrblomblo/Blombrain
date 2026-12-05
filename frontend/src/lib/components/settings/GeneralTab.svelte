@@ -9,10 +9,12 @@ import { createQuery, useQueryClient } from "@tanstack/svelte-query";
     type WebServerStatus,
     fetchBuiltInTools,
     fetchWebServerStatus,
+    fetchSandboxStatus,
     exportBackupUrl,
     importBackupBundle,
     triggerDownload,
   } from "../../api";
+  import type { SandboxProviderMode, SandboxStatus } from "../../types";
   import { settingsStore } from "../../stores/settings.svelte";
   import { authStore } from "../../stores/auth.svelte";
   import { desktopWindow } from "../../stores/window.svelte";
@@ -31,6 +33,8 @@ import { createQuery, useQueryClient } from "@tanstack/svelte-query";
     Check,
     ExternalLink,
     AlertTriangle,
+    Terminal,
+    RefreshCw,
   } from "@lucide/svelte";
 
   const queryClient = useQueryClient();
@@ -50,6 +54,45 @@ import { createQuery, useQueryClient } from "@tanstack/svelte-query";
   let webStatus = $state<WebServerStatus | null>(null);
   let copiedUrl = $state<string | null>(null);
 
+  let sandboxStatus = $state<SandboxStatus | null>(null);
+  let sandboxLoading = $state(false);
+  let sandboxDockerImageDraft = $state(settingsStore.sandboxDockerImage);
+  let sandboxDockerDirty = $state(false);
+
+  const sandboxProviderOptions: DropdownOption[] = [
+    { value: "auto", label: "Auto (bwrap / Seatbelt / Docker)" },
+    { value: "bwrap", label: "Bubblewrap (Linux)" },
+    { value: "seatbelt", label: "Seatbelt (macOS sandbox-exec)" },
+    { value: "docker", label: "Docker Container" },
+  ];
+
+  $effect(() => {
+    if (!sandboxDockerDirty) {
+      sandboxDockerImageDraft = settingsStore.sandboxDockerImage;
+    }
+  });
+
+  async function refreshSandboxStatus(force = false) {
+    sandboxLoading = true;
+    try {
+      sandboxStatus = await fetchSandboxStatus(force);
+    } catch { } finally {
+      sandboxLoading = false;
+    }
+  }
+
+  async function saveSandboxProvider(next: SandboxProviderMode) {
+    await settingsStore.update({ sandboxProvider: next });
+    await refreshSandboxStatus(true);
+  }
+
+  async function saveSandboxDockerImage() {
+    const cleaned = sandboxDockerImageDraft.trim() || "alpine:3.21";
+    await settingsStore.update({ sandboxDockerImage: cleaned });
+    sandboxDockerDirty = false;
+    await refreshSandboxStatus(true);
+  }
+
   $effect(() => {
     if (!webDirty) {
       webHostDraft = settingsStore.webHost;
@@ -65,6 +108,7 @@ import { createQuery, useQueryClient } from "@tanstack/svelte-query";
 
   onMount(() => {
     void refreshWebStatus();
+    void refreshSandboxStatus(false);
   });
 
   function isLoopbackHostStr(raw: string): boolean {
@@ -491,6 +535,115 @@ import { createQuery, useQueryClient } from "@tanstack/svelte-query";
         onchange={(checked) =>
           settingsStore.update({ artifactNetworkEnabled: checked })}
         label="Toggle default artifact network access"
+      />
+    </div>
+  </div>
+
+  <!-- Workspace Terminal Sandbox Section -->
+  <div
+    class="rounded-lg border border-line bg-bg-elevated p-4 flex flex-col gap-4"
+  >
+    <div class="flex items-center justify-between gap-4 border-b border-line pb-3">
+      <div class="flex items-center gap-2 min-w-0">
+        <Terminal size={16} class="text-accent shrink-0" />
+        <div class="min-w-0">
+          <h3 class="text-sm font-semibold text-fg">Workspace Terminal Sandbox</h3>
+          <p class="text-xs text-fg-subtle mt-0.5">
+            Isolate AI terminal commands (`workspace_run`) and sandboxed terminal tabs to the attached workspace.
+          </p>
+        </div>
+      </div>
+      <button
+        type="button"
+        onclick={() => void refreshSandboxStatus(true)}
+        disabled={sandboxLoading}
+        title="Re-detect available sandbox providers"
+        class="inline-flex items-center gap-1 rounded-md border border-line bg-bg px-2.5 py-1 text-xs text-fg-muted hover:text-fg hover:bg-bg-hover cursor-pointer disabled:opacity-50"
+      >
+        <RefreshCw size={12} class={sandboxLoading ? "animate-spin" : ""} />
+        <span>Probe</span>
+      </button>
+    </div>
+
+    {#if sandboxStatus}
+      <div
+        class="rounded-md border px-3 py-2 text-xs flex flex-col gap-1 {sandboxStatus.activeKind === 'unsandboxed'
+          ? 'border-danger/40 bg-danger/10 text-danger'
+          : sandboxStatus.available
+            ? 'border-success/30 bg-success/10 text-fg'
+            : 'border-warning/40 bg-warning/10 text-warning'}"
+      >
+        <div class="flex items-center justify-between gap-2 font-medium">
+          <span>
+            Active Sandbox:
+            <span class="font-mono uppercase">
+              {sandboxStatus.activeKind ?? "Unavailable (Fail-Closed)"}
+            </span>
+          </span>
+        </div>
+        <p class="text-[11px] opacity-85">{sandboxStatus.detail}</p>
+      </div>
+    {/if}
+
+    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+      <div class="flex flex-col gap-1">
+        <label class="text-xs font-medium text-fg-muted" for="sandbox-provider-select">
+          Sandbox Provider
+        </label>
+        <Dropdown
+          id="sandbox-provider-select"
+          options={sandboxProviderOptions}
+          value={settingsStore.sandboxProvider}
+          onchange={(val) => void saveSandboxProvider(val as SandboxProviderMode)}
+          class="w-full"
+        />
+      </div>
+
+      <div class="flex flex-col gap-1">
+        <label class="text-xs font-medium text-fg-muted" for="sandbox-docker-image">
+          Docker Sandbox Image
+        </label>
+        <div class="flex gap-1.5">
+          <input
+            id="sandbox-docker-image"
+            type="text"
+            value={sandboxDockerImageDraft}
+            oninput={(e) => {
+              sandboxDockerImageDraft = (e.currentTarget as HTMLInputElement).value;
+              sandboxDockerDirty = true;
+            }}
+            placeholder="alpine:3.21"
+            class="h-9 flex-1 min-w-0 rounded-lg border border-line bg-bg px-2.5 font-mono text-xs text-fg focus:border-accent focus:outline-none"
+          />
+          {#if sandboxDockerDirty}
+            <Button size="sm" onclick={() => void saveSandboxDockerImage()}>
+              Save
+            </Button>
+          {/if}
+        </div>
+      </div>
+    </div>
+
+    <div class="h-px bg-line/60"></div>
+
+    <div class="flex items-center justify-between gap-4">
+      <div>
+        <h4 class="text-xs font-semibold text-fg flex items-center gap-1.5">
+          <AlertTriangle size={13} class="text-danger shrink-0" />
+          <span>Allow Unsandboxed Fallback (Unsafe)</span>
+        </h4>
+        <p class="text-[11px] text-fg-subtle mt-0.5">
+          Off by default (fail closed). Only enable if no OS/container sandbox is available on this machine and you accept running approved commands directly on the host.
+        </p>
+      </div>
+      <ToggleSwitch
+        id="sandbox-allow-unsandboxed-toggle"
+        checked={settingsStore.sandboxAllowUnsandboxed}
+        onchange={async (checked) => {
+          await settingsStore.update({ sandboxAllowUnsandboxed: checked });
+          await refreshSandboxStatus(true);
+        }}
+        label="Allow unsandboxed fallback"
       />
     </div>
   </div>

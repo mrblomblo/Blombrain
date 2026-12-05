@@ -760,17 +760,22 @@ export async function chatRoutes(app: FastifyInstance) {
   });
 
   app.post("/api/chat/tool-approval", async (req: FastifyRequest, reply: FastifyReply) => {
-    const { callId, approved, approveAllInTurn } = (req.body ?? {}) as {
+    const { callId, approved, approveAllInTurn, allowNetwork, editedCommand } = (req.body ?? {}) as {
       conversationId?: string;
       callId?: string;
       approved?: boolean;
       approveAllInTurn?: boolean;
+      allowNetwork?: boolean;
+      editedCommand?: string;
     };
     if (!callId || typeof callId !== "string") {
       return sendJsonError(reply, 400, "callId is required");
     }
     const decision = approveAllInTurn ? "approved_all_turn" : approved ? "approved" : "rejected";
-    const resolved = resolveToolApproval(callId, decision);
+    const resolved = resolveToolApproval(callId, decision, {
+      allowNetwork: typeof allowNetwork === "boolean" ? allowNetwork : undefined,
+      editedCommand: typeof editedCommand === "string" ? editedCommand : undefined,
+    });
     return reply.send({ ok: true, resolved });
   });
 
@@ -1879,6 +1884,7 @@ export async function chatRoutes(app: FastifyInstance) {
       workspacePath: effectiveWorkspace.path,
       workspaceWriteEnabled: effectiveWorkspace.writeEnabled,
       workspaceApprovalMode: effectiveWorkspace.approvalMode,
+      networkToolsEnabled: Boolean(globalSettingsRow?.network_tools_enabled),
       isTurnWriteApproved: () => turnWriteApproved,
       markTurnWriteApproved: () => {
         turnWriteApproved = true;
@@ -2255,6 +2261,11 @@ export async function chatRoutes(app: FastifyInstance) {
             ...(result.checkpointId ? { checkpointId: result.checkpointId } : {}),
             ...(result.diffPreview ? { diffPreview: result.diffPreview } : {}),
             ...(result.commandPreview ? { commandPreview: result.commandPreview } : {}),
+            ...(result.originalCommand ? { originalCommand: result.originalCommand } : {}),
+            ...(result.commandEdited ? { commandEdited: true } : {}),
+            ...(result.sandboxKind ? { sandboxKind: result.sandboxKind } : {}),
+            ...(result.sandboxReadOnly !== undefined ? { sandboxReadOnly: result.sandboxReadOnly } : {}),
+            ...(result.allowNetwork !== undefined ? { allowNetwork: result.allowNetwork } : {}),
             ...(result.cwd ? { cwd: result.cwd } : {}),
             status,
           };

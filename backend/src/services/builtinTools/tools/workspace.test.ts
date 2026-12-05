@@ -167,7 +167,7 @@ describe("Workspace Attachment & Security Utilities", () => {
 
     assert.deepEqual(
       readOnlyTools.sort(),
-      ["workspace_list", "workspace_read", "workspace_search"],
+      ["workspace_list", "workspace_read", "workspace_run", "workspace_search"],
     );
 
     const deniedEdit = await workspaceEditToolDef.execute(
@@ -466,10 +466,10 @@ describe("Workspace Attachment & Security Utilities", () => {
     const allCheckpoints = listWorkspaceCheckpoints(convId);
     assert.equal(allCheckpoints.length, 4);
 
-    // 6. Test workspace_run with user approval
+    // 6. Test workspace_run with user approval (mutating command triggers approval)
     const runCallId = "call_run_1";
     const runRes = await workspaceRunToolDef.execute(
-      { command: "node -e \"console.log('WORKSPACE_RUN_OK')\"", cwd: "." },
+      { command: "echo WORKSPACE_RUN_OK > run_ok.txt && cat run_ok.txt", cwd: "." },
       {
         conversationId: convId,
         callId: runCallId,

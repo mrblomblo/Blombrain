@@ -314,8 +314,19 @@ fn resolve_login_shell_path() -> String {
     let mut shell_path = String::new();
     if let Ok(shell) = std::env::var("SHELL") {
         if !shell.is_empty() {
+            let is_fish = Path::new(&shell)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n == "fish")
+                .unwrap_or(false);
+            let probe_cmd = if is_fish {
+                "printf '__BLOMBRAIN_PATH_START__%s__BLOMBRAIN_PATH_END__' (string join ':' $PATH)"
+            } else {
+                "printf '__BLOMBRAIN_PATH_START__%s__BLOMBRAIN_PATH_END__' \"$PATH\""
+            };
+
             if let Ok(mut child) = Command::new(&shell)
-                .args(["-lc", "printf '%s' \"$PATH\""])
+                .args(["-lc", probe_cmd])
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .spawn()
@@ -326,7 +337,14 @@ fn resolve_login_shell_path() -> String {
                         if status.success() {
                             if let Some(mut out) = child.stdout.take() {
                                 use std::io::Read as _;
-                                let _ = out.read_to_string(&mut shell_path);
+                                let mut raw_out = String::new();
+                                let _ = out.read_to_string(&mut raw_out);
+                                if let Some(start) = raw_out.find("__BLOMBRAIN_PATH_START__") {
+                                    let rest = &raw_out[start + "__BLOMBRAIN_PATH_START__".len()..];
+                                    if let Some(end) = rest.find("__BLOMBRAIN_PATH_END__") {
+                                        shell_path = rest[..end].to_string();
+                                    }
+                                }
                             }
                         }
                         break;
@@ -346,7 +364,13 @@ fn resolve_login_shell_path() -> String {
     let mut push_entries = |raw: &str| {
         for part in raw.split(':') {
             let trimmed = part.trim();
-            if !trimmed.is_empty() && !merged.iter().any(|existing| existing == trimmed) {
+            if trimmed.is_empty()
+                || !trimmed.starts_with('/')
+                || trimmed.chars().any(|c| c.is_control())
+            {
+                continue;
+            }
+            if !merged.iter().any(|existing| existing == trimmed) {
                 merged.push(trimmed.to_string());
             }
         }
