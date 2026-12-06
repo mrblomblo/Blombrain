@@ -397,7 +397,7 @@ export type DisplayItem =
  */
 export function groupMessageSegments(
   segments: MessageSegment[],
-  opts?: { isRouting?: boolean; routerOutput?: string },
+  opts?: { isRouting?: boolean; routerOutput?: string; streaming?: boolean },
 ): DisplayItem[] {
   const input: MessageSegment[] = [];
   const hasRouterSegment = segments.some((s) => s.type === "router");
@@ -450,11 +450,13 @@ export function groupMessageSegments(
     .slice(lastWorkIdx + 1)
     .some((s) => s.type === "text" && Boolean(s.content?.trim()));
 
-  // Edge-case guard: if there is NO trailing text after the last work item, check whether
-  // the last text segment inside [firstWorkIdx..lastWorkIdx] is a substantial final response
-  // followed only by trailing tool(s) such as present_artifact, so replies never appear empty.
+  // Edge-case guard (completed turns only): if there is NO trailing text after the last work
+  // item and the only trailing tool(s) are `present_artifact`, keep the preceding final reply
+  // visible outside the collapsed work group so replies never appear empty.
+  // Never split while actively streaming so new tool calls after intermediate notes always
+  // fold back into the active "Working..." group immediately.
   let effectiveLastWorkIdx = lastWorkIdx;
-  if (!hasTrailingText) {
+  if (!hasTrailingText && !opts?.streaming) {
     let lastInnerTextIdx = -1;
     for (let i = lastWorkIdx - 1; i > firstWorkIdx; i--) {
       if (input[i].type === "text" && input[i].content?.trim()) {
@@ -463,7 +465,6 @@ export function groupMessageSegments(
       }
     }
     if (lastInnerTextIdx !== -1) {
-      const candidateText = input[lastInnerTextIdx].content!.trim();
       const afterCandidate = input.slice(lastInnerTextIdx + 1, lastWorkIdx + 1);
       const onlyPresentArtifactAfter =
         afterCandidate.length > 0 &&
@@ -473,11 +474,7 @@ export function groupMessageSegments(
           const shortName = rawName.includes("__") ? rawName.split("__").slice(1).join("__") : rawName;
           return shortName === "present_artifact";
         });
-      const isSubstantialFinalReply =
-        onlyPresentArtifactAfter ||
-        candidateText.length >= 200 ||
-        candidateText.includes("\n");
-      if (isSubstantialFinalReply) {
+      if (onlyPresentArtifactAfter) {
         let prevWork = -1;
         for (let i = lastInnerTextIdx - 1; i >= firstWorkIdx; i--) {
           if (isWorkSeg(input[i])) {
@@ -662,9 +659,17 @@ export function summarizeWorkItems(items: MessageSegment[]): {
       } else if (
         name === "create_artifact" ||
         name === "update_artifact" ||
-        name === "present_artifact"
+        name === "present_artifact" ||
+        name === "write_implementation_plan"
       ) {
         artifacts++;
+      } else if (
+        name === "checklist_set" ||
+        name === "checklist_update" ||
+        name === "checklist_get"
+      ) {
+        // Counted as planning/checklist steps
+        otherTools++;
       } else if (name === "context_compaction") {
         compactions++;
       } else {

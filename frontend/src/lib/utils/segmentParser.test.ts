@@ -153,6 +153,47 @@ test("keeps substantial final response visible if present_artifact is called at 
   assert.equal(grouped[2].kind, "segment");
 });
 
+test("folds multi-line intermediate note followed by workspace_read calls back into one active work_group", () => {
+  const listTool: ToolExecutionEvent = {
+    callId: "c_list",
+    toolName: "workspace_list",
+    args: { path: "." },
+    result: "src/\npackage.json",
+    status: "completed",
+  };
+  const read1: ToolExecutionEvent = {
+    callId: "c_read1",
+    toolName: "workspace_read",
+    args: { path: "src/a.ts" },
+    result: "export const a = 1;",
+    status: "completed",
+  };
+  const read2: ToolExecutionEvent = {
+    callId: "c_read2",
+    toolName: "workspace_read",
+    args: { path: "src/b.ts" },
+    status: "executing",
+  };
+
+  const raw =
+    `<tool_execution>${JSON.stringify(listTool)}</tool_execution>\n` +
+    `I found the repository layout.\nNow I will inspect the main source files to trace the issue:\n` +
+    `<tool_execution>${JSON.stringify(read1)}</tool_execution>\n`;
+
+  const segments = parseMessageSegments(raw, [listTool, read1, read2]);
+  const groupedStreaming = groupMessageSegments(segments, { streaming: true });
+  assert.equal(groupedStreaming.length, 1);
+  assert.equal(groupedStreaming[0].kind, "work_group");
+  if (groupedStreaming[0].kind === "work_group") {
+    assert.equal(groupedStreaming[0].items.length, 4);
+  }
+
+  // Even without streaming flag, non-present_artifact trailing reads stay in the single work_group
+  const groupedDone = groupMessageSegments(segments, { streaming: false });
+  assert.equal(groupedDone.length, 1);
+  assert.equal(groupedDone[0].kind, "work_group");
+});
+
 test("unclosed code fence inside <tool_execution> output never causes subsequent <think> to spill as text", () => {
   const toolWithUnclosedFence: ToolExecutionEvent = {
     callId: "call_fence_1",

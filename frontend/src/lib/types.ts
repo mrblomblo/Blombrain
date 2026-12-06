@@ -243,6 +243,22 @@ export interface ScratchpadEntryInfo {
   updatedAt: number;
 }
 
+export type ChecklistItemStatus = "pending" | "in_progress" | "completed" | "skipped";
+
+export interface ChecklistItemInfo {
+  id: string;
+  text: string;
+  status: ChecklistItemStatus;
+  note?: string;
+}
+
+export interface ConversationChecklistInfo {
+  conversationId: string;
+  title: string;
+  items: ChecklistItemInfo[];
+  updatedAt: number;
+}
+
 export interface MemoryInfo {
   id: string;
   content: string;
@@ -339,6 +355,7 @@ export interface ConversationDetail extends ConversationSummary {
   excludedMcps?: string[];
   excludedSkills?: string[];
   scratchpad?: ScratchpadEntryInfo[];
+  checklist?: ConversationChecklistInfo | null;
 }
 
 /** Message shape returned from the API. */

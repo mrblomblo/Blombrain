@@ -28,12 +28,21 @@ import {
 import {
   scratchpadSetToolDef,
   scratchpadGetToolDef,
+  scratchpadUpdateToolDef,
+  scratchpadDeleteToolDef,
   memorySearchToolDef,
   memorySetToolDef,
   memoryUpdateToolDef,
   memoryDeleteToolDef,
   chatHistorySearchToolDef,
 } from "./tools/memoryTools.js";
+import {
+  writeImplementationPlanToolDef,
+  readImplementationPlanToolDef,
+  checklistSetToolDef,
+  checklistUpdateToolDef,
+  checklistGetToolDef,
+} from "./tools/planningTools.js";
 import {
   workspaceListToolDef,
   workspaceSearchToolDef,
@@ -77,11 +86,18 @@ class BuiltInToolRegistry {
     this.register(presentArtifactToolDef);
     this.register(scratchpadSetToolDef);
     this.register(scratchpadGetToolDef);
+    this.register(scratchpadUpdateToolDef);
+    this.register(scratchpadDeleteToolDef);
     this.register(memorySearchToolDef);
     this.register(memorySetToolDef);
     this.register(memoryUpdateToolDef);
     this.register(memoryDeleteToolDef);
     this.register(chatHistorySearchToolDef);
+    this.register(writeImplementationPlanToolDef);
+    this.register(readImplementationPlanToolDef);
+    this.register(checklistSetToolDef);
+    this.register(checklistUpdateToolDef);
+    this.register(checklistGetToolDef);
     this.register(workspaceListToolDef);
     this.register(workspaceSearchToolDef);
     this.register(workspaceReadToolDef);

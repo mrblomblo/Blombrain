@@ -33,8 +33,8 @@
 
   let userOverride = $state<boolean | null>(null);
   let prevWorking: boolean | null = null;
-  let groupFirstActiveMs = $state<number | null>(null);
-  let groupLastActiveMs = $state<number | null>(null);
+  let accumulatedActiveMs = $state(0);
+  let activeSegmentStartMs: number | null = null;
   let nowTick = $state<number>(Date.now());
 
   let pendingApprovals = $derived(
@@ -65,6 +65,8 @@
   });
 
   let isWorking = $derived(Boolean(activeItem) || (streaming && isTrailing));
+  let isWaitingForApproval = $derived(pendingApprovals.length > 0);
+  let isActivelyTiming = $derived(isWorking && !isWaitingForApproval);
   let isOpen = $derived(userOverride !== null ? userOverride : isWorking);
 
   $effect(() => {
@@ -75,19 +77,22 @@
     prevWorking = working;
   });
 
+  // Pauseable stopwatch: counts only active work time and excludes all approval wait intervals
   $effect(() => {
-    if (isWorking) {
+    if (isActivelyTiming) {
       const now = Date.now();
-      if (groupFirstActiveMs === null) {
-        groupFirstActiveMs = now;
-      }
+      activeSegmentStartMs = now;
       nowTick = now;
       const timer = setInterval(() => {
         nowTick = Date.now();
-      }, 1000);
-      return () => clearInterval(timer);
-    } else if (groupFirstActiveMs !== null) {
-      groupLastActiveMs = Date.now();
+      }, 250);
+      return () => {
+        clearInterval(timer);
+        if (activeSegmentStartMs !== null) {
+          accumulatedActiveMs += Math.max(0, Date.now() - activeSegmentStartMs);
+          activeSegmentStartMs = null;
+        }
+      };
     }
   });
 
@@ -104,6 +109,21 @@
       const name = rawName.includes("__") ? rawName.split("__").slice(1).join("__") : rawName;
       if (name === "context_compaction") {
         return ex.message || "Compacting context...";
+      }
+      if (name === "write_implementation_plan") {
+        return "Writing implementation plan...";
+      }
+      if (name === "read_implementation_plan") {
+        return "Reading implementation plan...";
+      }
+      if (name === "checklist_set") {
+        return "Creating checklist...";
+      }
+      if (name === "checklist_update") {
+        return "Updating checklist...";
+      }
+      if (name === "checklist_get") {
+        return "Reading checklist...";
       }
       if (name === "workspace_run") {
         const cmd = (ex.commandPreview || (typeof ex.args?.command === "string" ? ex.args.command : "")).trim();
@@ -132,9 +152,10 @@
     }
 
     const liveWallMs =
-      groupFirstActiveMs !== null
-        ? Math.max(0, (isWorking ? nowTick : (groupLastActiveMs ?? nowTick)) - groupFirstActiveMs)
-        : 0;
+      accumulatedActiveMs +
+      (isActivelyTiming && activeSegmentStartMs !== null
+        ? Math.max(0, nowTick - activeSegmentStartMs)
+        : 0);
 
     if (isWorking) {
       const bestActiveMs = Math.max(liveWallMs, toolMsSum);
@@ -252,6 +273,7 @@
         dataAttr="work-activity-panel"
         autoStickToBottom={isWorking}
         watchKey={`${items.length}:${pendingApprovals.length}:${activeItem?.id ?? ""}`}
+        forceScrollKey={pendingApprovals.map((p) => p.id).join(",")}
         wrapperClass="mt-1.5 ml-1.5 border-l-2 border-line/50"
         scrollClass="max-h-[28rem] pl-3 pr-1.5"
         contentClass="py-0.5 space-y-1"

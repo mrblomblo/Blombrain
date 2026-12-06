@@ -20,6 +20,10 @@ import {
   stripInternalMessageTags,
 } from "../services/memory.js";
 import {
+  deleteConversationChecklist,
+  getConversationChecklist,
+} from "../services/checklist.js";
+import {
   getWorkspaceGitDiff,
   getWorkspaceGitStatus,
   isLikelyBinaryBuffer,
@@ -426,10 +430,21 @@ export async function conversationsRoutes(app: FastifyInstance) {
       excludedMcps: (row as any).excluded_mcps ? JSON.parse((row as any).excluded_mcps) : [],
       excludedSkills: (row as any).excluded_skills ? JSON.parse((row as any).excluded_skills) : [],
       scratchpad: getScratchpadEntries(id),
+      checklist: getConversationChecklist(id),
       messages,
       isGenerating: active && !active.isDone ? true : undefined,
     });
   });
+
+  /** DELETE /api/conversations/:id/checklist -- clear a conversation's live checklist. */
+  app.delete<{ Params: { id: string } }>(
+    "/api/conversations/:id/checklist",
+    async (req, reply) => {
+      const { id } = req.params;
+      deleteConversationChecklist(id);
+      return reply.send({ ok: true });
+    }
+  );
 
   /** GET /api/conversations/:id/export?format=md|json -- export single conversation. */
   app.get<{ Params: { id: string }; Querystring: { format?: string } }>(
@@ -1556,6 +1571,8 @@ export function persistChatTurn(opts: {
         createdAt: now,
         updatedAt: now,
         toolsEnabled: toolsEnabled ? 1 : 0,
+        folderId: null,
+        folder: null,
       });
     } else {
       updateConversationMeta.run({ id: conversationId, title: null, model, updatedAt: now });

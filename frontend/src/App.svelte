@@ -15,6 +15,7 @@
   import { fly, fade } from "svelte/transition";
   import { quintOut, cubicOut } from "svelte/easing";
   import ChatInput from "./lib/components/ChatInput.svelte";
+  import ChecklistBar from "./lib/components/ChecklistBar.svelte";
   import ChatMessageList from "./lib/components/ChatMessageList.svelte";
   import ModelPicker from "./lib/components/ModelPicker.svelte";
   import Sidebar from "./lib/components/Sidebar.svelte";
@@ -706,6 +707,7 @@
               out:fly={{ y: 50, duration: 300, opacity: 0, easing: quintOut }}
               class="absolute bottom-0 left-0 right-0 z-20 w-full"
             >
+              <ChecklistBar />
               <ChatInput />
             </div>
           {/if}

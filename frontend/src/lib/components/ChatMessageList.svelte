@@ -612,6 +612,12 @@
         onclick={() => {
           userHasScrolledUp = false;
           scrollToBottom(false);
+          if (hasPendingApproval && scrollEl) {
+            requestAnimationFrame(() => {
+              const card = scrollEl?.querySelector<HTMLElement>("[data-approval-card]");
+              card?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+            });
+          }
         }}
         aria-label={hasPendingApproval ? "Jump to pending approval" : "Scroll to bottom"}
         title={hasPendingApproval ? "Jump to pending approval prompt" : "Jump to latest message"}

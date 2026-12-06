@@ -16,7 +16,11 @@ import {
   resolveEffectiveWorkspace,
   resolveWorkspacePath,
 } from "../services/builtinTools/tools/workspaceUtils.js";
-import { getPendingApprovals, resolveToolApproval } from "../services/toolApproval.js";
+import {
+  getPendingApprovals,
+  resolveToolApproval,
+  subscribeApprovalTiming,
+} from "../services/toolApproval.js";
 import { getAllPromptTemplates } from "./promptTemplates.js";
 import {
   applyPersistedCompactionToMessages,
@@ -30,6 +34,10 @@ import {
   estimateMessagesTokens,
   estimateToolDefinitionsTokens,
 } from "../services/contextWindow.js";
+import {
+  formatChecklistMarkdown,
+  getConversationChecklist,
+} from "../services/checklist.js";
 
 interface ChatCompletionBody {
   model: string;
@@ -104,7 +112,14 @@ function reconstructToolCalls(messages: any[]): any[] {
       const toolExecRegex = /<tool_execution>([\s\S]*?)<\/tool_execution>/g;
       const toolExecs: any[] = [];
       newContent = newContent.replace(toolExecRegex, (match: string, jsonStr: string) => {
-        try { toolExecs.push(JSON.parse(jsonStr)); } catch { console.warn("[blombrain] Failed to parse tool_execution JSON in history"); }
+        try {
+          const parsed = JSON.parse(jsonStr);
+          if (parsed && parsed.toolName !== "context_compaction") {
+            toolExecs.push(parsed);
+          }
+        } catch {
+          console.warn("[blombrain] Failed to parse tool_execution JSON in history");
+        }
         return "";
       });
       const cleanContent = newContent.trim();
@@ -1216,15 +1231,52 @@ export async function chatRoutes(app: FastifyInstance) {
     const startTime = Date.now();
     let hasPersisted = false;
 
+    // Exclude all time spent waiting for user approval from turn and tool durations
+    const activeApprovalStarts = new Map<string, number>();
+    const callApprovalWaitMs = new Map<string, number>();
+    let approvalPauseStartedAt: number | null = null;
+    let accumulatedApprovalWaitMs = 0;
+
+    const getTurnApprovalWaitMs = (now = Date.now()): number =>
+      accumulatedApprovalWaitMs +
+      (approvalPauseStartedAt !== null ? Math.max(0, now - approvalPauseStartedAt) : 0);
+
+    const getCallApprovalWaitMs = (callId: string, now = Date.now()): number =>
+      (callApprovalWaitMs.get(callId) ?? 0) +
+      (activeApprovalStarts.has(callId)
+        ? Math.max(0, now - activeApprovalStarts.get(callId)!)
+        : 0);
+
+    const unsubscribeApprovalTiming = subscribeApprovalTiming(conversationId, {
+      onStart: (callId, at) => {
+        if (!activeApprovalStarts.has(callId)) {
+          activeApprovalStarts.set(callId, at);
+        }
+        if (approvalPauseStartedAt === null) {
+          approvalPauseStartedAt = at;
+        }
+      },
+      onEnd: (callId, at, waitMs) => {
+        activeApprovalStarts.delete(callId);
+        callApprovalWaitMs.set(callId, (callApprovalWaitMs.get(callId) ?? 0) + waitMs);
+        if (activeApprovalStarts.size === 0 && approvalPauseStartedAt !== null) {
+          accumulatedApprovalWaitMs += Math.max(0, at - approvalPauseStartedAt);
+          approvalPauseStartedAt = null;
+        }
+      },
+    });
+
     function doSaveTurn() {
       stopApprovalKeepalive();
+      unsubscribeApprovalTiming();
       if (hasPersisted) return;
       hasPersisted = true;
 
       try {
         if (!usageStats) usageStats = {};
-        if (!usageStats.durationMs && Date.now() - startTime > 0) {
-          usageStats.durationMs = Date.now() - startTime;
+        const activeTurnDurationMs = Math.max(0, Date.now() - startTime - getTurnApprovalWaitMs());
+        if (usageStats.durationMs === undefined) {
+          usageStats.durationMs = activeTurnDurationMs;
         }
 
         usageStats.promptTokens = totalPromptTokens || lastRawUsage?.promptTokens;
@@ -1233,10 +1285,6 @@ export async function chatRoutes(app: FastifyInstance) {
         usageStats.totalTokens =
           (usageStats.promptTokens ?? 0) + (usageStats.completionTokens ?? 0);
         usageStats.passes = passCount > 0 ? passCount : undefined;
-
-        if (!usageStats.durationMs) {
-          usageStats.durationMs = Date.now() - startTime;
-        }
 
         usageStats.generationMs = totalGenerationMs;
         usageStats.tokensPerSecond =
@@ -1484,9 +1532,33 @@ export async function chatRoutes(app: FastifyInstance) {
         );
       }
       memoryGuideLines.push(
-        `- Conversation scratchpad (\`scratchpad_set\`, \`scratchpad_get\`): use for multi-step plans, checklists, or temporary working notes in this chat.`
+        `- Conversation scratchpad (\`scratchpad_set\`, \`scratchpad_get\`, \`scratchpad_update\`, \`scratchpad_delete\`): use for temporary working notes or intermediate variables in this chat.`
       );
-      const memoryBlocks: string[] = [`MEMORY & SCRATCHPAD:\n${memoryGuideLines.join("\n")}`];
+      memoryGuideLines.push(
+        `- Implementation plan (\`write_implementation_plan\`, \`read_implementation_plan\`): for complex or multi-file tasks, write a clear Markdown implementation plan (saved as 'implementation_plan.md' in Artifacts without cluttering the project workspace).`
+      );
+      memoryGuideLines.push(
+        `- Live task checklist (\`checklist_set\`, \`checklist_update\`, \`checklist_get\`): for multi-step tasks, create a structured checklist with \`checklist_set\` and update item statuses (\`in_progress\`, \`completed\`, \`skipped\`) repeatedly during the turn via \`checklist_update\` so both you and the user can track progress in real time.`
+      );
+      const memoryBlocks: string[] = [`MEMORY, PLANNING & CHECKLIST:\n${memoryGuideLines.join("\n")}`];
+
+      const currentChecklist = getConversationChecklist(conversationId);
+      if (currentChecklist && currentChecklist.items.length > 0) {
+        memoryBlocks.push(
+          `CURRENT TASK CHECKLIST (update progress via checklist_update):\n${formatChecklistMarkdown(currentChecklist)}`
+        );
+      }
+
+      const existingPlan = db
+        .prepare<[string], { title: string; updated_at: number }>(
+          "SELECT title, updated_at FROM artifacts WHERE conversation_id = ? AND filename = 'implementation_plan.md'"
+        )
+        .get(conversationId);
+      if (existingPlan) {
+        memoryBlocks.push(
+          `IMPLEMENTATION PLAN: An implementation plan ('${existingPlan.title}') exists for this chat. Call read_implementation_plan to review it or write_implementation_plan to update it.`
+        );
+      }
 
       const scratchEntries = getScratchpadEntries(conversationId);
       if (scratchEntries.length > 0) {
@@ -1494,7 +1566,7 @@ export async function chatRoutes(app: FastifyInstance) {
           .map((e) => `[${e.key}]: ${e.content}`)
           .join("\n");
         memoryBlocks.push(
-          `CONVERSATION SCRATCHPAD (current notes for this chat; update via scratchpad_set):\n${formattedScratch}`
+          `CONVERSATION SCRATCHPAD (current notes for this chat; manage via scratchpad_set / scratchpad_update / scratchpad_delete):\n${formattedScratch}`
         );
       }
 
@@ -2632,7 +2704,7 @@ export async function chatRoutes(app: FastifyInstance) {
             ...(result.sandboxReadOnly !== undefined ? { sandboxReadOnly: result.sandboxReadOnly } : {}),
             ...(result.allowNetwork !== undefined ? { allowNetwork: result.allowNetwork } : {}),
             ...(result.cwd ? { cwd: result.cwd } : {}),
-            durationMs: Math.max(0, Date.now() - toolExecStartedAt),
+            durationMs: Math.max(0, Date.now() - toolExecStartedAt - getCallApprovalWaitMs(callId)),
             status,
           };
 

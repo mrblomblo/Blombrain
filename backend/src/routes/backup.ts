@@ -109,6 +109,7 @@ export async function backupRoutes(app: FastifyInstance) {
       const conversations = db.prepare("SELECT * FROM conversations").all() as any[];
       const messages = db.prepare("SELECT * FROM messages").all() as any[];
       const scratchpad = db.prepare("SELECT * FROM conversation_scratchpad").all() as any[];
+      const checklists = db.prepare("SELECT * FROM conversation_checklists").all() as any[];
 
       const artifacts = (db.prepare("SELECT * FROM artifacts").all() as any[]).map((art) => {
         let content: string | null = null;
@@ -161,6 +162,7 @@ export async function backupRoutes(app: FastifyInstance) {
           conversations,
           messages,
           scratchpad,
+          checklists,
           artifacts,
           attachments,
         },
@@ -212,6 +214,7 @@ export async function backupRoutes(app: FastifyInstance) {
           if (mode === "replace") {
             db.exec(`
               DELETE FROM workspace_checkpoints;
+              DELETE FROM conversation_checklists;
               DELETE FROM conversation_scratchpad;
               DELETE FROM artifacts;
               DELETE FROM attachments;
@@ -643,6 +646,25 @@ export async function backupRoutes(app: FastifyInstance) {
                 sp.key,
                 sp.content ?? "",
                 sp.updated_at || Date.now()
+              );
+            }
+          }
+
+          // 9b. Checklists
+          if (Array.isArray(d.checklists)) {
+            const stmt = db.prepare(
+              `INSERT OR REPLACE INTO conversation_checklists (conversation_id, title, items_json, updated_at)
+               VALUES (?, ?, ?, ?)`
+            );
+            for (const cl of d.checklists) {
+              if (!cl.conversation_id) continue;
+              stmt.run(
+                cl.conversation_id,
+                cl.title ?? "Task Checklist",
+                typeof cl.items_json === "string"
+                  ? cl.items_json
+                  : JSON.stringify(cl.items_json ?? []),
+                cl.updated_at || Date.now()
               );
             }
           }

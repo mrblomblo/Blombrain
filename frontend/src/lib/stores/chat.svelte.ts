@@ -21,6 +21,7 @@ import {
   revertWorkspaceCheckpoint,
   fetchPendingToolApprovals,
   fetchFolders,
+  deleteConversationChecklistApi,
 } from "../api";
 import { encodeToWav } from "../audio";
 import type {
@@ -29,6 +30,7 @@ import type {
   AttachmentOut,
   ConversationSamplingOverrides,
   ScratchpadEntryInfo,
+  ConversationChecklistInfo,
   SlashToolSelection,
   ToolExecutionEvent,
   WorkspaceApprovalMode,
@@ -650,6 +652,8 @@ class ChatStore {
   conversationSamplingOverrides = $state<ConversationSamplingOverrides | null>(null);
   /** Ephemeral conversation scratchpad entries. */
   scratchpadEntries = $state<ScratchpadEntryInfo[]>([]);
+  /** Active structured task checklist for this conversation. */
+  checklist = $state<ConversationChecklistInfo | null>(null);
   /** Folder ID of the active conversation (if filed). */
   conversationFolderId = $state<string | null>(null);
   /** Conversation's own attached workspace directory path (null if none or inheriting from folder). */
@@ -845,6 +849,7 @@ class ChatStore {
       this.conversationSystemPromptOverride = detail.systemPromptOverride ?? null;
       this.conversationSamplingOverrides = detail.samplingOverrides ?? null;
       this.scratchpadEntries = detail.scratchpad ?? [];
+      this.checklist = detail.checklist ?? null;
       this.conversationFolderId = detail.folderId ?? null;
       this.conversationWorkspacePath = detail.workspacePath ?? null;
       this.conversationWorkspaceWriteEnabled = Boolean(detail.workspaceWriteEnabled);
@@ -893,6 +898,7 @@ class ChatStore {
     this.conversationSystemPromptOverride = null;
     this.conversationSamplingOverrides = null;
     this.scratchpadEntries = [];
+    this.checklist = null;
     this.conversationFolderId = folderId;
     this.conversationWorkspacePath = null;
     this.conversationWorkspaceWriteEnabled = false;
@@ -1740,12 +1746,45 @@ class ChatStore {
         ? activePath.slice(0, asstIdxInPath + 1)
         : activePath;
 
+    const compactHistoricalAssistantContent = (raw: string): string => {
+      if (!raw || raw.length < 4096) return raw;
+      return raw
+        .replace(/<context_notice>[\s\S]*?<\/context_notice>/g, "")
+        .replace(/<router_execution>[\s\S]*?<\/router_execution>/g, "")
+        .replace(/<tool_execution>([\s\S]*?)<\/tool_execution>/g, (full, jsonStr) => {
+          try {
+            const parsed = JSON.parse(jsonStr);
+            if (!parsed || typeof parsed !== "object") return full;
+            if (parsed.toolName === "context_compaction") return "";
+            const slim: Record<string, unknown> = {
+              callId: parsed.callId,
+              toolName: parsed.toolName,
+              args: parsed.args,
+              status: parsed.status,
+            };
+            if (typeof parsed.result === "string") {
+              slim.result =
+                parsed.result.length > 3000
+                  ? `${parsed.result.slice(0, 1500)}\n... [truncated ${parsed.result.length} chars] ...\n${parsed.result.slice(-900)}`
+                  : parsed.result;
+            }
+            if (parsed.error !== undefined) slim.error = parsed.error;
+            return `<tool_execution>${JSON.stringify(slim)}</tool_execution>`;
+          } catch {
+            return full;
+          }
+        });
+    };
+
     const historyForModel = relevantPath
       .filter((m) => (options?.isContinue ? !m.error : m.id !== currentAsstId && !m.error))
       .map((m) => ({
         id: m.id,
         role: m.role,
-        content: m.content,
+        content:
+          m.role === "assistant" && m.id !== currentAsstId
+            ? compactHistoricalAssistantContent(m.content)
+            : m.content,
         attachments: m.attachments?.map((a) => a.id),
       }));
 
@@ -2035,12 +2074,21 @@ class ChatStore {
           title: evt.title,
           lang: evt.language,
         });
-        artifactStore.refreshArtifactContent(evt.artifactId);
+        if (evt.openPanel) {
+          artifactStore.loadArtifact(evt.artifactId, evt.conversationId, evt.filename, evt.title, evt.language);
+        } else {
+          artifactStore.refreshArtifactContent(evt.artifactId);
+        }
         artifactStore.loadConversationArtifacts(evt.conversationId);
       },
       onScratchpadUpdated: (evt) => {
         if (evt.conversationId === this.activeConversationId || !this.activeConversationId) {
           this.scratchpadEntries = evt.entries;
+        }
+      },
+      onChecklistUpdated: (evt) => {
+        if (evt.conversationId === this.activeConversationId || !this.activeConversationId) {
+          this.checklist = evt.checklist;
         }
       },
       onMeta: (meta) => {
@@ -2139,10 +2187,6 @@ class ChatStore {
     this.streamingAssistantId = asstMsg.id;
     this.abortController = new AbortController();
 
-    const historyForModel = this.activePath
-      .filter((m) => m.id !== asstMsg.id && !m.error)
-      .map((m) => ({ role: m.role, content: m.content }));
-
     let rawBuffer = asstMsg.content || "";
     let insideThink = false;
     let thinkingStartMs = 0;
@@ -2211,7 +2255,7 @@ class ChatStore {
     try {
       await streamChatCompletion({
       model: this.selectedModel,
-      messages: historyForModel,
+      messages: [],
       conversationId: this.activeConversationId,
       assistantMessageId: asstMsg.id,
       isReconnect: true,
@@ -2364,12 +2408,21 @@ class ChatStore {
           title: evt.title,
           lang: evt.language,
         });
-        artifactStore.refreshArtifactContent(evt.artifactId);
+        if (evt.openPanel) {
+          artifactStore.loadArtifact(evt.artifactId, evt.conversationId, evt.filename, evt.title, evt.language);
+        } else {
+          artifactStore.refreshArtifactContent(evt.artifactId);
+        }
         artifactStore.loadConversationArtifacts(evt.conversationId);
       },
       onScratchpadUpdated: (evt) => {
         if (evt.conversationId === this.activeConversationId || !this.activeConversationId) {
           this.scratchpadEntries = evt.entries;
+        }
+      },
+      onChecklistUpdated: (evt) => {
+        if (evt.conversationId === this.activeConversationId || !this.activeConversationId) {
+          this.checklist = evt.checklist;
         }
       },
       onDone: () => {
@@ -2449,6 +2502,17 @@ class ChatStore {
     this.streamingAssistantId = null;
   }
 
+  async clearChecklist() {
+    const convId = this.activeConversationId;
+    this.checklist = null;
+    if (!convId) return;
+    try {
+      await deleteConversationChecklistApi(convId);
+    } catch (err) {
+      console.warn("[chatStore] failed to clear checklist:", err);
+    }
+  }
+
   clear() {
     this.messages = [];
     this.activeConversationId = null;
@@ -2458,6 +2522,7 @@ class ChatStore {
     this.selectedAttachment = null;
     this.branchSelections = {};
     this.conversationForcedTools = [];
+    this.checklist = null;
     this.streamingConvId = null;
     this.streamingAssistantId = null;
     artifactStore.close();

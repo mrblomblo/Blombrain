@@ -64,6 +64,7 @@
     groupMessageSegments(parsedSegments, {
       isRouting: message.role === "assistant" && message.status === "routing",
       routerOutput: message.routerOutput,
+      streaming: Boolean(message.streaming),
     }),
   );
 

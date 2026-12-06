@@ -852,7 +852,22 @@ const migration14: Migration = {
   },
 };
 
-const migrations: Migration[] = [migration1, migration2, migration3, migration4, migration5, migration6, migration7, migration8, migration9, migration10, migration11, migration12, migration13, migration14];
+const migration15: Migration = {
+  version: 15,
+  description: "Add conversation_checklists table for structured live progress checklists",
+  run: () => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS conversation_checklists (
+        conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+        title           TEXT NOT NULL DEFAULT 'Task Checklist',
+        items_json      TEXT NOT NULL DEFAULT '[]',
+        updated_at      INTEGER NOT NULL
+      );
+    `);
+  },
+};
+
+const migrations: Migration[] = [migration1, migration2, migration3, migration4, migration5, migration6, migration7, migration8, migration9, migration10, migration11, migration12, migration13, migration14, migration15];
 
 const currentVersion = db.pragma("user_version", { simple: true }) as number;
 

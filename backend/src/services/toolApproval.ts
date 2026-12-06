@@ -17,7 +17,58 @@ export interface PendingToolApproval {
   resolve: (resolution: ApprovalResolution) => void;
 }
 
+export interface ApprovalTimingCallbacks {
+  onStart: (callId: string, at: number) => void;
+  onEnd: (callId: string, at: number, waitMs: number) => void;
+}
+
 const pendingApprovals = new Map<string, PendingToolApproval>();
+const approvalTimingSubscribers = new Map<string, Set<ApprovalTimingCallbacks>>();
+
+/**
+ * Subscribe to exact approval wait start/end timestamps for a conversation so turn and tool
+ * timers can exclude all time spent waiting for user approval.
+ */
+export function subscribeApprovalTiming(
+  conversationId: string,
+  callbacks: ApprovalTimingCallbacks,
+): () => void {
+  if (!conversationId) return () => {};
+  let set = approvalTimingSubscribers.get(conversationId);
+  if (!set) {
+    set = new Set();
+    approvalTimingSubscribers.set(conversationId, set);
+  }
+  set.add(callbacks);
+  return () => {
+    const current = approvalTimingSubscribers.get(conversationId);
+    if (!current) return;
+    current.delete(callbacks);
+    if (current.size === 0) {
+      approvalTimingSubscribers.delete(conversationId);
+    }
+  };
+}
+
+function notifyApprovalStart(conversationId: string, callId: string, at: number) {
+  const subs = approvalTimingSubscribers.get(conversationId);
+  if (!subs) return;
+  for (const sub of subs) {
+    try {
+      sub.onStart(callId, at);
+    } catch { }
+  }
+}
+
+function notifyApprovalEnd(conversationId: string, callId: string, at: number, waitMs: number) {
+  const subs = approvalTimingSubscribers.get(conversationId);
+  if (!subs) return;
+  for (const sub of subs) {
+    try {
+      sub.onEnd(callId, at, waitMs);
+    } catch { }
+  }
+}
 
 export function getPendingApprovals(conversationId?: string): Record<string, any>[] {
   const results: Record<string, any>[] = [];
@@ -111,12 +162,17 @@ export async function requestToolApprovalWithOptions(
 
   return new Promise<ApprovalResolution>((resolve) => {
     let settled = false;
+    let approvalStartedAt: number | null = null;
     const finish = (resolution: ApprovalResolution) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       params.abortSignal?.removeEventListener("abort", onAbort);
       pendingApprovals.delete(callId);
+      if (approvalStartedAt !== null) {
+        const endedAt = Date.now();
+        notifyApprovalEnd(conversationId, callId, endedAt, Math.max(0, endedAt - approvalStartedAt));
+      }
       resolve(resolution);
     };
 
@@ -138,6 +194,9 @@ export async function requestToolApprovalWithOptions(
       eventPayload,
       resolve: finish,
     });
+
+    approvalStartedAt = Date.now();
+    notifyApprovalStart(conversationId, callId, approvalStartedAt);
 
     const { type: _omitType, ...emitPayload } = eventPayload;
     params.emitEvent!("tool_execution", emitPayload);

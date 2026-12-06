@@ -83,6 +83,7 @@ export async function createBlombrainApp(opts: AppServerOptions): Promise<Fastif
   const app = Fastify({
     logger: { level: opts.logLevel },
     trustProxy: opts.trustProxy,
+    bodyLimit: 64 * 1024 * 1024, // 64 MiB to accommodate long multi-tool coding transcripts
     routerOptions: {
       maxParamLength: 2048,
     },

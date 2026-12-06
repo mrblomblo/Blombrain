@@ -238,9 +238,56 @@
         detail: rawMsg || "conversation context",
       };
     }
-    if (name === "scratchpad_set" || name === "scratchpad_get") {
+    if (name === "write_implementation_plan" || name === "read_implementation_plan") {
+      const title = typeof args.title === "string" && args.title.trim() ? args.title.trim() : "implementation_plan.md";
+      const verb =
+        name === "write_implementation_plan"
+          ? active ? "Writing plan" : "Wrote plan"
+          : active ? "Reading plan" : "Read plan";
+      return { verb, detail: title };
+    }
+    if (name === "checklist_set" || name === "checklist_update" || name === "checklist_get") {
+      let summaryDetail = typeof args.title === "string" ? args.title.trim() : "";
+      if (!active && typeof execution?.result === "string") {
+        try {
+          const parsed = JSON.parse(execution.result);
+          if (typeof parsed?.summary === "string" && parsed.summary) {
+            summaryDetail = parsed.title ? `${parsed.title} (${parsed.summary})` : parsed.summary;
+          } else if (parsed?.action === "cleared") {
+            summaryDetail = "cleared";
+          }
+        } catch { }
+      }
+      if (!summaryDetail && name === "checklist_set" && Array.isArray(args.items)) {
+        summaryDetail = `${args.items.length} ${args.items.length === 1 ? "step" : "steps"}`;
+      }
+      const verb =
+        name === "checklist_set"
+          ? active ? "Creating checklist" : "Created checklist"
+          : name === "checklist_update"
+            ? active ? "Updating checklist" : "Updated checklist"
+            : active ? "Reading checklist" : "Read checklist";
+      return { verb, detail: summaryDetail };
+    }
+    if (
+      name === "scratchpad_set" ||
+      name === "scratchpad_get" ||
+      name === "scratchpad_update" ||
+      name === "scratchpad_delete"
+    ) {
       const k = typeof args.key === "string" ? args.key : "";
-      return { verb: name === "scratchpad_set" ? "Saved note" : "Read note", detail: k };
+      if (name === "scratchpad_delete" && args.all === true) {
+        return { verb: active ? "Clearing notes" : "Cleared notes", detail: "scratchpad" };
+      }
+      const verb =
+        name === "scratchpad_set"
+          ? active ? "Saving note" : "Saved note"
+          : name === "scratchpad_update"
+            ? active ? "Updating note" : "Updated note"
+            : name === "scratchpad_delete"
+              ? active ? "Deleting note" : "Deleted note"
+              : active ? "Reading note" : "Read note";
+      return { verb, detail: k };
     }
     const hint =
       typeof args.query === "string"
@@ -506,7 +553,7 @@
               class="shrink-0 {execution.status === 'polling' ||
               execution.status === 'executing'
                 ? 'animate-pulse text-accent'
-                : 'text-info'}"
+                : 'text-fg-subtle'}"
             />
           {:else}
             <Wrench
@@ -865,7 +912,7 @@
       </div>
     {/if}
 
-    {#if execution.status === "executing" && execution.message}
+    {#if execution.status === "executing" && execution.message && displayName !== "context_compaction"}
       <div class="mt-1 pl-5 text-[11px] font-mono text-fg-subtle truncate">
         {execution.message}
       </div>

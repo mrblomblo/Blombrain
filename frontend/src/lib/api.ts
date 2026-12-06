@@ -25,6 +25,7 @@ import type {
   ReasoningInjectionMode,
   ConversationSamplingOverrides,
   ScratchpadEntryInfo,
+  ConversationChecklistInfo,
   MemoryInfo,
   MemoryWriteBody,
   ChatHistorySearchHit,
@@ -885,8 +886,9 @@ export interface StreamChatOptions {
   onContextOverflow?: (evt: { behavior: string; reason: string }) => void;
   onToolsPruned?: (evt: { prunedCount: number; remainingCount: number; droppedToolNames: string[] }) => void;
   onArtifactCreated?: (evt: { artifactId: string; conversationId: string; filename: string; title: string; language: string; openPanel?: boolean }) => void;
-  onArtifactUpdated?: (evt: { artifactId: string; conversationId: string; filename: string; title: string; language: string }) => void;
+  onArtifactUpdated?: (evt: { artifactId: string; conversationId: string; filename: string; title: string; language: string; openPanel?: boolean }) => void;
   onScratchpadUpdated?: (evt: { conversationId: string; entries: ScratchpadEntryInfo[] }) => void;
+  onChecklistUpdated?: (evt: { conversationId: string; checklist: ConversationChecklistInfo | null }) => void;
   onDone: () => void;
   onError: (message: string) => void;
 }
@@ -1041,6 +1043,10 @@ export async function streamChatCompletion(opts: StreamChatOptions): Promise<voi
             }
             if (parsed?.type === "scratchpad_updated") {
               opts.onScratchpadUpdated?.(parsed);
+              continue;
+            }
+            if (parsed?.type === "checklist_updated") {
+              opts.onChecklistUpdated?.(parsed);
               continue;
             }
 
@@ -1391,6 +1397,15 @@ export async function deleteScratchpadEntryApi(
     { method: "DELETE" },
   );
   return jsonOrThrow<ScratchpadEntryInfo[]>(res);
+}
+export async function deleteConversationChecklistApi(
+  conversationId: string,
+): Promise<{ success: boolean }> {
+  const res = await apiFetch(
+    `/api/conversations/${encodeURIComponent(conversationId)}/checklist`,
+    { method: "DELETE" },
+  );
+  return jsonOrThrow<{ success: boolean }>(res);
 }
 
 // ---------------------------------------------------------------------------

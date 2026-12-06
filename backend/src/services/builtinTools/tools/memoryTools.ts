@@ -4,6 +4,7 @@ import {
   getScratchpadEntry,
   setScratchpadEntry,
   deleteScratchpadEntry,
+  clearScratchpad,
   searchMemories,
   createMemory,
   updateMemory,
@@ -46,7 +47,7 @@ export const scratchpadSetToolDef: BuiltInToolDefinition = {
   name: "scratchpad_set",
   category: "memory",
   description:
-    "Write or update an ephemeral note in the current conversation's scratchpad. Useful for storing step-by-step plans, intermediate state, checklists, or temporary variables within this conversation. Pass an empty content string to delete a key.",
+    "Create or overwrite an ephemeral note in the current conversation's scratchpad. Useful for storing step-by-step plans, intermediate state, checklists, or temporary variables within this conversation. For partial edits/appends use scratchpad_update; to remove keys use scratchpad_delete.",
   parameters: {
     type: "object",
     properties: {
@@ -149,6 +150,221 @@ export const scratchpadGetToolDef: BuiltInToolDefinition = {
             content: e.content,
             updatedAt: e.updatedAt,
           })),
+        },
+        null,
+        2
+      ),
+    };
+  },
+};
+
+export const scratchpadUpdateToolDef: BuiltInToolDefinition = {
+  name: "scratchpad_update",
+  category: "memory",
+  description:
+    "Update an existing ephemeral note in the current conversation's scratchpad. Supports replacing full content ('content'), appending text ('append'), or targeted search-and-replace ('old_text' + 'new_text', e.g. checking off checklist items).",
+  parameters: {
+    type: "object",
+    properties: {
+      key: {
+        type: "string",
+        description: "Identifier key of the existing scratchpad note to update (e.g., 'plan', 'todo').",
+      },
+      content: {
+        type: "string",
+        description: "Full replacement text for the note. Mutually exclusive with 'append' and 'old_text'.",
+      },
+      append: {
+        type: "string",
+        description: "Text to append to the end of the existing note.",
+      },
+      old_text: {
+        type: "string",
+        description: "Exact substring in the existing note to replace with 'new_text'.",
+      },
+      new_text: {
+        type: "string",
+        description: "Replacement text used when 'old_text' is provided (defaults to empty string).",
+      },
+      replace_all: {
+        type: "boolean",
+        description: "When using 'old_text', replace all occurrences instead of just the first (default false).",
+      },
+    },
+    required: ["key"],
+  },
+  execute: async (args: Record<string, any>, ctx: BuiltInToolContext) => {
+    const convId = ctx.conversationId;
+    if (!convId) {
+      return { content: "Error: conversationId is missing.", isError: true };
+    }
+
+    const key = String(args.key ?? "").trim();
+    if (!key) {
+      return { content: "Error: 'key' is required.", isError: true };
+    }
+
+    const existing = getScratchpadEntry(convId, key);
+    if (!existing) {
+      return {
+        content: `Error: No scratchpad entry found for key '${key}'. Use scratchpad_set to create it first.`,
+        isError: true,
+      };
+    }
+
+    const hasContent = args.content !== undefined;
+    const hasAppend = args.append !== undefined;
+    const hasOldText = args.old_text !== undefined;
+
+    if (!hasContent && !hasAppend && !hasOldText) {
+      return {
+        content: "Error: Provide one of 'content', 'append', or 'old_text' (+ 'new_text') to update the note.",
+        isError: true,
+      };
+    }
+
+    let nextContent = existing.content;
+    let mode: "replace" | "append" | "patch" = "replace";
+
+    if (hasOldText) {
+      mode = "patch";
+      const oldText = String(args.old_text);
+      const newText = String(args.new_text ?? "");
+      if (!oldText) {
+        return { content: "Error: 'old_text' must be a non-empty string.", isError: true };
+      }
+      if (!nextContent.includes(oldText)) {
+        return {
+          content: `Error: 'old_text' was not found in scratchpad entry '${key}'.`,
+          isError: true,
+        };
+      }
+      nextContent = args.replace_all
+        ? nextContent.split(oldText).join(newText)
+        : nextContent.replace(oldText, newText);
+    } else if (hasAppend) {
+      mode = "append";
+      const appendText = String(args.append);
+      if (appendText) {
+        const needsNewline = nextContent.length > 0 && !nextContent.endsWith("\n") && !appendText.startsWith("\n");
+        nextContent = needsNewline ? `${nextContent}\n${appendText}` : `${nextContent}${appendText}`;
+      }
+    } else if (hasContent) {
+      mode = "replace";
+      nextContent = String(args.content);
+    }
+
+    if (!nextContent.trim()) {
+      const deleted = deleteScratchpadEntry(convId, key);
+      ctx.emitEvent?.("scratchpad_updated", {
+        conversationId: convId,
+        entries: getScratchpadEntries(convId),
+      });
+      return {
+        content: JSON.stringify({ action: "deleted", key, deleted }, null, 2),
+      };
+    }
+
+    const updated = setScratchpadEntry(convId, key, nextContent);
+    ctx.emitEvent?.("scratchpad_updated", {
+      conversationId: convId,
+      entries: getScratchpadEntries(convId),
+    });
+
+    return {
+      content: JSON.stringify(
+        {
+          action: "updated",
+          mode,
+          key: updated.key,
+          length: updated.content.length,
+          updatedAt: updated.updatedAt,
+        },
+        null,
+        2
+      ),
+    };
+  },
+};
+
+export const scratchpadDeleteToolDef: BuiltInToolDefinition = {
+  name: "scratchpad_delete",
+  category: "memory",
+  description:
+    "Delete an ephemeral note from the current conversation's scratchpad by key, or clear all scratchpad notes in this conversation when 'all' is true.",
+  parameters: {
+    type: "object",
+    properties: {
+      key: {
+        type: "string",
+        description: "Identifier key of the scratchpad note to delete. Required unless 'all' is true.",
+      },
+      all: {
+        type: "boolean",
+        description: "If true, clears all scratchpad entries in the current conversation.",
+      },
+    },
+  },
+  execute: async (args: Record<string, any>, ctx: BuiltInToolContext) => {
+    const convId = ctx.conversationId;
+    if (!convId) {
+      return { content: "Error: conversationId is missing.", isError: true };
+    }
+
+    if (args.all === true) {
+      const existingCount = getScratchpadEntries(convId).length;
+      clearScratchpad(convId);
+      ctx.emitEvent?.("scratchpad_updated", {
+        conversationId: convId,
+        entries: [],
+      });
+      return {
+        content: JSON.stringify(
+          {
+            action: "cleared",
+            deletedCount: existingCount,
+          },
+          null,
+          2
+        ),
+      };
+    }
+
+    const key = String(args.key ?? "").trim();
+    if (!key) {
+      return {
+        content: "Error: Provide 'key' to delete a specific scratchpad note, or set 'all: true' to clear all notes.",
+        isError: true,
+      };
+    }
+
+    const deleted = deleteScratchpadEntry(convId, key);
+    ctx.emitEvent?.("scratchpad_updated", {
+      conversationId: convId,
+      entries: getScratchpadEntries(convId),
+    });
+
+    if (!deleted) {
+      return {
+        content: JSON.stringify(
+          {
+            action: "not_found",
+            key,
+            deleted: false,
+            message: `No scratchpad entry found for key '${key}'.`,
+          },
+          null,
+          2
+        ),
+      };
+    }
+
+    return {
+      content: JSON.stringify(
+        {
+          action: "deleted",
+          key,
+          deleted: true,
         },
         null,
         2
