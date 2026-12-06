@@ -156,6 +156,7 @@ export const createArtifactToolDef: BuiltInToolDefinition = {
         filename,
         title,
         language,
+        includeCard: true,
       });
 
       return { content: `Artifact '${filename}' created. Display it to the user with [artifact: ${filename}].` };
@@ -217,6 +218,7 @@ export const presentArtifactToolDef: BuiltInToolDefinition = {
       title: row.title,
       language: row.language,
       openPanel: true,
+      includeCard: true,
     });
 
     return { content: `Artifact '${row.filename}' opened in the Artifact panel.` };

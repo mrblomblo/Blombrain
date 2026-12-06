@@ -697,6 +697,8 @@
               Read-Only (default): assistant can only list, search, and read files.
             {:else if activeModeKey === "ask"}
               Ask First: assistant shows a diff preview and waits for your approval before editing files or running commands.
+            {:else if effectiveApproval === "never"}
+              Auto-Approve All (this chat): assistant edits files and runs sandboxed commands without asking for approval.
             {:else}
               Auto Read-Write: assistant can edit, create, rename, and delete workspace files automatically (shell commands still ask for approval).
             {/if}

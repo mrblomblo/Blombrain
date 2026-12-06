@@ -41,8 +41,11 @@ describe("sandbox classifier, providers, isolation, and terminalManager", () => 
     assert.equal(isClearlyReadOnlyOfflineCommand("find . -name '*.txt'"), true);
     assert.equal(isClearlyReadOnlyOfflineCommand("git status"), true);
     assert.equal(isClearlyReadOnlyOfflineCommand("git log --oneline -n 10"), true);
+    assert.equal(isClearlyReadOnlyOfflineCommand("git log 2>&1 | head -n 10"), true);
+    assert.equal(isClearlyReadOnlyOfflineCommand("git status |& tail -n 20"), true);
     assert.equal(isClearlyReadOnlyOfflineCommand("git branch -a"), true);
 
+    assert.equal(isClearlyReadOnlyOfflineCommand("git log 2>&1>out.txt"), false);
     assert.equal(isClearlyReadOnlyOfflineCommand("curl https://blomblo.com > out.txt"), false);
     assert.equal(isClearlyReadOnlyOfflineCommand("echo hi > out.txt"), false);
     assert.equal(isClearlyReadOnlyOfflineCommand("rm hello.txt"), false);

@@ -28,6 +28,11 @@ const SAFE_SIMPLE_READONLY_COMMANDS = new Set([
   "cut",
   "tr",
   "uniq",
+  "fold",
+  "fmt",
+  "column",
+  "expand",
+  "unexpand",
   "grep",
   "egrep",
   "fgrep",
@@ -100,12 +105,12 @@ export function commandLooksNetworkBound(command: string): boolean {
 }
 
 /**
- * Splits a shell command into pipeline segments on unquoted `|`, rejecting
- * unsafe shell metacharacters (redirections, command substitutions, chaining,
- * subshells, backgrounding, newlines).
+ * Splits a shell command into pipeline segments on unquoted `|` (or `|&`), allowing
+ * benign file-less stderr-to-stdout merges (`2>&1`), while strictly rejecting all
+ * file redirections, command substitutions, chaining, subshells, backgrounding, and newlines.
  */
-function splitSafePipeline(command: string): string[] | null {
-  if (!command || command.length > 600) return null;
+export function splitSafePipeline(command: string): string[] | null {
+  if (!command || command.length > 4096) return null;
   if (/[\r\n\0]/.test(command)) return null;
 
   const segments: string[] = [];
@@ -155,6 +160,18 @@ function splitSafePipeline(command: string): string[] | null {
       continue;
     }
 
+    // Allow standalone file-less `2>&1` stderr-to-stdout merge
+    if (
+      ch === "2" &&
+      (i === 0 || /\s/.test(command[i - 1])) &&
+      command.slice(i, i + 4) === "2>&1" &&
+      (i + 4 === command.length || /[\s|]/.test(command[i + 4]))
+    ) {
+      current += " ";
+      i += 3;
+      continue;
+    }
+
     // Reject redirections, chaining, backgrounding, subshells, substitutions
     if (
       ch === ">" ||
@@ -172,10 +189,16 @@ function splitSafePipeline(command: string): string[] | null {
     if (ch === "|") {
       // Reject `||` logical OR chaining
       if (next === "|") return null;
+      // Support bash `|&` (pipe stdout+stderr) unless followed by another `&` or `|`
+      const isPipeStderr = next === "&";
+      if (isPipeStderr && (command[i + 2] === "&" || command[i + 2] === "|")) {
+        return null;
+      }
       const trimmed = current.trim();
       if (!trimmed) return null;
       segments.push(trimmed);
       current = "";
+      if (isPipeStderr) i += 1;
       continue;
     }
 
@@ -323,4 +346,23 @@ export function isClearlyReadOnlyOfflineCommand(command: string): boolean {
     }
   }
   return true;
+}
+
+/**
+ * If `command` is a single safe command (optionally with `2>&1`) or a pipeline whose
+ * downstream stages (`segments[1..]`) are ALL strictly safe read-only offline filters
+ * (e.g. `head`, `tail`, `grep`, `rg`, `wc`, `sort` without `-o`, `uniq`, `cut`, `tr`),
+ * returns the primary leading command (`segments[0]`, with `2>&1` stripped).
+ * Otherwise returns `null`.
+ */
+export function extractCommandBeforeReadOnlyPipe(command: string): string | null {
+  const segments = splitSafePipeline(command.trim());
+  if (!segments || segments.length === 0) return null;
+  for (let i = 1; i < segments.length; i++) {
+    const tokens = tokenizeSegment(segments[i]);
+    if (!tokens || !isSafeReadOnlySegment(tokens)) {
+      return null;
+    }
+  }
+  return segments[0];
 }

@@ -601,7 +601,11 @@ export async function backupRoutes(app: FastifyInstance) {
                 c.sampling_overrides ?? null,
                 c.workspace_path ?? null,
                 c.workspace_write_enabled ? 1 : 0,
-                c.workspace_approval_mode === "ask" ? "ask" : "auto"
+                c.workspace_approval_mode === "ask"
+                  ? "ask"
+                  : c.workspace_approval_mode === "never"
+                    ? "never"
+                    : "auto"
               );
               counts.conversations++;
             }

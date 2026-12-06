@@ -97,6 +97,7 @@ export const writeImplementationPlanToolDef: BuiltInToolDefinition = {
         title,
         language: "markdown",
         openPanel: shouldPresent,
+        includeCard: shouldPresent,
       });
 
       return {

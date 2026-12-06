@@ -96,6 +96,20 @@ describe("Command allowlist pattern derivation, matching, and precedence", () =>
       pattern: "echo hi && rm -rf /",
       matchMode: "exact",
     });
+    // Safe read-only pipe tails & 2>&1 unwrap to the primary command's prefix pattern
+    assert.deepEqual(deriveSuggestedRulePattern("npm test 2>&1 | tail -n 50"), {
+      pattern: "npm test",
+      matchMode: "prefix",
+    });
+    assert.deepEqual(deriveSuggestedRulePattern("cargo check |& grep -i error | head -n 30"), {
+      pattern: "cargo check",
+      matchMode: "prefix",
+    });
+    // Unsafe pipe targets remain exact-match
+    assert.deepEqual(deriveSuggestedRulePattern("npm test | tee out.log"), {
+      pattern: "npm test | tee out.log",
+      matchMode: "exact",
+    });
   });
 
   it("enforces token boundaries and blocks chaining on prefix rules", () => {
@@ -114,6 +128,35 @@ describe("Command allowlist pattern derivation, matching, and precedence", () =>
       commandMatchesRule("echo hi > out.txt", { pattern: "echo hi > out.txt", matchMode: "exact" }),
       true,
     );
+  });
+
+  it("matches allowlisted commands piped into safe read-only filters (tail, head, grep, wc, etc.) while blocking unsafe pipes", () => {
+    const npmTestPrefix = { pattern: "npm test", matchMode: "prefix" as const };
+    const npmBuildExact = { pattern: "npm run build", matchMode: "exact" as const };
+
+    // Safe read-only pipe tails & stderr merges match both prefix and exact rules
+    assert.equal(commandMatchesRule("npm test | tail -n 50", npmTestPrefix), true);
+    assert.equal(commandMatchesRule("npm test -- --reporter=spec | head -n 40", npmTestPrefix), true);
+    assert.equal(commandMatchesRule("npm test 2>&1 | tail -n 30", npmTestPrefix), true);
+    assert.equal(commandMatchesRule("npm test 2>&1|head -n 20", npmTestPrefix), true);
+    assert.equal(commandMatchesRule("npm test |& grep -i fail | wc -l", npmTestPrefix), true);
+    assert.equal(commandMatchesRule("npm test 2>&1", npmTestPrefix), true);
+    assert.equal(commandMatchesRule("npm run build 2>&1 | tail -n 25", npmBuildExact), true);
+    assert.equal(commandMatchesRule("npm run build | grep -i warn | head -n 10", npmBuildExact), true);
+
+    // Unsafe downstream commands, redirections, chaining, and substitutions MUST NOT match
+    assert.equal(commandMatchesRule("npm test | rm -rf .", npmTestPrefix), false);
+    assert.equal(commandMatchesRule("npm test | tee out.log", npmTestPrefix), false);
+    assert.equal(commandMatchesRule("npm test | xargs rm -f", npmTestPrefix), false);
+    assert.equal(commandMatchesRule("npm test | sh", npmTestPrefix), false);
+    assert.equal(commandMatchesRule("npm test | sort -o out.txt", npmTestPrefix), false);
+    assert.equal(commandMatchesRule("npm test | tail -n 20 > out.txt", npmTestPrefix), false);
+    assert.equal(commandMatchesRule("npm test 2>&1>out.txt", npmTestPrefix), false);
+    assert.equal(commandMatchesRule("npm test 12>&1", npmTestPrefix), false);
+    assert.equal(commandMatchesRule("npm test && tail -n 20", npmTestPrefix), false);
+    assert.equal(commandMatchesRule("npm test; tail -n 20", npmTestPrefix), false);
+    assert.equal(commandMatchesRule("npm test | tail -n $(id)", npmTestPrefix), false);
+    assert.equal(commandMatchesRule("npm run build --extra | tail -n 20", npmBuildExact), false);
   });
 
   it("resolves precedence conversation > folder > global, respects allowNetwork and isEnabled", () => {

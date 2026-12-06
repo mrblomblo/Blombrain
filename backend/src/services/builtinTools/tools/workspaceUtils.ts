@@ -184,8 +184,13 @@ export interface EffectiveWorkspaceInfo {
   ownApprovalMode: WorkspaceApprovalMode;
 }
 
-export function normalizeApprovalMode(raw?: string | null): WorkspaceApprovalMode {
-  return raw === "ask" ? "ask" : "auto";
+export function normalizeApprovalMode(
+  raw?: string | null,
+  opts?: { allowNever?: boolean }
+): WorkspaceApprovalMode {
+  if (raw === "ask") return "ask";
+  if (raw === "never" && opts?.allowNever !== false) return "never";
+  return "auto";
 }
 
 export function resolveEffectiveWorkspace(conversationId?: string | null): EffectiveWorkspaceInfo {
@@ -265,7 +270,7 @@ export function resolveEffectiveWorkspace(conversationId?: string | null): Effec
       return {
         path: folderPath,
         writeEnabled: Boolean(folder?.workspace_write_enabled),
-        approvalMode: normalizeApprovalMode(folder?.workspace_approval_mode),
+        approvalMode: normalizeApprovalMode(folder?.workspace_approval_mode, { allowNever: false }),
         source: "folder",
         folderId,
         ownPath: null,
@@ -278,7 +283,7 @@ export function resolveEffectiveWorkspace(conversationId?: string | null): Effec
   return {
     path: null,
     writeEnabled: false,
-    approvalMode: "auto",
+    approvalMode: ownApprovalMode,
     source: null,
     folderId,
     ownPath: null,
@@ -852,6 +857,89 @@ export function removeWorkspaceFileArtifact(
   }
 }
 
+/**
+ * Refreshes an ALREADY-registered artifact row (created/presented earlier via `present_artifact`)
+ * when the underlying workspace file is modified on disk. Does NOT register unpresented workspace
+ * edits as artifacts and does NOT emit `includeCard`.
+ */
+export function syncExistingWorkspaceFileArtifact(params: {
+  conversationId?: string;
+  relPath: string;
+  absPath: string;
+  emitEvent?: (type: string, payload: Record<string, any>) => void;
+}): string | undefined {
+  if (!params.conversationId || !params.relPath) return undefined;
+  try {
+    const existing = db
+      .prepare<[string, string], { id: string; title: string; language: string }>(
+        "SELECT id, title, language FROM artifacts WHERE conversation_id = ? AND filename = ?"
+      )
+      .get(params.conversationId, params.relPath);
+    if (!existing) return undefined;
+    if (!fs.existsSync(params.absPath)) return undefined;
+    const stat = fs.statSync(params.absPath);
+    if (!stat.isFile()) return undefined;
+
+    const now = Date.now();
+    db.prepare(
+      "UPDATE artifacts SET disk_path = ?, size_bytes = ?, updated_at = ? WHERE id = ?"
+    ).run(params.absPath, stat.size, now, existing.id);
+
+    params.emitEvent?.("artifact_updated", {
+      artifactId: existing.id,
+      conversationId: params.conversationId,
+      filename: params.relPath,
+      title: existing.title,
+      language: existing.language,
+    });
+    return existing.id;
+  } catch (err) {
+    console.warn("[workspaceUtils] Failed to sync existing workspace file artifact:", err);
+    return undefined;
+  }
+}
+
+/**
+ * Updates an ALREADY-registered artifact row when its workspace file is renamed.
+ * Does nothing if the source path was never registered as an artifact.
+ */
+export function renameExistingWorkspaceFileArtifact(params: {
+  conversationId?: string;
+  oldRelPath: string;
+  newRelPath: string;
+  newAbsPath: string;
+  emitEvent?: (type: string, payload: Record<string, any>) => void;
+}): string | undefined {
+  if (!params.conversationId || !params.oldRelPath || !params.newRelPath) return undefined;
+  try {
+    const existing = db
+      .prepare<[string, string], { id: string }>(
+        "SELECT id FROM artifacts WHERE conversation_id = ? AND filename = ?"
+      )
+      .get(params.conversationId, params.oldRelPath);
+    if (!existing) return undefined;
+    removeWorkspaceFileArtifact(params.conversationId, params.oldRelPath);
+    const id = upsertWorkspaceFileArtifact({
+      conversationId: params.conversationId,
+      relPath: params.newRelPath,
+      absPath: params.newAbsPath,
+    });
+    if (id) {
+      params.emitEvent?.("artifact_updated", {
+        artifactId: id,
+        conversationId: params.conversationId,
+        filename: params.newRelPath,
+        title: params.newRelPath,
+        language: inferWorkspaceArtifactLanguage(params.newRelPath),
+      });
+    }
+    return id;
+  } catch (err) {
+    console.warn("[workspaceUtils] Failed to rename existing workspace file artifact:", err);
+    return undefined;
+  }
+}
+
 export function recordWorkspaceCheckpoint(params: {
   conversationId?: string;
   toolCallId?: string;
@@ -1157,7 +1245,7 @@ export function revertWorkspaceCheckpoint(
       fs.mkdirSync(path.dirname(target.absPath), { recursive: true });
       resolveWorkspacePath(row.workspace_root, row.rel_path, { allowMissingLeaf: true });
       fs.writeFileSync(target.absPath, row.previous_content, "utf-8");
-      upsertWorkspaceFileArtifact({
+      syncExistingWorkspaceFileArtifact({
         conversationId,
         relPath: row.rel_path,
         absPath: target.absPath,
@@ -1174,11 +1262,11 @@ export function revertWorkspaceCheckpoint(
     } else if (row.previous_content !== null) {
       fs.writeFileSync(target.absPath, row.previous_content, "utf-8");
     }
-    removeWorkspaceFileArtifact(conversationId, row.dest_rel_path);
-    upsertWorkspaceFileArtifact({
+    renameExistingWorkspaceFileArtifact({
       conversationId,
-      relPath: row.rel_path,
-      absPath: target.absPath,
+      oldRelPath: row.dest_rel_path,
+      newRelPath: row.rel_path,
+      newAbsPath: target.absPath,
     });
   }
 

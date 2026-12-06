@@ -15,6 +15,9 @@
     Brain,
     Check,
     ChevronUp,
+    ShieldCheck,
+    ShieldAlert,
+    ShieldOff,
   } from "@lucide/svelte";
   import { fade, fly } from "svelte/transition";
   import { chatStore } from "../stores/chat.svelte";
@@ -39,6 +42,7 @@
     PromptTemplateInfo,
     SessionFileItem,
     SlashToolSelection,
+    WorkspaceApprovalMode,
   } from "../types";
   import {
     extractPrefixTokens,
@@ -51,6 +55,49 @@
 
   let promptTemplatesModalOpen = $state(false);
   let reasoningMenuOpen = $state(false);
+  let approvalMenuOpen = $state(false);
+
+  const APPROVAL_MODE_OPTIONS: ReadonlyArray<{
+    value: WorkspaceApprovalMode;
+    label: string;
+    shortLabel: string;
+    description: string;
+  }> = [
+    {
+      value: "ask",
+      label: "Always Ask",
+      shortLabel: "Ask",
+      description: "Confirm file edits and shell commands",
+    },
+    {
+      value: "auto",
+      label: "Ask for Commands",
+      shortLabel: "Commands",
+      description: "Auto-approve file edits; ask for commands",
+    },
+    {
+      value: "never",
+      label: "Auto-Approve All",
+      shortLabel: "Auto All",
+      description: "Skip approval prompts in this chat only",
+    },
+  ];
+
+  let activeApprovalMode = $derived<WorkspaceApprovalMode>(
+    chatStore.effectiveWorkspaceApprovalMode ?? "auto",
+  );
+  let activeApprovalOption = $derived(
+    APPROVAL_MODE_OPTIONS.find((o) => o.value === activeApprovalMode) ?? APPROVAL_MODE_OPTIONS[1],
+  );
+
+  async function selectApprovalMode(mode: WorkspaceApprovalMode) {
+    approvalMenuOpen = false;
+    try {
+      await chatStore.setConversationApprovalMode(mode);
+    } catch (err) {
+      console.warn("[ChatInput] failed to update per-chat approval mode:", err);
+    }
+  }
 
   const REASONING_CAPABLE_API_TYPES = new Set(["openai", "lmstudio", "ollama"]);
   const REASONING_OPTIONS = [
@@ -1266,13 +1313,16 @@
           </Button>
         </div>
 
-        <!-- Right Side Actions ([Reasoning], [Mic], [Queue / Send / Stop]) -->
+        <!-- Right Side Actions ([Reasoning], [Approval], [Mic], [Queue / Send / Stop]) -->
         <div class="flex items-center gap-1.5">
           {#if supportsOnFlyReasoning}
             <div class="relative">
               <button
                 type="button"
-                onclick={() => (reasoningMenuOpen = !reasoningMenuOpen)}
+                onclick={() => {
+                  approvalMenuOpen = false;
+                  reasoningMenuOpen = !reasoningMenuOpen;
+                }}
                 aria-label="Reasoning effort"
                 aria-haspopup="listbox"
                 aria-expanded={reasoningMenuOpen}
@@ -1341,6 +1391,98 @@
               {/if}
             </div>
           {/if}
+          <div class="relative" data-approval-mode-control>
+            <button
+              type="button"
+              onclick={() => {
+                reasoningMenuOpen = false;
+                approvalMenuOpen = !approvalMenuOpen;
+              }}
+              aria-label="Approval prompt frequency"
+              aria-haspopup="listbox"
+              aria-expanded={approvalMenuOpen}
+              data-approval-mode-trigger
+              data-approval-mode={activeApprovalMode}
+              title={`Approval prompts (this chat): ${activeApprovalOption.label}: ${activeApprovalOption.description}`}
+              class="flex h-8 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors cursor-pointer {activeApprovalMode ===
+              'never'
+                ? 'border-warning/60 bg-warning/10 text-warning'
+                : activeApprovalMode === 'ask' || approvalMenuOpen
+                  ? 'border-accent bg-accent/10 text-accent'
+                  : 'border-line bg-bg-elevated text-fg-muted hover:text-fg hover:bg-bg-hover'}"
+            >
+              {#if activeApprovalMode === "ask"}
+                <ShieldCheck size={14} class="shrink-0" />
+              {:else if activeApprovalMode === "never"}
+                <ShieldOff size={14} class="shrink-0" />
+              {:else}
+                <ShieldAlert size={14} class="shrink-0" />
+              {/if}
+              <ChevronUp
+                size={12}
+                class="shrink-0 opacity-70 transition-transform duration-150 {approvalMenuOpen
+                  ? 'rotate-180'
+                  : ''}"
+              />
+            </button>
+
+            {#if approvalMenuOpen}
+              <!-- svelte-ignore a11y_no_static_element_interactions -->
+              <!-- svelte-ignore a11y_click_events_have_key_events -->
+              <div
+                class="fixed inset-0 z-40"
+                onclick={() => (approvalMenuOpen = false)}
+              ></div>
+              <div
+                role="listbox"
+                aria-label="Approval prompt frequency options"
+                data-approval-mode-menu
+                transition:fly={{ y: 6, duration: 140 }}
+                class="absolute bottom-full right-0 mb-1.5 z-50 w-64 rounded-xl border border-line bg-bg-elevated p-1 shadow-2xl space-y-0.5 text-xs"
+              >
+                <div class="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
+                  Approval Prompts (This Chat)
+                </div>
+                {#each APPROVAL_MODE_OPTIONS as opt (opt.value)}
+                  {@const isSelected = activeApprovalMode === opt.value}
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    data-approval-option={opt.value}
+                    onclick={() => selectApprovalMode(opt.value)}
+                    class="flex w-full items-start justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors cursor-pointer {isSelected
+                      ? opt.value === 'never'
+                        ? 'bg-warning/15 text-warning font-medium'
+                        : 'bg-accent/15 text-accent font-medium'
+                      : 'text-fg hover:bg-bg-hover'}"
+                  >
+                    <div class="flex items-start gap-2 min-w-0">
+                      {#if opt.value === "ask"}
+                        <ShieldCheck size={14} class="mt-0.5 shrink-0 {isSelected ? 'text-accent' : 'text-fg-muted'}" />
+                      {:else if opt.value === "never"}
+                        <ShieldOff size={14} class="mt-0.5 shrink-0 {isSelected ? 'text-warning' : 'text-warning/80'}" />
+                      {:else}
+                        <ShieldAlert size={14} class="mt-0.5 shrink-0 {isSelected ? 'text-accent' : 'text-fg-muted'}" />
+                      {/if}
+                      <div class="min-w-0">
+                        <div class="truncate leading-tight">{opt.label}</div>
+                        <div class="text-[10px] font-normal text-fg-subtle leading-snug mt-0.5">
+                          {opt.description}
+                        </div>
+                      </div>
+                    </div>
+                    {#if isSelected}
+                      <Check
+                        size={13}
+                        class="mt-0.5 shrink-0 {opt.value === 'never' ? 'text-warning' : 'text-accent'}"
+                      />
+                    {/if}
+                  </button>
+                {/each}
+              </div>
+            {/if}
+          </div>
           <Button
             variant={isRecording ? "danger" : "default"}
             outline={!isRecording}

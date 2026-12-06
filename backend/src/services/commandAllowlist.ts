@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import path from "node:path";
 import db from "../db.js";
+import { extractCommandBeforeReadOnlyPipe } from "./sandbox/readOnlyClassifier.js";
 
 export type CommandApprovalScope = "global" | "folder" | "conversation";
 export type CommandMatchMode = "prefix" | "exact";
@@ -193,11 +194,16 @@ export function deriveSuggestedRulePattern(command: string): {
   const trimmed = command.trim();
   if (!trimmed) return { pattern: "", matchMode: "exact" };
 
+  let target = trimmed;
   if (hasShellChainingOrSubstitution(trimmed)) {
-    return { pattern: trimmed, matchMode: "exact" };
+    const unwrapped = extractCommandBeforeReadOnlyPipe(trimmed);
+    if (!unwrapped || hasShellChainingOrSubstitution(unwrapped)) {
+      return { pattern: trimmed, matchMode: "exact" };
+    }
+    target = unwrapped;
   }
 
-  const tokens = tokenizeSimpleShellWords(trimmed);
+  const tokens = tokenizeSimpleShellWords(target);
   if (tokens.length === 0) return { pattern: trimmed, matchMode: "exact" };
 
   const bin = tokens[0];
@@ -229,13 +235,20 @@ export function commandMatchesRule(
   if (!cmd || !pat) return false;
 
   if (rule.matchMode === "exact") {
-    return cmd === pat;
+    if (cmd === pat) return true;
+    const unwrapped = extractCommandBeforeReadOnlyPipe(cmd);
+    return unwrapped !== null && unwrapped === pat;
   }
 
   if (cmd === pat) return true;
-  // A prefix rule must never auto-approve a compound/chained command
-  if (hasShellChainingOrSubstitution(cmd)) return false;
-  return cmd.startsWith(`${pat} `) || cmd.startsWith(`${pat}\t`);
+  // A prefix rule must never auto-approve unsafe chaining, redirections, or non-read-only pipes,
+  // but DOES allow benign stderr merges (2>&1 / |&) and piping into strictly read-only filters
+  // (e.g. `npm test 2>&1 | tail -n 50` matches prefix rule `npm test`).
+  const candidate = hasShellChainingOrSubstitution(cmd)
+    ? extractCommandBeforeReadOnlyPipe(cmd)
+    : cmd;
+  if (!candidate || hasShellChainingOrSubstitution(candidate)) return false;
+  return candidate === pat || candidate.startsWith(`${pat} `) || candidate.startsWith(`${pat}\t`);
 }
 
 export function listCommandRules(

@@ -1116,6 +1116,44 @@ class ChatStore {
     }
   }
 
+  async setConversationApprovalMode(approvalMode: WorkspaceApprovalMode) {
+    if (this.activeConversationId) {
+      const patch =
+        !this.conversationWorkspacePath &&
+        this.workspaceSource === "folder" &&
+        this.effectiveWorkspacePath
+          ? {
+              workspacePath: this.effectiveWorkspacePath,
+              workspaceWriteEnabled: this.effectiveWorkspaceWriteEnabled,
+              workspaceApprovalMode: approvalMode,
+            }
+          : {
+              workspaceApprovalMode: approvalMode,
+            };
+      const updated = await updateConversation(this.activeConversationId, patch);
+      this.conversationWorkspacePath = updated.workspacePath ?? null;
+      this.conversationWorkspaceWriteEnabled = Boolean(updated.workspaceWriteEnabled);
+      this.conversationWorkspaceApprovalMode = updated.workspaceApprovalMode ?? "auto";
+      this.effectiveWorkspacePath = updated.effectiveWorkspacePath ?? null;
+      this.effectiveWorkspaceWriteEnabled = Boolean(updated.effectiveWorkspaceWriteEnabled);
+      this.effectiveWorkspaceApprovalMode = updated.effectiveWorkspaceApprovalMode ?? "auto";
+      this.workspaceSource = updated.workspaceSource ?? null;
+      _invalidateConversations?.();
+    } else {
+      if (
+        !this.conversationWorkspacePath &&
+        this.workspaceSource === "folder" &&
+        this.effectiveWorkspacePath
+      ) {
+        this.conversationWorkspacePath = this.effectiveWorkspacePath;
+        this.conversationWorkspaceWriteEnabled = this.effectiveWorkspaceWriteEnabled;
+        this.workspaceSource = "conversation";
+      }
+      this.conversationWorkspaceApprovalMode = approvalMode;
+      this.effectiveWorkspaceApprovalMode = approvalMode;
+    }
+  }
+
   markToolApprovalSubmitted(
     callId: string,
     approved: boolean,

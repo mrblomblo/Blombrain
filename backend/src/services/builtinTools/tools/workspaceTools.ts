@@ -22,8 +22,9 @@ import {
   listWorkspaceEntries,
   recordWorkspaceCheckpoint,
   removeWorkspaceFileArtifact,
+  renameExistingWorkspaceFileArtifact,
   resolveWorkspacePath,
-  upsertWorkspaceFileArtifact,
+  syncExistingWorkspaceFileArtifact,
 } from "./workspaceUtils.js";
 import { detectLlmInspectableMedia } from "../../../utils/mediaTypes.js";
 
@@ -731,7 +732,7 @@ export const workspaceEditToolDef: BuiltInToolDefinition = {
         newContent: finalOutput,
       });
 
-      upsertWorkspaceFileArtifact({
+      syncExistingWorkspaceFileArtifact({
         conversationId: ctx.conversationId,
         relPath: target.relPath,
         absPath: target.realPath,
@@ -873,7 +874,7 @@ export const workspaceWriteToolDef: BuiltInToolDefinition = {
         newContent: content,
       });
 
-      upsertWorkspaceFileArtifact({
+      syncExistingWorkspaceFileArtifact({
         conversationId: ctx.conversationId,
         relPath: target.relPath,
         absPath: target.absPath,
@@ -1130,11 +1131,11 @@ export const workspaceRenameToolDef: BuiltInToolDefinition = {
         newContent: previousContent,
       });
 
-      removeWorkspaceFileArtifact(ctx.conversationId, srcTarget.relPath);
-      upsertWorkspaceFileArtifact({
+      renameExistingWorkspaceFileArtifact({
         conversationId: ctx.conversationId,
-        relPath: destTarget.relPath,
-        absPath: destTarget.absPath,
+        oldRelPath: srcTarget.relPath,
+        newRelPath: destTarget.relPath,
+        newAbsPath: destTarget.absPath,
         emitEvent: ctx.emitEvent,
       });
 
@@ -1224,7 +1225,10 @@ export const workspaceRunToolDef: BuiltInToolDefinition = {
       let effectiveAllowNetwork = allowNetworkDefault;
       const networkHint = !isReadOnlyAutoApproved && commandLooksNetworkBound(originalCommand);
 
-      if (!isReadOnlyAutoApproved && !matchedAllowRule && !ctx.autoApproveCommands) {
+      const skipCommandApproval =
+        Boolean(ctx.autoApproveCommands) || ctx.workspaceApprovalMode === "never";
+
+      if (!isReadOnlyAutoApproved && !matchedAllowRule && !skipCommandApproval) {
         const suggested = deriveSuggestedRulePattern(originalCommand);
         const resolution = await requestToolApprovalWithOptions({
           conversationId: ctx.conversationId,
@@ -1386,7 +1390,7 @@ export const workspaceRunToolDef: BuiltInToolDefinition = {
             newContent: created.content,
           });
           if (!primaryCheckpointId) primaryCheckpointId = cp;
-          upsertWorkspaceFileArtifact({
+          syncExistingWorkspaceFileArtifact({
             conversationId: ctx.conversationId,
             relPath: created.relPath,
             absPath: created.absPath,
@@ -1408,7 +1412,7 @@ export const workspaceRunToolDef: BuiltInToolDefinition = {
             newContent: mod.after.content,
           });
           if (!primaryCheckpointId) primaryCheckpointId = cp;
-          upsertWorkspaceFileArtifact({
+          syncExistingWorkspaceFileArtifact({
             conversationId: ctx.conversationId,
             relPath: mod.after.relPath,
             absPath: mod.after.absPath,

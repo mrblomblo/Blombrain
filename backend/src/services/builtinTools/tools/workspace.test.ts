@@ -29,6 +29,7 @@ const {
   listWorkspaceCheckpoints,
   getWorkspaceGitStatus,
   getWorkspaceGitDiff,
+  normalizeApprovalMode,
 } = await import("./workspaceUtils.js");
 const {
   workspaceListToolDef,
@@ -41,7 +42,7 @@ const {
   workspaceRunToolDef,
 } = await import("./workspaceTools.js");
 const { builtInToolRegistry } = await import("../index.js");
-const { createArtifactToolDef } = await import("./artifactTools.js");
+const { createArtifactToolDef, presentArtifactToolDef } = await import("./artifactTools.js");
 const { openAIAdapter } = await import("../../../adapters/openai.js");
 const { createPreviewToken, verifyPreviewToken } = await import("../../previewTokens.js");
 const { getPendingApprovals, resolveToolApproval } = await import("../../toolApproval.js");
@@ -396,20 +397,42 @@ describe("Workspace Attachment & Security Utilities", () => {
     assert.ok(!editRes.isError);
     assert.ok(editRes.checkpointId);
     assert.equal(fs.readFileSync(path.join(realB, "notes.txt"), "utf-8"), "line 1\nline 2 modified\n");
-    assert.equal(artifactEvents.length, 1);
-    assert.equal(artifactEvents[0].filename, "notes.txt");
+    assert.equal(artifactEvents.length, 0, "workspace_edit must not emit artifact_created without present_artifact");
     const artAfterEdit = db
       .prepare<[string, string], { id: string; disk_path: string }>(
         "SELECT id, disk_path FROM artifacts WHERE conversation_id = ? AND filename = ?",
       )
       .get(convId, "notes.txt");
-    assert.ok(artAfterEdit, "Expected edited workspace file to be registered in artifacts table");
-    assert.equal(artAfterEdit.disk_path, path.join(realB, "notes.txt"));
+    assert.equal(artAfterEdit, undefined, "workspace_edit must not auto-register file in artifacts table");
 
     revertWorkspaceCheckpoint(convId, editRes.checkpointId!);
     assert.equal(fs.readFileSync(path.join(realB, "notes.txt"), "utf-8"), "line 1\nline 2\n");
 
-    // 4. Test rename + revert rename checkpoint (updates artifact filename)
+    // Explicitly presenting the file registers it in artifacts and emits includeCard + openPanel
+    const presentEvents: any[] = [];
+    const presentRes = await presentArtifactToolDef.execute(
+      { filename: "notes.txt" },
+      {
+        conversationId: convId,
+        workspacePath: realB,
+        emitEvent: (type, payload) => {
+          if (type === "artifact_created") presentEvents.push(payload);
+        },
+      },
+    );
+    assert.ok(!presentRes.isError, presentRes.content);
+    assert.equal(presentEvents.length, 1);
+    assert.equal(presentEvents[0].openPanel, true);
+    assert.equal(presentEvents[0].includeCard, true);
+    const artAfterPresent = db
+      .prepare<[string, string], { id: string; disk_path: string }>(
+        "SELECT id, disk_path FROM artifacts WHERE conversation_id = ? AND filename = ?",
+      )
+      .get(convId, "notes.txt");
+    assert.ok(artAfterPresent, "present_artifact should register workspace file in artifacts table");
+    assert.equal(artAfterPresent.disk_path, path.join(realB, "notes.txt"));
+
+    // 4. Test rename + revert rename checkpoint (keeps already-presented artifact synchronized)
     const renameRes = await workspaceRenameToolDef.execute(
       { from_path: "notes.txt", to_path: "sub/notes-renamed.txt" },
       {
@@ -428,13 +451,13 @@ describe("Workspace Attachment & Security Utilities", () => {
         "SELECT id FROM artifacts WHERE conversation_id = ? AND filename = ?",
       )
       .get(convId, "sub/notes-renamed.txt");
-    assert.ok(artAfterRename, "Renamed workspace file should be registered under new path in artifacts");
+    assert.ok(artAfterRename, "Already-presented workspace file should follow rename in artifacts");
 
     revertWorkspaceCheckpoint(convId, renameRes.checkpointId!);
     assert.equal(fs.existsSync(path.join(realB, "notes.txt")), true);
     assert.equal(fs.existsSync(path.join(realB, "sub", "notes-renamed.txt")), false);
 
-    // 5. Test delete + revert delete checkpoint (removes and restores artifact row)
+    // 5. Test delete + revert delete checkpoint (removes artifact row on delete; does not re-add unpresented rows)
     const deleteRes = await workspaceDeleteToolDef.execute(
       { path: "notes.txt" },
       {
@@ -461,7 +484,7 @@ describe("Workspace Attachment & Security Utilities", () => {
         "SELECT id FROM artifacts WHERE conversation_id = ? AND filename = ?",
       )
       .get(convId, "notes.txt");
-    assert.ok(artAfterRevertDelete, "Reverting delete should re-register workspace file in artifacts table");
+    assert.equal(artAfterRevertDelete, undefined, "Reverting delete should not silently re-register unpresented artifact");
 
     const allCheckpoints = listWorkspaceCheckpoints(convId);
     assert.equal(allCheckpoints.length, 4);
@@ -660,5 +683,46 @@ describe("Workspace Attachment & Security Utilities", () => {
       extraParams: { reasoning_effort: "xhigh" },
     });
     assert.equal(JSON.parse(String(xhighReq.init.body)).reasoning_effort, "xhigh");
+
+    // 17. Verify per-chat-only "never" approval mode normalization and enforcement
+    assert.equal(normalizeApprovalMode("ask"), "ask");
+    assert.equal(normalizeApprovalMode("auto"), "auto");
+    assert.equal(normalizeApprovalMode("never"), "never");
+    assert.equal(normalizeApprovalMode("never", { allowNever: false }), "auto");
+    assert.equal(normalizeApprovalMode("ask", { allowNever: false }), "ask");
+
+    let neverPrompted = false;
+    const neverWriteRes = await workspaceWriteToolDef.execute(
+      { path: "never_mode.txt", content: "auto approved write\n" },
+      {
+        conversationId: convId,
+        callId: "call_never_write",
+        workspacePath: realB,
+        workspaceWriteEnabled: true,
+        workspaceApprovalMode: "never",
+        emitEvent: (_type, payload) => {
+          if (payload.status === "awaiting_approval") neverPrompted = true;
+        },
+      },
+    );
+    assert.ok(!neverWriteRes.isError, neverWriteRes.content);
+    assert.equal(neverPrompted, false, "workspace_write must not prompt in 'never' mode");
+
+    const neverRunRes = await workspaceRunToolDef.execute(
+      { command: "echo NEVER_PROMPT_RUN_OK > never_run.txt && cat never_run.txt", cwd: "." },
+      {
+        conversationId: convId,
+        callId: "call_never_run",
+        workspacePath: realB,
+        workspaceWriteEnabled: true,
+        workspaceApprovalMode: "never",
+        emitEvent: (_type, payload) => {
+          if (payload.status === "awaiting_approval") neverPrompted = true;
+        },
+      },
+    );
+    assert.ok(!neverRunRes.isError, neverRunRes.content);
+    assert.match(neverRunRes.content, /NEVER_PROMPT_RUN_OK/);
+    assert.equal(neverPrompted, false, "workspace_run must not prompt in 'never' mode");
   });
 });

@@ -311,7 +311,7 @@ export type SpeechProviderType = "browser" | "openai_compatible" | "local_cli";
 export type SpeechDeviceType = "cpu" | "gpu";
 
 export type WorkspaceSource = "conversation" | "folder" | null;
-export type WorkspaceApprovalMode = "auto" | "ask";
+export type WorkspaceApprovalMode = "auto" | "ask" | "never";
 
 export interface FolderInfo {
   id: string;

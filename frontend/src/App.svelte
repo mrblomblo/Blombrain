@@ -569,20 +569,24 @@
                         </button>
                       </div>
 
-                      <div class="max-h-52 overflow-y-auto space-y-2">
+                      <div
+                        class="max-h-52 overflow-y-auto pr-3.5 [scrollbar-gutter:stable] space-y-2"
+                        data-scratchpad-list
+                      >
                         {#each chatStore.scratchpadEntries as entry (entry.key)}
-                          <div class="rounded-lg border border-line bg-bg p-2">
+                          <div class="rounded-lg border border-line bg-bg p-2" data-scratchpad-item={entry.key}>
                             <div class="flex items-center justify-between gap-2 mb-1">
-                              <span class="font-mono text-[11px] font-semibold text-accent">
+                              <span class="min-w-0 truncate font-mono text-[11px] font-semibold text-accent">
                                 {entry.key}
                               </span>
                               <button
                                 type="button"
                                 onclick={() => handleDeleteScratchpad(entry.key)}
                                 aria-label="Delete scratchpad key {entry.key}"
-                                class="text-fg-subtle hover:text-danger cursor-pointer"
+                                data-scratchpad-delete={entry.key}
+                                class="shrink-0 rounded p-1 text-fg-subtle hover:bg-danger/10 hover:text-danger transition-colors cursor-pointer"
                               >
-                                <Trash2 size={11} />
+                                <Trash2 size={12} />
                               </button>
                             </div>
                             <p class="text-[11px] text-fg whitespace-pre-wrap break-words font-mono">

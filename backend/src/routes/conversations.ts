@@ -34,7 +34,7 @@ import {
   resolveEffectiveWorkspace,
   resolveWorkspacePath,
   revertWorkspaceCheckpoint,
-  upsertWorkspaceFileArtifact,
+  syncExistingWorkspaceFileArtifact,
   validateWorkspaceDirectory,
 } from "../services/builtinTools/tools/workspaceUtils.js";
 import type {
@@ -113,12 +113,12 @@ function rowToSummary(row: ConversationWithFolderWorkspaceRow): ConversationSumm
     if (folderPath) {
       effectivePath = folderPath;
       effectiveWriteEnabled = Boolean(row.folder_workspace_write_enabled);
-      effectiveApprovalMode = normalizeApprovalMode(row.folder_workspace_approval_mode);
+      effectiveApprovalMode = normalizeApprovalMode(row.folder_workspace_approval_mode, { allowNever: false });
       workspaceSource = "folder";
     } else {
       effectivePath = null;
       effectiveWriteEnabled = false;
-      effectiveApprovalMode = "auto";
+      effectiveApprovalMode = ownApprovalMode;
       workspaceSource = null;
     }
   } else {
@@ -371,6 +371,10 @@ export async function conversationsRoutes(app: FastifyInstance) {
       db.prepare(
         "UPDATE conversations SET workspace_path = ?, workspace_write_enabled = ?, workspace_approval_mode = ? WHERE id = ?"
       ).run(validatedWorkspacePath, workspaceWriteFlag, workspaceApprovalMode, id);
+    } else if (body.workspaceApprovalMode !== undefined) {
+      db.prepare(
+        "UPDATE conversations SET workspace_approval_mode = ? WHERE id = ?"
+      ).run(workspaceApprovalMode, id);
     }
     const row = getConversation.get(id)!;
     return reply.code(201).send(rowToSummary(row));
@@ -633,8 +637,8 @@ export async function conversationsRoutes(app: FastifyInstance) {
     if (body.workspacePath !== undefined) {
       if (body.workspacePath === null || !String(body.workspacePath).trim()) {
         db.prepare(
-          "UPDATE conversations SET workspace_path = NULL, workspace_write_enabled = 0, workspace_approval_mode = 'auto' WHERE id = ?"
-        ).run(id);
+          "UPDATE conversations SET workspace_path = NULL, workspace_write_enabled = 0, workspace_approval_mode = ? WHERE id = ?"
+        ).run(normalizeApprovalMode(body.workspaceApprovalMode ?? row.workspace_approval_mode), id);
       } else {
         const check = validateWorkspaceDirectory(String(body.workspacePath));
         if (!check.ok) {
@@ -778,7 +782,7 @@ export async function conversationsRoutes(app: FastifyInstance) {
           newContent: content,
         });
 
-        const artifactId = upsertWorkspaceFileArtifact({
+        const artifactId = syncExistingWorkspaceFileArtifact({
           conversationId: id,
           relPath: target.relPath,
           absPath: target.absPath,
@@ -832,7 +836,7 @@ export async function conversationsRoutes(app: FastifyInstance) {
         files: [],
         effectiveWorkspacePath: null,
         workspaceWriteEnabled: false,
-        workspaceApprovalMode: "auto" as const,
+        workspaceApprovalMode: eff.approvalMode,
         workspaceSource: null,
       };
     }

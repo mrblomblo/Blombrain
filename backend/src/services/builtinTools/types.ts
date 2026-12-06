@@ -34,7 +34,7 @@ export interface BuiltInToolContext {
   crossChatIncludeArchived?: boolean;
   workspacePath?: string | null;
   workspaceWriteEnabled?: boolean;
-  workspaceApprovalMode?: "auto" | "ask";
+  workspaceApprovalMode?: "auto" | "ask" | "never";
   networkToolsEnabled?: boolean;
   autoApproveCommands?: boolean;
   modelCapabilities?: ToolModelCapabilities;

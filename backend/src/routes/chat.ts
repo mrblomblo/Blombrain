@@ -807,10 +807,20 @@ function materializeArtifactCards(
   conversationId: string,
   createdFilenames: Set<string>
 ): string {
-  let result = content;
+  // Mask internal structured blocks so we never mutate JSON inside <tool_execution>
+  // (e.g. create_artifact's own result text mentioning `[artifact: ...]`) or <think> blocks.
+  const maskedBlocks: string[] = [];
+  let result = content.replace(
+    /<tool_execution>[\s\S]*?<\/tool_execution>|<router_execution>[\s\S]*?<\/router_execution>|<context_notice>[\s\S]*?<\/context_notice>|<(think|thought|reason|reasoning)>[\s\S]*?<\/\1>/gi,
+    (match) => {
+      const idx = maskedBlocks.length;
+      maskedBlocks.push(match);
+      return `\u0000MASKED_BLOCK_${idx}\u0000`;
+    }
+  );
   const placed = new Set<string>();
 
-  // Replace every [artifact: x] / [present: x] placeholder whose artifact exists.
+  // Replace every [artifact: x] / [present: x] placeholder in visible prose whose artifact exists.
   result = result.replace(/\[(?:artifact|present):\s*([^\]\n]+)\]/gi, (match, rawName) => {
     const filename = String(rawName).trim();
     const card = buildArtifactCardTag(conversationId, filename);
@@ -824,12 +834,16 @@ function materializeArtifactCards(
   // Append cards for artifacts created/presented this turn that never got a placeholder.
   for (const filename of createdFilenames) {
     if (placed.has(filename)) continue;
-    if (result.includes(`filename="${filename}"`)) continue; // already embedded elsewhere
+    if (result.includes(`filename="${filename}"`)) continue; // already embedded in visible prose
     const card = buildArtifactCardTag(conversationId, filename);
     if (card) {
       result += `\n${card}\n`;
       placed.add(filename);
     }
+  }
+
+  for (let i = 0; i < maskedBlocks.length; i++) {
+    result = result.replace(`\u0000MASKED_BLOCK_${i}\u0000`, () => maskedBlocks[i]);
   }
 
   return result;
@@ -1662,11 +1676,17 @@ export async function chatRoutes(app: FastifyInstance) {
     }
 
     if (effectiveWorkspace.path && (toolsEnabled || builtInTools.some((t) => t.category === "workspace"))) {
+      const approvalDesc =
+        effectiveWorkspace.approvalMode === "ask"
+          ? "user approval required per write/edit and non-read-only command"
+          : effectiveWorkspace.approvalMode === "never"
+            ? "automatic write/edit and sandboxed commands without prompting"
+            : "automatic write/edit; user approval required for non-read-only commands";
       const modeDesc = effectiveWorkspace.writeEnabled
-        ? `READ-WRITE (${effectiveWorkspace.approvalMode === "ask" ? "user approval required per write/edit" : "automatic write/edit"}; you MUST use \`workspace_list\`, \`workspace_search\`, \`workspace_read\`, \`workspace_write\`, \`workspace_edit\`, \`workspace_delete\`, \`workspace_rename\`, and \`workspace_run\` for all project file operations)`
+        ? `READ-WRITE (${approvalDesc}; you MUST use \`workspace_list\`, \`workspace_search\`, \`workspace_read\`, \`workspace_write\`, \`workspace_edit\`, \`workspace_delete\`, \`workspace_rename\`, and \`workspace_run\` for all project file operations)`
         : "READ-ONLY (you may inspect files using `workspace_list`, `workspace_search`, and `workspace_read`; local workspace file edits and writes are disabled)";
       const writeArtifactNote = effectiveWorkspace.writeEnabled
-        ? `\n- Files created or modified with \`workspace_write\` or \`workspace_edit\` are written directly to the local project directory and registered as Artifacts (the side panel will not auto-open; call \`present_artifact\` when you want to open a file in the preview panel for the user). You may reference them inline with \`[artifact: relative/path]\`.`
+        ? `\n- Files created or modified with \`workspace_write\` or \`workspace_edit\` are written directly to the local project directory and are NOT automatically registered as Artifacts. Call \`present_artifact\` when you want to display a specific workspace file as a View Artifact card and open it in the Artifact side panel.`
         : "";
       appendSystemBlock(
         `ATTACHED PROJECT WORKSPACE:\n` +
@@ -2114,6 +2134,7 @@ export async function chatRoutes(app: FastifyInstance) {
       workspacePath: effectiveWorkspace.path,
       workspaceWriteEnabled: effectiveWorkspace.writeEnabled,
       workspaceApprovalMode: effectiveWorkspace.approvalMode,
+      autoApproveCommands: effectiveWorkspace.approvalMode === "never",
       networkToolsEnabled: Boolean(globalSettingsRow?.network_tools_enabled),
       modelCapabilities,
       isTurnWriteApproved: () => turnWriteApproved,
@@ -2121,7 +2142,11 @@ export async function chatRoutes(app: FastifyInstance) {
         turnWriteApproved = true;
       },
       emitEvent: (type: string, payload: Record<string, any>) => {
-        if ((type === "artifact_created" || type === "artifact_updated") && typeof payload.filename === "string") {
+        if (
+          (type === "artifact_created" || type === "artifact_updated") &&
+          payload.includeCard === true &&
+          typeof payload.filename === "string"
+        ) {
           artifactFilenamesThisTurn.add(payload.filename);
         }
         broadcastChunk(JSON.stringify({ type, ...payload }));
@@ -2607,7 +2632,7 @@ export async function chatRoutes(app: FastifyInstance) {
             };
           } else if (isBuiltInTool) {
             const isWorkspaceApprovalTool =
-              tc.name === "workspace_run" ||
+              (tc.name === "workspace_run" && effectiveWorkspace.approvalMode !== "never") ||
               (effectiveWorkspace.approvalMode === "ask" &&
                 !turnWriteApproved &&
                 (tc.name === "workspace_write" ||
@@ -2627,7 +2652,7 @@ export async function chatRoutes(app: FastifyInstance) {
             }
 
             const mayAwaitApproval =
-              tc.name === "workspace_run" ||
+              (tc.name === "workspace_run" && effectiveWorkspace.approvalMode !== "never") ||
               (builtInTool?.category === "workspace" && effectiveWorkspace.approvalMode === "ask");
             const effectiveTimeoutMs = mayAwaitApproval ? 10 * 60_000 : TOOL_TIMEOUT_MS;
 

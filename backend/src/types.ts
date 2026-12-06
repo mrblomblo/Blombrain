@@ -133,7 +133,7 @@ export interface ConversationSummaryOverrides {
 }
 
 export type WorkspaceSource = "conversation" | "folder" | null;
-export type WorkspaceApprovalMode = "auto" | "ask";
+export type WorkspaceApprovalMode = "auto" | "ask" | "never";
 
 export interface FolderRow {
   id: string;

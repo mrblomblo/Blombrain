@@ -16,7 +16,7 @@ function rowToFolder(row: FolderRow): FolderOut {
     isExpanded: Boolean(row.is_expanded),
     workspacePath: row.workspace_path ?? null,
     workspaceWriteEnabled: Boolean(row.workspace_write_enabled),
-    workspaceApprovalMode: normalizeApprovalMode(row.workspace_approval_mode),
+    workspaceApprovalMode: normalizeApprovalMode(row.workspace_approval_mode, { allowNever: false }),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -56,7 +56,7 @@ export async function foldersRoutes(app: FastifyInstance) {
       }
       workspacePath = check.realPath;
       workspaceWriteEnabled = body.workspaceWriteEnabled ? 1 : 0;
-      workspaceApprovalMode = normalizeApprovalMode(body.workspaceApprovalMode);
+      workspaceApprovalMode = normalizeApprovalMode(body.workspaceApprovalMode, { allowNever: false });
     }
 
     const now = Date.now();
@@ -99,7 +99,7 @@ export async function foldersRoutes(app: FastifyInstance) {
 
     let nextWorkspacePath: string | null = existing.workspace_path ?? null;
     let nextWorkspaceWrite = existing.workspace_write_enabled ?? 0;
-    let nextApprovalMode = normalizeApprovalMode(existing.workspace_approval_mode);
+    let nextApprovalMode = normalizeApprovalMode(existing.workspace_approval_mode, { allowNever: false });
 
     if (body.workspacePath !== undefined) {
       if (body.workspacePath === null || !String(body.workspacePath).trim()) {
@@ -116,7 +116,7 @@ export async function foldersRoutes(app: FastifyInstance) {
           nextWorkspaceWrite = body.workspaceWriteEnabled ? 1 : 0;
         }
         if (body.workspaceApprovalMode !== undefined) {
-          nextApprovalMode = normalizeApprovalMode(body.workspaceApprovalMode);
+          nextApprovalMode = normalizeApprovalMode(body.workspaceApprovalMode, { allowNever: false });
         }
       }
     } else {
@@ -124,7 +124,7 @@ export async function foldersRoutes(app: FastifyInstance) {
         nextWorkspaceWrite = nextWorkspacePath ? (body.workspaceWriteEnabled ? 1 : 0) : 0;
       }
       if (body.workspaceApprovalMode !== undefined) {
-        nextApprovalMode = normalizeApprovalMode(body.workspaceApprovalMode);
+        nextApprovalMode = normalizeApprovalMode(body.workspaceApprovalMode, { allowNever: false });
       }
     }
 
