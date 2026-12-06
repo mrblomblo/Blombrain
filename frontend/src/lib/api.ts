@@ -514,6 +514,32 @@ export async function fetchWorkspaceFilesByPath(
   const res = await apiFetch(`/api/workspace/files?${params.toString()}`);
   return jsonOrThrow<WorkspaceFilesResponse>(res);
 }
+export function artifactRawUrl(artifactId: string, rev?: number): string {
+  const qs = rev !== undefined ? `?v=${rev}` : "";
+  return `/api/artifacts/${encodeURIComponent(artifactId)}/raw${qs}`;
+}
+export function workspaceRawUrl(opts: {
+  conversationId?: string | null;
+  workspacePath?: string | null;
+  relPath: string;
+  rev?: number;
+}): string {
+  const cleanRel = opts.relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  if (opts.conversationId) {
+    const encodedSegments = cleanRel
+      .split("/")
+      .map((s) => encodeURIComponent(s))
+      .join("/");
+    const qs = opts.rev !== undefined ? `?v=${opts.rev}` : "";
+    return `/api/conversations/${encodeURIComponent(opts.conversationId)}/workspace/raw/${encodedSegments}${qs}`;
+  }
+  const params = new URLSearchParams({
+    root: opts.workspacePath || "",
+    path: cleanRel,
+  });
+  if (opts.rev !== undefined) params.set("v", String(opts.rev));
+  return `/api/workspace/raw?${params.toString()}`;
+}
 export async function fetchWorkspaceFileByPath(
   rootPath: string,
   filePath: string,
@@ -855,6 +881,7 @@ export interface StreamChatOptions {
   onToolProgress?: (evt: Partial<ToolExecutionEvent> & { callId: string }) => void;
   onContentReplace?: (content: string) => void;
   onContextTrimmed?: (evt: { droppedMessageCount: number; behavior: string }) => void;
+  onContextCompacted?: (evt: { estimatedTokensBefore: number; estimatedTokensAfter: number }) => void;
   onContextOverflow?: (evt: { behavior: string; reason: string }) => void;
   onToolsPruned?: (evt: { prunedCount: number; remainingCount: number; droppedToolNames: string[] }) => void;
   onArtifactCreated?: (evt: { artifactId: string; conversationId: string; filename: string; title: string; language: string; openPanel?: boolean }) => void;
@@ -990,6 +1017,10 @@ export async function streamChatCompletion(opts: StreamChatOptions): Promise<voi
             }
             if (parsed?.type === "context_trimmed") {
               opts.onContextTrimmed?.(parsed);
+              continue;
+            }
+            if (parsed?.type === "context_compacted") {
+              opts.onContextCompacted?.(parsed);
               continue;
             }
             if (parsed?.type === "context_overflow") {

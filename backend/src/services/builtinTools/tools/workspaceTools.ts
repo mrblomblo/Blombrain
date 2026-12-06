@@ -25,6 +25,7 @@ import {
   resolveWorkspacePath,
   upsertWorkspaceFileArtifact,
 } from "./workspaceUtils.js";
+import { detectLlmInspectableMedia } from "../../../utils/mediaTypes.js";
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -32,17 +33,22 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export function buildUnifiedDiff(
+export interface UnifiedDiffResult {
+  diff: string;
+  stats: { added: number; removed: number };
+}
+
+export function buildUnifiedDiffWithStats(
   relPath: string,
   beforeText: string | null,
-  afterText: string,
+  afterText: string | null,
   maxDiffLines = 120
-): string {
+): UnifiedDiffResult {
   const beforeLines = beforeText === null ? [] : beforeText.replace(/\r\n/g, "\n").split("\n");
-  const afterLines = afterText.replace(/\r\n/g, "\n").split("\n");
+  const afterLines = afterText === null ? [] : afterText.replace(/\r\n/g, "\n").split("\n");
 
   const headerOld = beforeText === null ? "--- /dev/null" : `--- a/${relPath}`;
-  const headerNew = `+++ b/${relPath}`;
+  const headerNew = afterText === null ? "+++ /dev/null" : `+++ b/${relPath}`;
 
   if (beforeText === null) {
     const body = afterLines.slice(0, maxDiffLines).map((l) => `+${l}`);
@@ -50,7 +56,22 @@ export function buildUnifiedDiff(
       afterLines.length > maxDiffLines
         ? [`... (${afterLines.length - maxDiffLines} more added lines omitted)`]
         : [];
-    return [headerOld, headerNew, `@@ -0,0 +1,${afterLines.length} @@`, ...body, ...truncatedNote].join("\n");
+    return {
+      diff: [headerOld, headerNew, `@@ -0,0 +1,${afterLines.length} @@`, ...body, ...truncatedNote].join("\n"),
+      stats: { added: afterLines.length, removed: 0 },
+    };
+  }
+
+  if (afterText === null) {
+    const body = beforeLines.slice(0, maxDiffLines).map((l) => `-${l}`);
+    const truncatedNote =
+      beforeLines.length > maxDiffLines
+        ? [`... (${beforeLines.length - maxDiffLines} more removed lines omitted)`]
+        : [];
+    return {
+      diff: [headerOld, headerNew, `@@ -1,${beforeLines.length} +0,0 @@`, ...body, ...truncatedNote].join("\n"),
+      stats: { added: 0, removed: beforeLines.length },
+    };
   }
 
   // Trim common prefix and suffix to keep diff computation fast
@@ -73,7 +94,7 @@ export function buildUnifiedDiff(
   const midNew = afterLines.slice(prefix, afterLines.length - suffix);
 
   if (midOld.length === 0 && midNew.length === 0) {
-    return "(No textual changes)";
+    return { diff: "(No textual changes)", stats: { added: 0, removed: 0 } };
   }
 
   type DiffOp = { type: "eq" | "del" | "add"; line: string; oldNum: number; newNum: number };
@@ -134,13 +155,22 @@ export function buildUnifiedDiff(
     ops.push({ type: "eq", line: beforeLines[oldIdx], oldNum: oldIdx + 1, newNum: newIdx + 1 });
   }
 
-  // Group into hunks with 3 lines of context
+  // Group into hunks with 3 lines of context and compute exact uncapped stats
   const CONTEXT = 3;
   const changedIndices: number[] = [];
+  let totalAdded = 0;
+  let totalRemoved = 0;
   for (let idx = 0; idx < ops.length; idx++) {
-    if (ops[idx].type !== "eq") changedIndices.push(idx);
+    const t = ops[idx].type;
+    if (t !== "eq") {
+      changedIndices.push(idx);
+      if (t === "add") totalAdded++;
+      else if (t === "del") totalRemoved++;
+    }
   }
-  if (changedIndices.length === 0) return "(No textual changes)";
+  if (changedIndices.length === 0) {
+    return { diff: "(No textual changes)", stats: { added: 0, removed: 0 } };
+  }
 
   const hunks: Array<{ start: number; end: number }> = [];
   for (const cIdx of changedIndices) {
@@ -181,7 +211,19 @@ export function buildUnifiedDiff(
   if (truncated) {
     outLines.push("... (diff preview truncated)");
   }
-  return outLines.join("\n");
+  return {
+    diff: outLines.join("\n"),
+    stats: { added: totalAdded, removed: totalRemoved },
+  };
+}
+
+export function buildUnifiedDiff(
+  relPath: string,
+  beforeText: string | null,
+  afterText: string,
+  maxDiffLines = 120
+): string {
+  return buildUnifiedDiffWithStats(relPath, beforeText, afterText, maxDiffLines).diff;
 }
 
 function matchesFileFilter(relPath: string, pattern?: string): boolean {
@@ -406,7 +448,18 @@ export const workspaceReadToolDef: BuiltInToolDefinition = {
   name: "workspace_read",
   category: "workspace",
   description:
-    "Read the contents of a file inside the attached project workspace with 1-indexed line numbers. Supports reading specific line ranges via start_line and end_line.",
+    "Read the contents of a file inside the attached project workspace with 1-indexed line numbers (and directly inspect workspace image/audio/video files when enabled on the active model).",
+  getDescription: (ctx?: BuiltInToolContext) => {
+    const caps = ctx?.modelCapabilities;
+    const supportedMedia: string[] = [];
+    if (caps?.image) supportedMedia.push("images (PNG, JPEG, WebP, GIF, BMP)");
+    if (caps?.audio) supportedMedia.push("audio (WAV, MP3, OGG, FLAC, M4A)");
+    if (caps?.video) supportedMedia.push("video (MP4, WebM, MOV)");
+    if (supportedMedia.length > 0) {
+      return `Read the contents of a file inside the attached project workspace. Supports text files (with 1-indexed line numbers via start_line and end_line) and directly inspecting ${supportedMedia.join(", ")} so you can view/hear them directly.`;
+    }
+    return "Read the contents of a text file inside the attached project workspace with 1-indexed line numbers. Supports reading specific line ranges via start_line and end_line.";
+  },
   parameters: {
     type: "object",
     properties: {
@@ -416,11 +469,11 @@ export const workspaceReadToolDef: BuiltInToolDefinition = {
       },
       start_line: {
         type: "number",
-        description: "1-indexed line number to start reading from (default 1).",
+        description: "1-indexed line number to start reading from (default 1; ignored for media files).",
       },
       end_line: {
         type: "number",
-        description: "1-indexed line number to stop reading at (inclusive, default start_line + 299).",
+        description: "1-indexed line number to stop reading at (inclusive, default start_line + 299; ignored for media files).",
       },
     },
     required: ["path"],
@@ -445,6 +498,43 @@ export const workspaceReadToolDef: BuiltInToolDefinition = {
           isError: true,
         };
       }
+
+      // Check for inspectable multimodal media files before rejecting binary files
+      const mediaInfo = detectLlmInspectableMedia(target.realPath);
+      if (mediaInfo) {
+        const caps = ctx.modelCapabilities;
+        const isAllowed =
+          (mediaInfo.kind === "image" && Boolean(caps?.image)) ||
+          (mediaInfo.kind === "audio" && Boolean(caps?.audio)) ||
+          (mediaInfo.kind === "video" && Boolean(caps?.video));
+        if (!isAllowed) {
+          return {
+            content: `Error: '${target.relPath}' is a ${mediaInfo.kind} file (${mediaInfo.mimeType}, ${formatBytes(stat.size)}), and ${mediaInfo.kind} input is not enabled for the current model in Model Settings.`,
+            isError: true,
+          };
+        }
+        const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
+        if (stat.size > MAX_MEDIA_BYTES) {
+          return {
+            content: `Error: '${target.relPath}' is too large to inspect (${formatBytes(stat.size)}; max 20 MB).`,
+            isError: true,
+          };
+        }
+        return {
+          content: `Loaded workspace ${mediaInfo.kind} '${target.relPath}' (${mediaInfo.mimeType}, ${formatBytes(stat.size)}). Inspect the attached ${mediaInfo.kind} directly.`,
+          mediaAttachments: [
+            {
+              kind: mediaInfo.kind,
+              mimeType: mediaInfo.mimeType,
+              relPath: target.relPath,
+              diskPath: target.realPath,
+              sizeBytes: stat.size,
+              ...(mediaInfo.audioFormat ? { audioFormat: mediaInfo.audioFormat } : {}),
+            },
+          ],
+        };
+      }
+
       if (stat.size > 5 * 1024 * 1024) {
         return {
           content: `Error: '${target.relPath}' is too large (${formatBytes(stat.size)}; max 5 MB).`,
@@ -592,7 +682,11 @@ export const workspaceEditToolDef: BuiltInToolDefinition = {
       const oldLines = normalizedTarget.split("\n").length;
       const newLines = normalizedReplacement.split("\n").length;
       const replacedCount = replaceAll ? occurrences : 1;
-      const diffPreview = buildUnifiedDiff(target.relPath, normalizedOrig, updatedNormalized);
+      const { diff: diffPreview, stats: diffStats } = buildUnifiedDiffWithStats(
+        target.relPath,
+        normalizedOrig,
+        updatedNormalized
+      );
 
       if (ctx.workspaceApprovalMode === "ask" && !ctx.isTurnWriteApproved?.()) {
         const decision = await requestToolApproval({
@@ -612,6 +706,7 @@ export const workspaceEditToolDef: BuiltInToolDefinition = {
             content: `User rejected edit to '${target.relPath}'.`,
             isError: true,
             diffPreview,
+            diffStats,
           };
         }
         ctx.emitEvent?.("tool_execution", {
@@ -647,6 +742,7 @@ export const workspaceEditToolDef: BuiltInToolDefinition = {
         content: `Updated '${target.relPath}' (${replacedCount} occurrence(s) replaced, -${oldLines * replacedCount} / +${newLines * replacedCount} lines).\n\`\`\`diff\n${diffPreview}\n\`\`\``,
         checkpointId,
         diffPreview,
+        diffStats,
       };
     } catch (err: any) {
       return { content: `Error editing workspace file: ${err?.message || String(err)}`, isError: true };
@@ -720,7 +816,12 @@ export const workspaceWriteToolDef: BuiltInToolDefinition = {
       }
 
       const previousContent = existed ? fs.readFileSync(target.absPath, "utf-8") : null;
-      const diffPreview = buildUnifiedDiff(target.relPath, previousContent, content, 80);
+      const { diff: diffPreview, stats: diffStats } = buildUnifiedDiffWithStats(
+        target.relPath,
+        previousContent,
+        content,
+        80
+      );
 
       if (ctx.workspaceApprovalMode === "ask" && !ctx.isTurnWriteApproved?.()) {
         const decision = await requestToolApproval({
@@ -740,6 +841,7 @@ export const workspaceWriteToolDef: BuiltInToolDefinition = {
             content: `User rejected writing '${target.relPath}'.`,
             isError: true,
             diffPreview,
+            diffStats,
           };
         }
         ctx.emitEvent?.("tool_execution", {
@@ -782,6 +884,7 @@ export const workspaceWriteToolDef: BuiltInToolDefinition = {
         content: `${existed ? "Overwrote" : "Created"} '${target.relPath}' (${lineCount} lines, ${formatBytes(byteSize)}).\n\`\`\`diff\n${diffPreview}\n\`\`\``,
         checkpointId,
         diffPreview,
+        diffStats,
       };
     } catch (err: any) {
       return { content: `Error writing workspace file: ${err?.message || String(err)}`, isError: true };
@@ -842,10 +945,10 @@ export const workspaceDeleteToolDef: BuiltInToolDefinition = {
         }
       }
 
-      const diffPreview = buildUnifiedDiff(
+      const { diff: diffPreview, stats: diffStats } = buildUnifiedDiffWithStats(
         target.relPath,
         previousContent ?? `(binary file, ${formatBytes(stat.size)})`,
-        "",
+        null,
         60
       );
 
@@ -867,6 +970,7 @@ export const workspaceDeleteToolDef: BuiltInToolDefinition = {
             content: `User rejected deleting '${target.relPath}'.`,
             isError: true,
             diffPreview,
+            diffStats,
           };
         }
         ctx.emitEvent?.("tool_execution", {
@@ -897,6 +1001,7 @@ export const workspaceDeleteToolDef: BuiltInToolDefinition = {
         content: `Deleted '${target.relPath}'.\n\`\`\`diff\n${diffPreview}\n\`\`\``,
         checkpointId,
         diffPreview,
+        diffStats,
       };
     } catch (err: any) {
       return { content: `Error deleting workspace file: ${err?.message || String(err)}`, isError: true };

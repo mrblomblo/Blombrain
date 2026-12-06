@@ -4,9 +4,13 @@ import {
   estimateTokens,
   partitionMessageGroups,
   applyContextOverflowPolicy,
+  compactStaleToolOutputs,
   filterReasoningContent,
   pruneToolDefinitionsToFit,
 } from "../contextWindow.js";
+import { buildUnifiedDiffWithStats } from "../builtinTools/tools/workspaceTools.js";
+import { detectLlmInspectableMedia, detectMediaFileInfo } from "../../utils/mediaTypes.js";
+import { isUpstreamContextLengthError } from "../contextCompaction.js";
 
 describe("contextWindow service", () => {
   describe("pruneToolDefinitionsToFit", () => {
@@ -236,6 +240,108 @@ describe("contextWindow service", () => {
       const res = filterReasoningContent(messages, "none");
       assert.equal(res[1].content, "Answer 1");
       assert.equal(res[3].content, "Answer 2");
+    });
+  });
+
+  describe("multi-round tool partitioning, stale tool compaction, and hard-truncate safety net", () => {
+    it("splits multi-round tool loops into separate atomic groups so earlier rounds can be trimmed", () => {
+      const messages = [
+        { role: "system", content: "System" },
+        { role: "user", content: "Build feature" },
+        { role: "assistant", content: "", tool_calls: [{ id: "c1", function: { name: "workspace_read", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "c1", name: "workspace_read", content: "A".repeat(4000) },
+        { role: "assistant", content: "", tool_calls: [{ id: "c2", function: { name: "workspace_read", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "c2", name: "workspace_read", content: "B".repeat(4000) },
+        { role: "assistant", content: "", tool_calls: [{ id: "c3", function: { name: "workspace_edit", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "c3", name: "workspace_edit", content: "Updated" },
+      ];
+
+      const groups = partitionMessageGroups(messages);
+      const toolRounds = groups.filter((g) => g.kind === "tool_round");
+      assert.equal(toolRounds.length, 3);
+      assert.equal(toolRounds[0].protected, false);
+      assert.equal(toolRounds[1].protected, false);
+      assert.equal(toolRounds[2].protected, true);
+    });
+
+    it("compacts bulky tool outputs and stale ephemeral media from older rounds while keeping recent rounds intact", () => {
+      const messages = [
+        { role: "assistant", content: "", tool_calls: [{ id: "c1", function: { name: "workspace_read", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "c1", name: "workspace_read", content: "line\n".repeat(600) },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Attached media" },
+            { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } },
+          ],
+          _ephemeralToolMedia: true,
+          _ephemeralToolMediaPaths: ["shot.png"],
+        },
+        { role: "assistant", content: "", tool_calls: [{ id: "c2", function: { name: "workspace_read", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "c2", name: "workspace_read", content: "recent\n".repeat(400) },
+      ];
+
+      const res = compactStaleToolOutputs(messages, { keepRecentToolRounds: 1 });
+      assert.equal(res.compactedCount, 2);
+      assert.ok(res.savedTokens > 0);
+      assert.ok(String(res.messages[1].content).includes("Earlier workspace_read output compacted"));
+      assert.ok(String(res.messages[2].content).includes("shot.png"));
+      assert.equal(res.messages[4].content, "recent\n".repeat(400));
+    });
+
+    it("never soft-blocks with impossible_fit when allowHardTruncate is enabled", () => {
+      const messages = [
+        { role: "system", content: "System " + "X".repeat(3000) },
+        { role: "user", content: "Query " + "Y".repeat(3000) },
+      ];
+
+      const result = applyContextOverflowPolicy({
+        messages,
+        toolDefinitions: [],
+        contextLimit: 1000,
+        completionReserve: 200,
+        safetyReserve: 100,
+        behavior: "truncate_middle",
+        allowHardTruncate: true,
+      });
+
+      assert.equal(result.action, "proceed");
+      assert.equal(result.trimmed, true);
+      assert.ok(result.breakdown.totalTokens <= result.breakdown.promptBudget);
+    });
+
+    it("detects upstream context-length errors across providers", () => {
+      assert.equal(isUpstreamContextLengthError(400, '{"error":{"code":"context_length_exceeded"}}'), true);
+      assert.equal(isUpstreamContextLengthError(400, "request exceeds the available context size (n_ctx=8192)"), true);
+      assert.equal(isUpstreamContextLengthError(400, "invalid JSON syntax"), false);
+    });
+  });
+
+  describe("diff stats and media helpers", () => {
+    it("buildUnifiedDiffWithStats returns exact uncapped line counts even when preview is truncated at 80 lines", () => {
+      const content = Array.from({ length: 145 }, (_, i) => `line ${i + 1}`).join("\n");
+      const created = buildUnifiedDiffWithStats("big.ts", null, content, 80);
+      assert.equal(created.stats.added, 145);
+      assert.equal(created.stats.removed, 0);
+      assert.ok(created.diff.includes("65 more added lines omitted"));
+
+      const deleted = buildUnifiedDiffWithStats("big.ts", content, null, 60);
+      assert.equal(deleted.stats.added, 0);
+      assert.equal(deleted.stats.removed, 145);
+
+      const editedBefore = Array.from({ length: 200 }, (_, i) => `old_${i}`).join("\n");
+      const editedAfter = Array.from({ length: 220 }, (_, i) => `new_${i}`).join("\n");
+      const edited = buildUnifiedDiffWithStats("big.ts", editedBefore, editedAfter, 80);
+      assert.equal(edited.stats.added, 220);
+      assert.equal(edited.stats.removed, 200);
+    });
+
+    it("detects inspectable media and artifact media kinds accurately", () => {
+      assert.deepEqual(detectLlmInspectableMedia("assets/ui.png"), { kind: "image", mimeType: "image/png" });
+      assert.deepEqual(detectLlmInspectableMedia("clip.mp4"), { kind: "video", mimeType: "video/mp4" });
+      assert.deepEqual(detectLlmInspectableMedia("voice.mp3"), { kind: "audio", mimeType: "audio/mpeg", audioFormat: "mp3" });
+      assert.equal(detectLlmInspectableMedia("doc.pdf"), null);
+      assert.deepEqual(detectMediaFileInfo("doc.pdf"), { kind: "pdf", mimeType: "application/pdf" });
     });
   });
 });

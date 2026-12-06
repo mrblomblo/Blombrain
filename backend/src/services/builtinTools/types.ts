@@ -5,6 +5,21 @@ export interface ToolVisibilityOptions {
   disabledTools?: string[];
 }
 
+export interface ToolModelCapabilities {
+  image: boolean;
+  audio: boolean;
+  video: boolean;
+}
+
+export interface ToolMediaAttachment {
+  kind: "image" | "audio" | "video";
+  mimeType: string;
+  relPath: string;
+  diskPath: string;
+  sizeBytes: number;
+  audioFormat?: string;
+}
+
 export interface BuiltInToolContext {
   conversationId?: string;
   folderId?: string | null;
@@ -22,6 +37,7 @@ export interface BuiltInToolContext {
   workspaceApprovalMode?: "auto" | "ask";
   networkToolsEnabled?: boolean;
   autoApproveCommands?: boolean;
+  modelCapabilities?: ToolModelCapabilities;
   isTurnWriteApproved?: () => boolean;
   markTurnWriteApproved?: () => void;
   emitEvent?: (type: string, payload: Record<string, any>) => void;
@@ -32,6 +48,8 @@ export interface BuiltInToolResult {
   isError?: boolean;
   checkpointId?: string;
   diffPreview?: string;
+  diffStats?: { added: number; removed: number };
+  mediaAttachments?: ToolMediaAttachment[];
   commandPreview?: string;
   originalCommand?: string;
   commandEdited?: boolean;
@@ -44,6 +62,7 @@ export interface BuiltInToolResult {
 export interface BuiltInToolDefinition {
   name: string;
   description: string;
+  getDescription?: (ctx?: BuiltInToolContext) => string;
   category?: string;
   parameters: Record<string, any> | ((ctx?: BuiltInToolContext) => Record<string, any>);
   /** Optional predicate: whether this tool is available for the given turn context (defaults to true) */

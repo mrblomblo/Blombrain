@@ -1,6 +1,7 @@
 import { settingsStore } from "./settings.svelte";
-import { fetchArtifactContent, fetchArtifacts, deleteArtifact } from "../api";
-import type { ArtifactInfo } from "../types";
+import { artifactRawUrl, fetchArtifactContent, fetchArtifacts, deleteArtifact } from "../api";
+import type { ArtifactInfo, ArtifactMediaKind } from "../types";
+import { detectClientMediaFile } from "../utils/mediaTypes";
 
 export interface ArtifactData {
   id: string;
@@ -9,6 +10,9 @@ export interface ArtifactData {
   code: string;
   language: string;
   title: string;
+  mediaKind?: ArtifactMediaKind | null;
+  mimeType?: string | null;
+  rawUrl?: string | null;
 }
 
 class ArtifactStore {
@@ -23,6 +27,10 @@ class ArtifactStore {
   code = $state("");
   language = $state("html");
   title = $state("Artifact");
+  mediaKind = $state<ArtifactMediaKind | null>(null);
+  mimeType = $state<string | null>(null);
+  rawUrl = $state<string | null>(null);
+  mediaRevision = $state(0);
   userClosedIds = $state(new Set<string>());
   networkAccess = $state(false);
   generatingArtifactId = $state<string | null>(null);
@@ -72,13 +80,22 @@ class ArtifactStore {
     if (this.activeId !== data.id || !this.isOpen) {
       this.networkAccess = settingsStore.artifactNetworkEnabled;
     }
+    const detected =
+      data.mediaKind !== undefined
+        ? data.mediaKind
+          ? { kind: data.mediaKind, mimeType: data.mimeType ?? "" }
+          : null
+        : detectClientMediaFile(data.filename || data.language);
     this.activeId = data.id;
     this.artifactId = data.id;
     this.filename = data.filename ?? null;
     this.conversationId = data.conversationId ?? null;
-    this.code = data.code;
+    this.code = detected ? "" : data.code;
     this.language = data.language;
     this.title = data.title;
+    this.mediaKind = detected?.kind ?? null;
+    this.mimeType = detected?.mimeType ?? data.mimeType ?? null;
+    this.rawUrl = data.rawUrl ?? (detected && data.id && !data.id.startsWith("workspace:") ? artifactRawUrl(data.id, ++this.mediaRevision) : null);
     this.isOpen = true;
     if (isGenerating && data.id) {
       this.generatingArtifactId = data.id;
@@ -92,14 +109,24 @@ class ArtifactStore {
     if (this.activeId !== artifactId || !this.isOpen) {
       this.networkAccess = settingsStore.artifactNetworkEnabled;
     }
+    const detected = detectClientMediaFile(filename || language);
     this.activeId = artifactId;
     this.artifactId = artifactId;
     this.conversationId = conversationId;
     this.filename = filename;
     this.title = title;
     this.language = language;
+    this.mediaKind = detected?.kind ?? null;
+    this.mimeType = detected?.mimeType ?? null;
     this.isOpen = true;
 
+    if (detected) {
+      this.code = "";
+      this.rawUrl = artifactRawUrl(artifactId, ++this.mediaRevision);
+      return;
+    }
+
+    this.rawUrl = null;
     try {
       const content = await fetchArtifactContent(artifactId);
       this.code = content;
@@ -110,6 +137,10 @@ class ArtifactStore {
 
   async refreshArtifactContent(artifactId: string) {
     if (this.artifactId === artifactId || this.activeId === artifactId) {
+      if (this.mediaKind) {
+        this.rawUrl = artifactRawUrl(artifactId, ++this.mediaRevision);
+        return;
+      }
       try {
         const content = await fetchArtifactContent(artifactId);
         this.code = content;

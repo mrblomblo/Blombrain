@@ -128,8 +128,10 @@ export type ChatRole = "system" | "user" | "assistant" | "tool";
 
 export interface ResponseStats {
   promptTokens?: number;
+  contextTokens?: number;
   completionTokens?: number;
   totalTokens?: number;
+  passes?: number;
   durationMs?: number;
   thinkingTimeMs?: number;
   tokensPerSecond?: number;
@@ -172,6 +174,7 @@ export interface ToolExecutionEvent {
   checkpointId?: string;
   reverted?: boolean;
   diffPreview?: string;
+  diffStats?: { added: number; removed: number };
   commandPreview?: string;
   originalCommand?: string;
   commandEdited?: boolean;
@@ -273,6 +276,8 @@ export interface ChatHistorySearchHit {
   score: number;
 }
 
+export type ArtifactMediaKind = "image" | "video" | "audio" | "pdf";
+
 export interface ArtifactInfo {
   id: string;
   conversationId: string;
@@ -282,6 +287,8 @@ export interface ArtifactInfo {
   sizeBytes: number;
   createdAt: number;
   updatedAt: number;
+  mediaKind?: ArtifactMediaKind | null;
+  mimeType?: string | null;
 }
 
 export type SpeechProviderType = "browser" | "openai_compatible" | "local_cli";

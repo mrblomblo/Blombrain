@@ -9,6 +9,9 @@
   } from "../utils/segmentParser";
   import ThinkingBlock from "./ThinkingBlock.svelte";
   import ToolTranscriptBlock from "./ToolTranscriptBlock.svelte";
+  import LiveThinkingLine from "./LiveThinkingLine.svelte";
+  import Markdown from "./Markdown.svelte";
+  import ScrollFadeBox from "./ui/ScrollFadeBox.svelte";
 
   interface Props {
     items: MessageSegment[];
@@ -99,6 +102,9 @@
       if (ex.status === "awaiting_approval") return "Waiting for approval";
       const rawName = ex.toolName || "";
       const name = rawName.includes("__") ? rawName.split("__").slice(1).join("__") : rawName;
+      if (name === "context_compaction") {
+        return ex.message || "Compacting context...";
+      }
       if (name === "workspace_run") {
         const cmd = (ex.commandPreview || (typeof ex.args?.command === "string" ? ex.args.command : "")).trim();
         return cmd ? `Running ${cmd}` : "Running command...";
@@ -171,13 +177,17 @@
     return workSummary.summary;
   });
 
-  let activeThinkingPreview = $derived.by(() => {
+  let activeThinkingRaw = $derived.by(() => {
     if (!isWorking || isOpen) return "";
     if (activeItem?.type === "think") {
-      return extractLiveThinkingPreview(activeItem.content);
+      return activeItem.content || "";
     }
     return "";
   });
+
+  let activeThinkingPreview = $derived(
+    activeThinkingRaw ? extractLiveThinkingPreview(activeThinkingRaw) : "",
+  );
 </script>
 
 <div class="my-1.5" data-work-activity-group>
@@ -201,13 +211,7 @@
 
     {#if activeThinkingPreview}
       <span class="text-fg-subtle/60 shrink-0">·</span>
-      <span
-        data-live-thinking-preview
-        class="flex min-w-0 flex-1 justify-end overflow-hidden text-[11px] font-normal text-fg-subtle"
-        title={activeThinkingPreview}
-      >
-        <span class="mr-auto whitespace-nowrap">{activeThinkingPreview}</span>
-      </span>
+      <LiveThinkingLine content={activeThinkingRaw} />
     {:else if headerSubtitle}
       <span class="text-fg-subtle/60 shrink-0">·</span>
       <span class="min-w-0 truncate text-[11px] text-fg-subtle" title={headerSubtitle}>
@@ -241,31 +245,45 @@
   {/if}
 
   {#if isOpen}
-    <div
-      transition:slide={{ duration: 180 }}
-      data-work-activity-panel
-      class="mt-1.5 ml-1.5 border-l-2 border-line/50 pl-3 py-0.5 space-y-1"
-    >
-      {#each items as item (item.id)}
-        {#if item.type === "router"}
-          <ThinkingBlock
-            isRouter={true}
-            status={isRouting ? "routing" : null}
-            routerOutput={item.content}
-            compact={true}
-          />
-        {:else if item.type === "think"}
-          <ThinkingBlock
-            thinkingContent={item.content}
-            thinkingDone={item.isDone}
-            streaming={streaming}
-            hasMainContent={true}
-            compact={true}
-          />
-        {:else if item.type === "tool" && item.execution}
-          <ToolTranscriptBlock execution={item.execution} />
-        {/if}
-      {/each}
+    <div transition:slide={{ duration: 180 }}>
+      <ScrollFadeBox
+        fadeTone="elevated"
+        shadowHeightClass="h-7"
+        dataAttr="work-activity-panel"
+        autoStickToBottom={isWorking}
+        watchKey={`${items.length}:${pendingApprovals.length}:${activeItem?.id ?? ""}`}
+        wrapperClass="mt-1.5 ml-1.5 border-l-2 border-line/50"
+        scrollClass="max-h-[28rem] pl-3 pr-1.5"
+        contentClass="py-0.5 space-y-1"
+      >
+        {#each items as item (item.id)}
+          {#if item.type === "router"}
+            <ThinkingBlock
+              isRouter={true}
+              status={isRouting ? "routing" : null}
+              routerOutput={item.content}
+              compact={true}
+            />
+          {:else if item.type === "think"}
+            <ThinkingBlock
+              thinkingContent={item.content}
+              thinkingDone={item.isDone}
+              streaming={streaming}
+              hasMainContent={true}
+              compact={true}
+            />
+          {:else if item.type === "tool" && item.execution}
+            <ToolTranscriptBlock execution={item.execution} />
+          {:else if item.type === "text" && item.content}
+            <div
+              data-work-note
+              class="py-0.5 text-xs text-fg-muted/90"
+            >
+              <Markdown content={item.content} streaming={false} class="text-xs" />
+            </div>
+          {/if}
+        {/each}
+      </ScrollFadeBox>
     </div>
   {/if}
 </div>

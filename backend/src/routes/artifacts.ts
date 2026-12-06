@@ -11,6 +11,7 @@ import {
 } from "../services/builtinTools/tools/workspaceUtils.js";
 import { resolveSandboxedPath } from "../services/builtinTools/tools/artifactUtils.js";
 import { createPreviewToken, verifyPreviewToken } from "../services/previewTokens.js";
+import { detectMediaFileInfo, streamFileWithRange } from "../utils/mediaTypes.js";
 
 const PREVIEW_MIME_MAP: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -48,6 +49,7 @@ const PREVIEW_MIME_MAP: Record<string, string> = {
 };
 
 function rowToOut(row: ArtifactRow): ArtifactOut {
+  const media = detectMediaFileInfo(row.filename);
   return {
     id: row.id,
     conversationId: row.conversation_id,
@@ -57,6 +59,8 @@ function rowToOut(row: ArtifactRow): ArtifactOut {
     sizeBytes: row.size_bytes,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    mediaKind: media?.kind ?? null,
+    mimeType: media?.mimeType ?? null,
   };
 }
 
@@ -359,6 +363,35 @@ document.addEventListener('submit', function(e) {
     return reply.send(rows.map(rowToOut));
   });
 
+  // GET /api/artifacts/:id/raw -- stream raw binary media (images, video, audio, PDF) with HTTP Range support
+  app.get<{ Params: { id: string } }>("/api/artifacts/:id/raw", async (req, reply) => {
+    const { id } = req.params;
+    const row = db.prepare<[string], Pick<ArtifactRow, "disk_path" | "filename">>(
+      "SELECT disk_path, filename FROM artifacts WHERE id = ?"
+    ).get(id);
+
+    if (!row) {
+      return reply.status(404).send({ error: "Artifact not found" });
+    }
+    if (!fs.existsSync(row.disk_path)) {
+      return reply.status(404).send({ error: "Artifact file missing on disk" });
+    }
+
+    try {
+      const stat = fs.statSync(row.disk_path);
+      if (stat.size > 200 * 1024 * 1024) {
+        return reply.status(413).send({ error: "Media artifact too large (max 200 MB)" });
+      }
+      const media = detectMediaFileInfo(row.filename);
+      const ext = path.extname(row.filename).toLowerCase();
+      const contentType = media?.mimeType || PREVIEW_MIME_MAP[ext] || "application/octet-stream";
+      return streamFileWithRange(req, reply, row.disk_path, contentType, row.filename);
+    } catch (err) {
+      app.log.error(err, `Failed to stream artifact file ${row.disk_path}`);
+      return reply.status(500).send({ error: "Failed to stream artifact file" });
+    }
+  });
+
   // GET /api/artifacts/:id/content
   app.get<{ Params: { id: string } }>("/api/artifacts/:id/content", async (req, reply) => {
     const { id } = req.params;
@@ -372,6 +405,12 @@ document.addEventListener('submit', function(e) {
 
     if (!fs.existsSync(row.disk_path)) {
       return reply.status(404).send({ error: "Artifact file missing on disk" });
+    }
+
+    if (detectMediaFileInfo(row.filename)) {
+      return reply.status(415).send({
+        error: "Binary media artifacts should be loaded via /api/artifacts/:id/raw",
+      });
     }
 
     try {

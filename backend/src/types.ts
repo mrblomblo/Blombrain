@@ -297,6 +297,7 @@ export interface ToolExecutionEvent {
   checkpointId?: string;
   reverted?: boolean;
   diffPreview?: string;
+  diffStats?: { added: number; removed: number };
   commandPreview?: string;
   suggestedPattern?: string;
   suggestedMatchMode?: "prefix" | "exact";
@@ -597,6 +598,8 @@ export interface ArtifactRow {
   updated_at: number;
 }
 
+export type ArtifactMediaKind = "image" | "video" | "audio" | "pdf";
+
 export interface ArtifactOut {
   id: string;
   conversationId: string;
@@ -606,6 +609,8 @@ export interface ArtifactOut {
   sizeBytes: number;
   createdAt: number;
   updatedAt: number;
+  mediaKind?: ArtifactMediaKind | null;
+  mimeType?: string | null;
 }
 
 // ---------------------------------------------------------------------------

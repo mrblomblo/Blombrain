@@ -832,7 +832,27 @@ const migration13: Migration = {
   },
 };
 
-const migrations: Migration[] = [migration1, migration2, migration3, migration4, migration5, migration6, migration7, migration8, migration9, migration10, migration11, migration12, migration13];
+const migration14: Migration = {
+  version: 14,
+  description: "Add conversation_compactions table for persistent LLM context compaction checkpoints",
+  run: () => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS conversation_compactions (
+        id                 TEXT PRIMARY KEY,
+        conversation_id    TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        through_message_id TEXT NOT NULL,
+        summary            TEXT NOT NULL,
+        original_tokens    INTEGER NOT NULL DEFAULT 0,
+        summary_tokens     INTEGER NOT NULL DEFAULT 0,
+        created_at         INTEGER NOT NULL,
+        UNIQUE(conversation_id, through_message_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_compactions_conv ON conversation_compactions(conversation_id, created_at DESC);
+    `);
+  },
+};
+
+const migrations: Migration[] = [migration1, migration2, migration3, migration4, migration5, migration6, migration7, migration8, migration9, migration10, migration11, migration12, migration13, migration14];
 
 const currentVersion = db.pragma("user_version", { simple: true }) as number;
 

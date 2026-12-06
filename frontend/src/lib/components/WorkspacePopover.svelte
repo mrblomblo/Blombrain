@@ -31,7 +31,9 @@
     fetchWorkspaceCheckpoints,
     fetchConversationGitDiff,
     fetchWorkspaceGitDiffByPath,
+    workspaceRawUrl,
   } from "../api";
+  import { detectClientMediaFile } from "../utils/mediaTypes";
   import type { WorkspaceApprovalMode, WorkspaceCheckpointInfo } from "../types";
   import { formatTriggerToken } from "../utils/inputTriggers";
   import Button from "./ui/Button.svelte";
@@ -350,6 +352,32 @@
     if (!effectivePath) return;
     try {
       const convId = chatStore.activeConversationId;
+      const media = detectClientMediaFile(relPath);
+      if (media) {
+        const ext = relPath.split(".").pop()?.toLowerCase() || media.kind;
+        artifactStore.openArtifact(
+          {
+            id: `workspace:${relPath}`,
+            filename: relPath,
+            conversationId: convId ?? undefined,
+            code: "",
+            language: ext,
+            title: relPath,
+            mediaKind: media.kind,
+            mimeType: media.mimeType,
+            rawUrl: workspaceRawUrl({
+              conversationId: convId,
+              workspacePath: effectivePath,
+              relPath,
+              rev: Date.now(),
+            }),
+          },
+          false,
+        );
+        isOpen = false;
+        return;
+      }
+
       const preview = convId
         ? await fetchConversationWorkspaceFile(convId, relPath)
         : await fetchWorkspaceFileByPath(effectivePath, relPath);

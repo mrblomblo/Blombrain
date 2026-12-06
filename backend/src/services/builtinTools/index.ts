@@ -130,7 +130,7 @@ class BuiltInToolRegistry {
         type: "function" as const,
         function: {
           name: t.name,
-          description: t.description,
+          description: t.getDescription ? t.getDescription(ctx) : t.description,
           parameters: params,
         },
       };

@@ -18,6 +18,18 @@ import {
 } from "../services/builtinTools/tools/workspaceUtils.js";
 import { getPendingApprovals, resolveToolApproval } from "../services/toolApproval.js";
 import { getAllPromptTemplates } from "./promptTemplates.js";
+import {
+  applyPersistedCompactionToMessages,
+  compactMessagesWithLLM,
+  getLatestConversationCompaction,
+  isUpstreamContextLengthError,
+  saveConversationCompaction,
+} from "../services/contextCompaction.js";
+import {
+  compactStaleToolOutputs,
+  estimateMessagesTokens,
+  estimateToolDefinitionsTokens,
+} from "../services/contextWindow.js";
 
 interface ChatCompletionBody {
   model: string;
@@ -69,8 +81,21 @@ function isCompleteJson(text: string): boolean {
   }
 }
 
+function sanitizeMessagesForProvider(messages: any[]): any[] {
+  return messages.map((msg) => {
+    if (!msg || typeof msg !== "object") return msg;
+    const clean: Record<string, any> = {};
+    for (const [k, v] of Object.entries(msg)) {
+      if (k.startsWith("_") || k === "id" || k === "attachments") continue;
+      clean[k] = v;
+    }
+    return clean;
+  });
+}
+
 function reconstructToolCalls(messages: any[]): any[] {
   const reconstructed: any[] = [];
+  const MAX_HISTORICAL_TOOL_CHARS = 1500;
   for (const msg of messages) {
     if (msg.role === "assistant" && typeof msg.content === "string") {
       let newContent = msg.content
@@ -95,11 +120,15 @@ function reconstructToolCalls(messages: any[]): any[] {
           }))
         });
         for (const e of toolExecs) {
-          let finalContent = e.result || "";
+          let finalContent = typeof e.result === "string" ? e.result : "";
           if (e.status === "cancelled") {
             finalContent = "[Tool execution was cancelled by the user.]";
           } else if (e.status === "error") {
             finalContent = `[Error executing tool: ${e.result}]\n\nINSTRUCTION: The tool call failed. Analyze the error carefully. If it is a parameter validation or usage error, try calling the tool again with corrected arguments. If the error is unrecoverable (e.g., API limits, missing credentials), inform the user about the failure.`;
+          } else if (finalContent.length > MAX_HISTORICAL_TOOL_CHARS) {
+            const head = finalContent.slice(0, 750).trimEnd();
+            const tail = finalContent.slice(-450).trimStart();
+            finalContent = `${head}\n... [Historical ${e.toolName || "tool"} output compacted: ${finalContent.length} chars] ...\n${tail}`;
           }
           reconstructed.push({
             role: "tool",
@@ -343,6 +372,8 @@ async function runGenerationPass(opts: {
   toolCalls: Array<{ id?: string; name: string; arguments: Record<string, any>; parseError?: string }>;
   usageStats?: any;
   streamError?: string;
+  httpStatus?: number;
+  doneReason?: string;
   reasoningMode: "oob" | "inband" | null;
 }> {
   const {
@@ -358,7 +389,10 @@ async function runGenerationPass(opts: {
 
   let reqConfig;
   try {
-    reqConfig = await adapter.buildRequest(buildParams);
+    reqConfig = await adapter.buildRequest({
+      ...buildParams,
+      messages: sanitizeMessagesForProvider(buildParams.messages),
+    });
   } catch (err) {
     return { content: "", reasoning: "", toolCalls: [], streamError: `Adapter failed: ${err instanceof Error ? err.message : err}`, reasoningMode: null };
   }
@@ -373,7 +407,7 @@ async function runGenerationPass(opts: {
 
   if (!upstream.ok || !upstream.body) {
     const text = await upstream.text().catch(() => "");
-    return { content: "", reasoning: "", toolCalls: [], streamError: text || upstream.statusText, reasoningMode: null };
+    return { content: "", reasoning: "", toolCalls: [], streamError: text || upstream.statusText, httpStatus: upstream.status, reasoningMode: null };
   }
 
   const nodeStream = Readable.fromWeb(upstream.body as import("stream/web").ReadableStream);
@@ -383,6 +417,7 @@ async function runGenerationPass(opts: {
   let reasoning = "";
   let reasoningMode: "oob" | "inband" | null = null;
   let streamError: string | undefined;
+  let doneReason: string | undefined;
   let usageStats: any;
   let streamedChars = 0;
   let prefixBuffer = stripPrefix ? "" : undefined;
@@ -596,6 +631,10 @@ async function runGenerationPass(opts: {
           }
         }
 
+        if (ev.doneReason) {
+          doneReason = ev.doneReason;
+        }
+
         if (ev.usage) {
           usageStats = {
             promptTokens: ev.usage.promptTokens,
@@ -724,7 +763,7 @@ async function runGenerationPass(opts: {
     };
   }
 
-  return { content, reasoning, toolCalls: completedToolCalls, usageStats, streamError, reasoningMode };
+  return { content, reasoning, toolCalls: completedToolCalls, usageStats, streamError, doneReason, reasoningMode };
 }
 
 /** Helper to run a promise with a timeout, used for MCP tool calls. */
@@ -1158,8 +1197,10 @@ export async function chatRoutes(app: FastifyInstance) {
     let streamError: string | null = null;
     let usageStats: {
       promptTokens?: number;
+      contextTokens?: number;
       completionTokens?: number;
       totalTokens?: number;
+      passes?: number;
       durationMs?: number;
       generationMs?: number;
       tokensPerSecond?: number;
@@ -1169,6 +1210,8 @@ export async function chatRoutes(app: FastifyInstance) {
     let totalGenerationMs = 0;
     let totalCompletionTokens = 0;
     let totalPromptTokens = 0;
+    let lastPassPromptTokens: number | undefined;
+    let passCount = 0;
     let lastRawUsage: any = null;
     const startTime = Date.now();
     let hasPersisted = false;
@@ -1185,9 +1228,11 @@ export async function chatRoutes(app: FastifyInstance) {
         }
 
         usageStats.promptTokens = totalPromptTokens || lastRawUsage?.promptTokens;
+        usageStats.contextTokens = lastPassPromptTokens ?? lastRawUsage?.promptTokens;
         usageStats.completionTokens = totalCompletionTokens || lastRawUsage?.completionTokens;
         usageStats.totalTokens =
           (usageStats.promptTokens ?? 0) + (usageStats.completionTokens ?? 0);
+        usageStats.passes = passCount > 0 ? passCount : undefined;
 
         if (!usageStats.durationMs) {
           usageStats.durationMs = Date.now() - startTime;
@@ -1884,8 +1929,7 @@ export async function chatRoutes(app: FastifyInstance) {
         }
       }
 
-      // Strip internal id/attachments fields before sending to LLM adapter
-      delete msg.id;
+      // Keep msg.id for persisted compaction tracking (sanitizeMessagesForProvider strips it before sending)
       delete msg.attachments;
 
       if (collectedById.size > 0) {
@@ -1978,6 +2022,12 @@ export async function chatRoutes(app: FastifyInstance) {
       )
       .get(conversationId);
 
+    const modelCapabilities = {
+      image: Boolean(settingRow?.can_image),
+      audio: Boolean(settingRow?.can_audio),
+      video: Boolean(settingRow?.can_video),
+    };
+
     const builtInCtx = {
       conversationId,
       folderId: convFolderRow?.id ?? null,
@@ -1993,6 +2043,7 @@ export async function chatRoutes(app: FastifyInstance) {
       workspaceWriteEnabled: effectiveWorkspace.writeEnabled,
       workspaceApprovalMode: effectiveWorkspace.approvalMode,
       networkToolsEnabled: Boolean(globalSettingsRow?.network_tools_enabled),
+      modelCapabilities,
       isTurnWriteApproved: () => turnWriteApproved,
       markTurnWriteApproved: () => {
         turnWriteApproved = true;
@@ -2049,11 +2100,12 @@ export async function chatRoutes(app: FastifyInstance) {
         typeof bTool.parameters === "function"
           ? bTool.parameters(builtInCtx)
           : bTool.parameters;
+      const desc = bTool.getDescription ? bTool.getDescription(builtInCtx) : bTool.description;
       toolDefinitions.push({
         type: "function",
         function: {
           name: bTool.name.trim(),
-          description: bTool.description.trim(),
+          description: desc.trim(),
           parameters: params,
         },
       });
@@ -2103,10 +2155,30 @@ export async function chatRoutes(app: FastifyInstance) {
     // -----------------------------------------------------------------------
     // 7. Agentic tool-call loop
     // -----------------------------------------------------------------------
-    const MAX_TOOL_ROUNDS = 100;
+    const MAX_TOOL_ROUNDS = 1000;
+    const MAX_LENGTH_CONTINUATIONS = 8;
+    const MAX_LLM_COMPACTIONS_PER_TURN = 50;
     const TOOL_TIMEOUT_MS = 120_000; // 2 minute cap per individual tool call
     let currentMessages = [...outgoingMessages];
+
+    // Reuse latest persisted SQLite compaction checkpoint on this active branch when available
+    if (effectiveOverflowBehavior !== "stop" && conversationId) {
+      const branchIds = currentMessages
+        .map((m) => (typeof m?.id === "string" ? m.id : null))
+        .filter((id): id is string => Boolean(id));
+      const existingCompaction = getLatestConversationCompaction(conversationId, branchIds);
+      if (existingCompaction) {
+        const applied = applyPersistedCompactionToMessages(currentMessages, existingCompaction);
+        if (applied.applied) {
+          currentMessages = applied.messages;
+        }
+      }
+    }
+
     let toolRound = 0;
+    let lengthContinuations = 0;
+    let upstreamContextRetries = 0;
+    let llmCompactionsThisTurn = 0;
     const executedToolCallsInTurn = new Map<string, string>();
     const usedCallIds = new Set<string>();
     let lastRoundToolCallKeys = new Set<string>();
@@ -2129,8 +2201,197 @@ export async function chatRoutes(app: FastifyInstance) {
 
     const { applyContextOverflowPolicy } = await import("../services/contextWindow.js");
 
+    const appendContextNotice = (kind: "trimmed" | "tools_pruned" | "compacted", message: string) => {
+      const noticeTag = `<context_notice>${JSON.stringify({ kind, message })}</context_notice>\n\n`;
+      if (!assistantContent.includes(noticeTag)) {
+        assistantContent = noticeTag + assistantContent;
+        currentActiveStream.assistantContent = assistantContent;
+      }
+    };
+
+    const formatTokenK = (n: number): string =>
+      n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
+
+    const runVisibleContextCompaction = async (opts: {
+      promptBudget: number;
+      keepRecentGroups: number;
+      tokensBefore: number;
+      isEmergency?: boolean;
+    }) => {
+      const compactCallId = allocateUniqueCallId(
+        `compact_${llmCompactionsThisTurn + 1}`,
+        toolRound,
+        0
+      );
+      const startedAt = Date.now();
+      let emittedStart = false;
+      const startMessage = opts.isEmergency
+        ? "Compacting context after provider limit..."
+        : "Compacting conversation context...";
+
+      const compacted = await compactMessagesWithLLM({
+        messages: currentMessages,
+        adapter,
+        backend,
+        modelId: rawModelId,
+        extraParams,
+        promptBudget: opts.promptBudget,
+        keepRecentGroups: opts.keepRecentGroups,
+        abortSignal: abortController.signal,
+        onStart: () => {
+          emittedStart = true;
+          currentToolExecution = {
+            callId: compactCallId,
+            toolName: "context_compaction",
+            args: {
+              tokensBefore: opts.tokensBefore,
+              promptBudget: opts.promptBudget,
+            },
+          };
+          broadcastChunk(
+            JSON.stringify({
+              type: "tool_execution",
+              callId: compactCallId,
+              toolName: "context_compaction",
+              args: {
+                tokensBefore: opts.tokensBefore,
+                promptBudget: opts.promptBudget,
+              },
+              cacheable: false,
+              status: "executing",
+              message: startMessage,
+            })
+          );
+        },
+      });
+
+      const durationMs = Date.now() - startedAt;
+
+      if (compacted) {
+        llmCompactionsThisTurn++;
+        const beforeK = formatTokenK(opts.tokensBefore);
+        currentMessages = compacted.compactedMessages;
+        const afterTokens =
+          estimateMessagesTokens(currentMessages) +
+          estimateToolDefinitionsTokens(toolDefinitions);
+        const afterK = formatTokenK(afterTokens);
+
+        if (compacted.throughMessageId && conversationId) {
+          try {
+            saveConversationCompaction({
+              conversationId,
+              throughMessageId: compacted.throughMessageId,
+              summary: compacted.summary,
+              originalTokens: compacted.originalTokens,
+              summaryTokens: compacted.summaryTokens,
+            });
+          } catch (saveErr) {
+            console.warn("[chat] Failed to persist compaction checkpoint:", saveErr);
+          }
+        }
+
+        const summaryDetail = `~${beforeK} -> ~${afterK} tokens`;
+        const toolExecPayload = {
+          callId: compactCallId,
+          toolName: "context_compaction",
+          args: {
+            tokensBefore: opts.tokensBefore,
+            tokensAfter: afterTokens,
+            promptBudget: opts.promptBudget,
+          },
+          status: "completed" as const,
+          result: `Compacted earlier conversation context (${summaryDetail}).\n\n${compacted.summary}`,
+          cacheable: false,
+          durationMs,
+          message: summaryDetail,
+        };
+
+        if (emittedStart) {
+          broadcastChunk(
+            JSON.stringify({
+              type: "tool_execution",
+              ...toolExecPayload,
+            })
+          );
+          if (currentToolExecution?.callId === compactCallId) {
+            currentToolExecution = null;
+          }
+        }
+
+        assistantContent += `\n<tool_execution>${JSON.stringify(toolExecPayload)}</tool_execution>\n`;
+        currentActiveStream.assistantContent = assistantContent;
+
+        return { compacted, beforeK, afterK, afterTokens };
+      }
+
+      if (emittedStart) {
+        const fallbackStatus = abortController.signal.aborted ? "cancelled" : "error";
+        broadcastChunk(
+          JSON.stringify({
+            type: "tool_execution",
+            callId: compactCallId,
+            toolName: "context_compaction",
+            args: {
+              tokensBefore: opts.tokensBefore,
+              promptBudget: opts.promptBudget,
+            },
+            cacheable: false,
+            status: fallbackStatus,
+            durationMs,
+            result: abortController.signal.aborted
+              ? "Context compaction cancelled."
+              : "Context compaction could not summarize earlier messages; falling back to trimming.",
+          })
+        );
+        if (currentToolExecution?.callId === compactCallId) {
+          currentToolExecution = null;
+        }
+      }
+
+      return null;
+    };
+
     try {
       while (!abortController.signal.aborted) {
+        // Layer 1 + Layer 2 proactive context compaction at ~80% of promptBudget
+        if (contextLimit && contextLimit > 0 && effectiveOverflowBehavior !== "stop") {
+          const safetyReserve = Math.max(256, Math.ceil(contextLimit * 0.10));
+          const promptBudget = Math.max(256, contextLimit - completionReserve - safetyReserve);
+          let estTokens =
+            estimateMessagesTokens(currentMessages) + estimateToolDefinitionsTokens(toolDefinitions);
+
+          if (estTokens >= Math.floor(promptBudget * 0.75)) {
+            const stale = compactStaleToolOutputs(currentMessages);
+            if (stale.compactedCount > 0) {
+              currentMessages = stale.messages;
+              estTokens =
+                estimateMessagesTokens(currentMessages) + estimateToolDefinitionsTokens(toolDefinitions);
+            }
+          }
+
+          if (estTokens >= Math.floor(promptBudget * 0.80) && llmCompactionsThisTurn < MAX_LLM_COMPACTIONS_PER_TURN) {
+            const result = await runVisibleContextCompaction({
+              promptBudget,
+              keepRecentGroups: 2,
+              tokensBefore: estTokens,
+            });
+            if (result) {
+              console.log(`[chat] Auto-compacted context via LLM (${result.beforeK} -> ${result.afterK} tokens).`);
+              appendContextNotice(
+                "compacted",
+                `Compacted earlier context (~${result.beforeK} -> ~${result.afterK} tokens) to stay within context window.`
+              );
+              broadcastChunk(JSON.stringify({
+                type: "context_compacted",
+                estimatedTokensBefore: estTokens,
+                estimatedTokensAfter: result.afterTokens,
+                contextLimit,
+                promptBudget,
+              }));
+            }
+          }
+        }
+
         const trimResult = applyContextOverflowPolicy({
           messages: currentMessages,
           toolDefinitions,
@@ -2138,6 +2399,7 @@ export async function chatRoutes(app: FastifyInstance) {
           completionReserve,
           behavior: effectiveOverflowBehavior as any,
           forcedToolNames: forcedTools,
+          allowHardTruncate: effectiveOverflowBehavior !== "stop",
         });
 
         if (trimResult.action === "impossible_fit" || trimResult.action === "stop") {
@@ -2157,14 +2419,11 @@ export async function chatRoutes(app: FastifyInstance) {
 
         if (trimResult.trimmed) {
           console.log(`[chat] Trimmed context (${effectiveOverflowBehavior}): dropped ${trimResult.droppedMessageCount} messages in ${trimResult.droppedGroupCount} groups.`);
-          const noticeTag = `<context_notice>${JSON.stringify({
-            kind: "trimmed",
-            message: `Trimmed ${trimResult.droppedMessageCount} older message(s) (${effectiveOverflowBehavior}) to fit context window.`,
-          })}</context_notice>\n\n`;
-          if (!assistantContent.includes(noticeTag)) {
-            assistantContent = noticeTag + assistantContent;
-            currentActiveStream.assistantContent = assistantContent;
-          }
+          const trimNoticeMsg =
+            trimResult.droppedMessageCount > 0
+              ? `Trimmed ${trimResult.droppedMessageCount} older message(s) (${effectiveOverflowBehavior}) to fit context window.`
+              : `Compacted oversized context content to fit context window.`;
+          appendContextNotice("trimmed", trimNoticeMsg);
           broadcastChunk(JSON.stringify({
             type: "context_trimmed",
             behavior: effectiveOverflowBehavior,
@@ -2183,14 +2442,10 @@ export async function chatRoutes(app: FastifyInstance) {
             .filter(Boolean);
           console.log(`[chat] Pruned ${trimResult.prunedToolCount} tool/skill schema(s) to fit prompt budget: ${droppedNames.join(", ")}`);
           toolDefinitions = trimResult.toolDefinitions;
-          const noticeTag = `<context_notice>${JSON.stringify({
-            kind: "tools_pruned",
-            message: `Pruned ${trimResult.prunedToolCount} tool(s) to fit context window: ${droppedNames.join(", ")}.`,
-          })}</context_notice>\n\n`;
-          if (!assistantContent.includes(noticeTag)) {
-            assistantContent = noticeTag + assistantContent;
-            currentActiveStream.assistantContent = assistantContent;
-          }
+          appendContextNotice(
+            "tools_pruned",
+            `Pruned ${trimResult.prunedToolCount} tool(s) to fit context window: ${droppedNames.join(", ")}.`
+          );
           broadcastChunk(JSON.stringify({
             type: "tools_pruned",
             prunedCount: trimResult.prunedToolCount,
@@ -2369,6 +2624,7 @@ export async function chatRoutes(app: FastifyInstance) {
             ...(isCancelled ? {} : { result: result.content }),
             ...(result.checkpointId ? { checkpointId: result.checkpointId } : {}),
             ...(result.diffPreview ? { diffPreview: result.diffPreview } : {}),
+            ...(result.diffStats ? { diffStats: result.diffStats } : {}),
             ...(result.commandPreview ? { commandPreview: result.commandPreview } : {}),
             ...(result.originalCommand ? { originalCommand: result.originalCommand } : {}),
             ...(result.commandEdited ? { commandEdited: true } : {}),
@@ -2489,6 +2745,55 @@ export async function chatRoutes(app: FastifyInstance) {
           totalGenerationMs += Date.now() - passStart;
         }
 
+        // Layer 3 upstream recovery: if the provider rejected the prompt for exceeding context length
+        // before emitting any content, compact/trim aggressively and retry once automatically.
+        if (
+          pass.streamError &&
+          !pass.content &&
+          pass.toolCalls.length === 0 &&
+          effectiveOverflowBehavior !== "stop" &&
+          upstreamContextRetries < 1 &&
+          isUpstreamContextLengthError(pass.httpStatus ?? 400, pass.streamError)
+        ) {
+          upstreamContextRetries++;
+          const currentEst =
+            estimateMessagesTokens(currentMessages) + estimateToolDefinitionsTokens(toolDefinitions);
+          const tighterBudget = Math.max(
+            512,
+            Math.floor(
+              (contextLimit && contextLimit > 0 ? Math.min(contextLimit, currentEst) : currentEst) * 0.65
+            )
+          );
+          console.warn(`[chat] Provider returned context-length error; compacting to ~${tighterBudget} tokens and retrying once.`);
+          const stale = compactStaleToolOutputs(currentMessages, { keepRecentToolRounds: 1 });
+          currentMessages = stale.messages;
+          await runVisibleContextCompaction({
+            promptBudget: tighterBudget,
+            keepRecentGroups: 1,
+            tokensBefore: currentEst,
+            isEmergency: true,
+          });
+          const emergencyTrim = applyContextOverflowPolicy({
+            messages: currentMessages,
+            toolDefinitions,
+            contextLimit: tighterBudget + completionReserve + 256,
+            completionReserve,
+            safetyReserve: 256,
+            behavior: effectiveOverflowBehavior as any,
+            forcedToolNames: forcedTools,
+            allowHardTruncate: true,
+          });
+          currentMessages = emergencyTrim.messages;
+          toolDefinitions = emergencyTrim.toolDefinitions;
+          appendContextNotice(
+            "compacted",
+            "Recovered from provider context limit by compacting earlier messages and retrying."
+          );
+          streamError = null;
+          continue;
+        }
+
+        passCount++;
         if (pass.streamError) {
           streamError = pass.streamError;
         }
@@ -2499,6 +2804,7 @@ export async function chatRoutes(app: FastifyInstance) {
           }
           if (typeof pass.usageStats.promptTokens === "number") {
             totalPromptTokens += pass.usageStats.promptTokens;
+            lastPassPromptTokens = pass.usageStats.promptTokens;
           }
         }
 
@@ -2552,10 +2858,30 @@ export async function chatRoutes(app: FastifyInstance) {
           }
         }
 
-        // No tool calls -- generation is complete
+        // No tool calls -- either auto-continue on finish_reason === "length", or finish
         if (pass.toolCalls.length === 0) {
           await earlyExecChain;
           settleOrphanedStreamedCalls("cancelled");
+          if (
+            !pass.streamError &&
+            pass.doneReason === "length" &&
+            pass.content.trim().length > 0 &&
+            lengthContinuations < MAX_LENGTH_CONTINUATIONS &&
+            !abortController.signal.aborted
+          ) {
+            lengthContinuations++;
+            console.log(`[chat] Generation hit length limit; auto-continuing (${lengthContinuations}/${MAX_LENGTH_CONTINUATIONS})...`);
+            currentMessages.push({
+              role: "assistant",
+              content: pass.content,
+            } as any);
+            currentMessages.push({
+              role: "user",
+              content:
+                "Continue seamlessly from the exact point where your previous output was cut off. Do not repeat text you already wrote.",
+            } as any);
+            continue;
+          }
           break;
         }
 
@@ -2606,6 +2932,7 @@ export async function chatRoutes(app: FastifyInstance) {
         } as any);
 
         // Collect (or execute) each tool call in exact deterministic order
+        const roundMediaAttachments: import("../services/builtinTools/types.js").ToolMediaAttachment[] = [];
         for (const tc of resolvedRoundToolCalls) {
           if (abortController.signal.aborted && !earlyExecutedMap.has(tc.callId)) break;
 
@@ -2637,6 +2964,10 @@ export async function chatRoutes(app: FastifyInstance) {
             finalContent = `${head}\n\n[Note: Output truncated for LLM context. Full data saved in UI.]\n\n${tail}`;
           }
 
+          if (!record.result.isError && Array.isArray(record.result.mediaAttachments) && record.result.mediaAttachments.length > 0) {
+            roundMediaAttachments.push(...record.result.mediaAttachments);
+          }
+
           // Append tool result message for next model pass
           currentMessages.push({
             role: "tool",
@@ -2644,6 +2975,47 @@ export async function chatRoutes(app: FastifyInstance) {
             tool_call_id: tc.callId,
             name: tc.name,
           } as any);
+        }
+
+        // Inject ephemeral multimodal user message for any workspace media read in this round
+        // (kept only during the active turn and compacted out once older rounds age out).
+        if (roundMediaAttachments.length > 0 && !abortController.signal.aborted) {
+          const mediaParts: any[] = [
+            {
+              type: "text",
+              text: `Attached workspace media requested via workspace_read: ${roundMediaAttachments.map((m) => m.relPath).join(", ")}`,
+            },
+          ];
+          const attachedPaths: string[] = [];
+          for (const att of roundMediaAttachments) {
+            try {
+              if (!fs.existsSync(att.diskPath)) continue;
+              const base64 = fs.readFileSync(att.diskPath).toString("base64");
+              if (att.kind === "image" || att.kind === "video") {
+                mediaParts.push({
+                  type: "image_url",
+                  image_url: { url: `data:${att.mimeType};base64,${base64}` },
+                });
+                attachedPaths.push(att.relPath);
+              } else if (att.kind === "audio") {
+                mediaParts.push({
+                  type: "input_audio",
+                  input_audio: { data: base64, format: att.audioFormat || "wav" },
+                });
+                attachedPaths.push(att.relPath);
+              }
+            } catch (mediaErr) {
+              console.warn(`[chat] Failed to encode workspace media '${att.relPath}':`, mediaErr);
+            }
+          }
+          if (attachedPaths.length > 0) {
+            currentMessages.push({
+              role: "user",
+              content: mediaParts,
+              _ephemeralToolMedia: true,
+              _ephemeralToolMediaPaths: attachedPaths,
+            } as any);
+          }
         }
 
         await earlyExecChain;

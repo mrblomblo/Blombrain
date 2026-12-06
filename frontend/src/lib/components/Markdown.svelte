@@ -248,10 +248,6 @@
           toEl.classList.toggle("hidden", fromEl.classList.contains("hidden"));
         }
 
-        if (fromEl.classList.contains("code-header-overlay")) {
-          toEl.style.inset = fromEl.style.inset;
-        }
-
         // Preserve dynamically set text content on buttons/labels
         if (
           fromEl.classList.contains("btn-text") ||
@@ -626,10 +622,6 @@
       wrapper.dataset.collapsed = nextCollapsed ? "true" : "false";
       wrapper.querySelector(".code-block-body")?.classList.toggle("hidden", nextCollapsed);
       wrapper.querySelector(".code-collapsed-banner")?.classList.toggle("hidden", !nextCollapsed);
-      const overlay = wrapper.querySelector<HTMLElement>(".code-header-overlay");
-      if (overlay) {
-        overlay.style.inset = nextCollapsed ? "0 0 0 0" : "0 0 4.5rem 0";
-      }
       const label = collapseBtn.querySelector(".collapse-btn-text");
       if (label) label.textContent = nextCollapsed ? "Expand" : "Collapse";
       return;

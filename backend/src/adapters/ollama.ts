@@ -25,13 +25,39 @@ export const ollamaAdapter: ApiAdapter = {
       options.num_predict = max_tokens;
     }
 
-    // Ollama requires tool call arguments to be an object, but OpenAI format (which chat.ts uses) 
-    // provides them as a JSON string. Parse them back to objects for the native Ollama API.
+    // Ollama requires:
+    // 1. tool call arguments to be an object (not a JSON string), and
+    // 2. multimodal content arrays to be flattened into `content: string` + `images: string[]` (raw base64).
     const mappedMessages = messages.map((m: any) => {
-      if (m.tool_calls && Array.isArray(m.tool_calls)) {
-        return {
-          ...m,
-          tool_calls: m.tool_calls.map((tc: any) => {
+      let next: any = m;
+
+      if (Array.isArray(next.content)) {
+        const textParts: string[] = [];
+        const images: string[] = Array.isArray(next.images) ? [...next.images] : [];
+        for (const part of next.content) {
+          if (typeof part === "string") {
+            textParts.push(part);
+          } else if (part?.type === "text" && typeof part.text === "string") {
+            textParts.push(part.text);
+          } else if (part?.type === "image_url" && typeof part.image_url?.url === "string") {
+            const url = part.image_url.url;
+            const commaIdx = url.indexOf(",");
+            if (url.startsWith("data:") && commaIdx !== -1) {
+              images.push(url.slice(commaIdx + 1));
+            }
+          }
+        }
+        next = {
+          ...next,
+          content: textParts.join("\n"),
+          ...(images.length > 0 ? { images } : {}),
+        };
+      }
+
+      if (next.tool_calls && Array.isArray(next.tool_calls)) {
+        next = {
+          ...next,
+          tool_calls: next.tool_calls.map((tc: any) => {
             let args = tc.function?.arguments;
             if (typeof args === "string") {
               try { args = JSON.parse(args); } catch { args = {}; }
@@ -46,7 +72,7 @@ export const ollamaAdapter: ApiAdapter = {
           }),
         };
       }
-      return m;
+      return next;
     });
 
     const body: Record<string, any> = {

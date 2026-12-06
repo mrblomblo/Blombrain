@@ -82,7 +82,7 @@ test("ignores <think> tags inside inline backticks and fenced code blocks", () =
   assert.equal(segments[0].type, "text");
 });
 
-test("groups contiguous work segments into work_group while preserving prose boundaries", () => {
+test("consolidates intermediate progress notes between first and last work segments into one work_group", () => {
   const t1: ToolExecutionEvent = {
     callId: "c1",
     toolName: "workspace_run",
@@ -102,6 +102,7 @@ test("groups contiguous work segments into work_group while preserving prose bou
     `<think>Step 1</think>\n` +
     `Let me run the tests first.\n` +
     `<tool_execution>${JSON.stringify(t1)}</tool_execution>\n` +
+    `Now the interface. Writing the document, styles, and UI modules.\n` +
     `<think>Step 2</think>\n` +
     `<tool_execution>${JSON.stringify(t2)}</tool_execution>\n` +
     `All done!`;
@@ -109,20 +110,47 @@ test("groups contiguous work segments into work_group while preserving prose bou
   const segments = parseMessageSegments(raw);
   const grouped = groupMessageSegments(segments);
 
-  assert.equal(grouped.length, 4);
-  assert.equal(grouped[0].kind, "work_group"); // router + think 1
-  assert.equal(grouped[1].kind, "segment"); // "Let me run the tests first."
-  assert.equal(grouped[2].kind, "work_group"); // tool 1 + think 2 + tool 2
-  assert.equal(grouped[3].kind, "segment"); // "All done!"
+  assert.equal(grouped.length, 2);
+  assert.equal(grouped[0].kind, "work_group"); // router + think 1 + note 1 + tool 1 + note 2 + think 2 + tool 2
+  assert.equal(grouped[1].kind, "segment"); // "All done!"
 
-  if (grouped[2].kind === "work_group") {
-    const info = summarizeWorkItems(grouped[2].items);
+  if (grouped[0].kind === "work_group") {
+    const info = summarizeWorkItems(grouped[0].items);
     assert.equal(info.summary, "Ran 1 command, edited 1 file");
     assert.equal(info.toolCount, 2);
+    const notes = grouped[0].items.filter((it) => it.type === "text");
+    assert.equal(notes.length, 2);
   }
   assert.equal(formatWorkDuration(500), "<1s");
   assert.equal(formatWorkDuration(14200), "14s");
   assert.equal(formatWorkDuration(185000), "3m 5s");
+});
+
+test("keeps substantial final response visible if present_artifact is called at the very end with no text after", () => {
+  const editTool: ToolExecutionEvent = {
+    callId: "c1",
+    toolName: "workspace_write",
+    args: { path: "index.html" },
+    result: "created",
+    status: "completed",
+  };
+  const presentTool: ToolExecutionEvent = {
+    callId: "c2",
+    toolName: "present_artifact",
+    args: { filename: "index.html" },
+    result: "opened",
+    status: "completed",
+  };
+  const raw =
+    `<tool_execution>${JSON.stringify(editTool)}</tool_execution>\n` +
+    `Here is your complete interactive simulator.\n- Feature A\n- Feature B\n` +
+    `<tool_execution>${JSON.stringify(presentTool)}</tool_execution>`;
+
+  const grouped = groupMessageSegments(parseMessageSegments(raw));
+  assert.equal(grouped.length, 3);
+  assert.equal(grouped[0].kind, "work_group");
+  assert.equal(grouped[1].kind, "segment");
+  assert.equal(grouped[2].kind, "segment");
 });
 
 test("unclosed code fence inside <tool_execution> output never causes subsequent <think> to spill as text", () => {

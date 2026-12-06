@@ -21,8 +21,10 @@
     Save,
     GitCompare,
     MoreHorizontal,
+    Volume2,
   } from "@lucide/svelte";
   import Markdown from "./Markdown.svelte";
+  import ImageArtifactViewer from "./ImageArtifactViewer.svelte";
   import { formatShortLanguageBadge } from "../markdown";
   import ToggleSwitch from "./ui/ToggleSwitch.svelte";
   import Dropdown from "./ui/Dropdown.svelte";
@@ -75,10 +77,16 @@
 
   let debouncedCode = $state(artifactStore.code);
 
+  // Media viewer state (images, video, audio, PDF)
+  let isMediaArtifact = $derived(Boolean(artifactStore.mediaKind));
+  let mediaKind = $derived(artifactStore.mediaKind);
+  let mediaUrl = $derived(artifactStore.rawUrl);
+
   let hasVisualPreview = $derived(
-    ["html", "htm", "svg", "markdown", "md"].includes(
-      (artifactStore.language || "").toLowerCase(),
-    ),
+    isMediaArtifact ||
+      ["html", "htm", "svg", "markdown", "md"].includes(
+        (artifactStore.language || "").toLowerCase(),
+      ),
   );
 
   let isWorkspacePreview = $derived(
@@ -87,7 +95,8 @@
 
   let canSaveDirect = $derived(
     Boolean(
-      artifactStore.activeId &&
+      !isMediaArtifact &&
+        artifactStore.activeId &&
         (!isWorkspacePreview ||
           (chatStore.activeConversationId && chatStore.effectiveWorkspaceWriteEnabled)),
     ),
@@ -96,7 +105,8 @@
   let isDirty = $derived(isEditingCode && editDraft !== artifactStore.code);
 
   let isIframeArtifact = $derived(
-    hasVisualPreview &&
+    !isMediaArtifact &&
+      hasVisualPreview &&
       artifactStore.language !== "markdown" &&
       artifactStore.language !== "md",
   );
@@ -125,8 +135,14 @@
     const _id = artifactStore.activeId;
     const _fname = artifactStore.filename;
     const _code = artifactStore.code;
+    const _rawUrl = artifactStore.rawUrl;
     isEditingCode = false;
     editSaveError = null;
+    if (isMediaArtifact) {
+      viewMode = "preview";
+      fileCheckpoints = [];
+      return;
+    }
     if (!hasVisualPreview) {
       viewMode = "code";
     } else if (!isCurrentArtifactGenerating) {
@@ -426,6 +442,7 @@ document.addEventListener('submit', function(e) {
   });
 
   let highlightedCode = $derived.by(() => {
+    if (isMediaArtifact || !artifactStore.code) return "";
     const lang = artifactStore.language || "text";
     const validLang = hljs.getLanguage(lang) ? lang : "";
     if (validLang) {
@@ -503,7 +520,8 @@ document.addEventListener('submit', function(e) {
   }
 
   async function handleDownload() {
-    if (!artifactStore.code) return;
+    if (!isMediaArtifact && !artifactStore.code) return;
+    if (isMediaArtifact && !mediaUrl) return;
     let filename: string;
     const rawName = (artifactStore.filename || "").replace(/\\/g, "/").trim();
     const baseFilename = rawName ? rawName.split("/").pop() || "" : "";
@@ -530,11 +548,22 @@ document.addEventListener('submit', function(e) {
     showDownloadMenu = false;
 
     try {
-      await saveBytesDownload(
-        new TextEncoder().encode(artifactStore.code),
-        filename,
-        "text/plain;charset=utf-8",
-      );
+      if (isMediaArtifact && mediaUrl) {
+        const res = await fetch(mediaUrl, { credentials: "same-origin" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        await saveBytesDownload(
+          bytes,
+          filename,
+          artifactStore.mimeType || "application/octet-stream",
+        );
+      } else {
+        await saveBytesDownload(
+          new TextEncoder().encode(artifactStore.code),
+          filename,
+          "text/plain;charset=utf-8",
+        );
+      }
     } catch (err) {
       console.error("Failed to download artifact:", err);
     }
@@ -594,8 +623,8 @@ document.addEventListener('submit', function(e) {
       {/if}
     </div>
 
-    <!-- Toggle View Mode Switcher (hidden while editing code or when panel is ultra-slim) -->
-    {#if !isEditingCode && !isUltraSlimHeader}
+    <!-- Toggle View Mode Switcher (hidden for binary media, while editing code, or when panel is ultra-slim) -->
+    {#if !isMediaArtifact && !isEditingCode && !isUltraSlimHeader}
       <div
         class="flex items-center h-8 shrink-0 rounded-lg border border-line bg-bg-inset p-0.5 shadow-xs"
       >
@@ -709,10 +738,41 @@ document.addEventListener('submit', function(e) {
         </button>
       {/if}
 
-      <!-- Copy / More Options (or consolidated Actions menu when panel is slim) -->
+      <!-- Copy / More Options (or Download + Actions menu for media / slim panel) -->
       {#if !isEditingCode}
         <div class="relative flex items-center h-8">
-          {#if isCompactHeader}
+          {#if isMediaArtifact}
+            <div class="flex items-center h-8 rounded-lg border border-line bg-bg-inset shadow-xs">
+              <button
+                type="button"
+                onclick={handleDownload}
+                aria-label="Download media artifact"
+                title="Download"
+                class="flex items-center gap-1.5 h-full {showActionLabels ? 'px-2.5' : 'px-2'} text-xs font-medium text-fg-muted hover:text-fg hover:bg-bg-hover transition-colors {artifactStore.activeId && !isWorkspacePreview ? 'rounded-l-lg border-r border-line' : 'rounded-lg'} cursor-pointer"
+              >
+                <Download class="w-3.5 h-3.5" />
+                {#if showActionLabels}
+                  <span>Download</span>
+                {/if}
+              </button>
+              {#if artifactStore.activeId && !isWorkspacePreview}
+                <button
+                  type="button"
+                  onclick={() => (showDownloadMenu = !showDownloadMenu)}
+                  aria-label="More options"
+                  title="More options"
+                  class="flex items-center justify-center h-full px-1.5 text-fg-muted hover:text-fg hover:bg-bg-hover transition-colors rounded-r-lg cursor-pointer"
+                >
+                  <ChevronDown
+                    size={14}
+                    class="shrink-0 transition-transform duration-200 {showDownloadMenu
+                      ? 'rotate-180'
+                      : ''}"
+                  />
+                </button>
+              {/if}
+            </div>
+          {:else if isCompactHeader}
             <button
               type="button"
               onclick={() => (showDownloadMenu = !showDownloadMenu)}
@@ -773,7 +833,7 @@ document.addEventListener('submit', function(e) {
               transition:fly={{ y: -6, duration: 150 }}
               class="absolute right-0 top-full mt-1 z-50 min-w-44 rounded-lg border border-line bg-bg-elevated p-1 shadow-xl overflow-hidden"
             >
-              {#if isUltraSlimHeader}
+              {#if !isMediaArtifact && isUltraSlimHeader}
                 <button
                   type="button"
                   disabled={isCurrentArtifactGenerating || !hasVisualPreview}
@@ -823,7 +883,7 @@ document.addEventListener('submit', function(e) {
                 <div class="h-px bg-line my-1"></div>
               {/if}
 
-              {#if isCompactHeader}
+              {#if !isMediaArtifact && isCompactHeader}
                 {#if canSaveDirect}
                   <button
                     type="button"
@@ -856,6 +916,7 @@ document.addEventListener('submit', function(e) {
                 <div class="h-px bg-line my-1"></div>
               {/if}
 
+              {#if !isMediaArtifact}
               <!-- svelte-ignore a11y_click_events_have_key_events -->
               <!-- svelte-ignore a11y_no_static_element_interactions -->
               <div
@@ -881,6 +942,7 @@ document.addEventListener('submit', function(e) {
                 />
               </div>
               <div class="h-px bg-line my-1"></div>
+              {/if}
               <button
                 type="button"
                 onclick={handleDownload}
@@ -1002,7 +1064,58 @@ document.addEventListener('submit', function(e) {
 
   <!-- Content Pane -->
   <div class="relative min-h-0 flex-1 w-full overflow-hidden bg-bg">
-    {#if viewMode === "preview"}
+    {#if isMediaArtifact && mediaUrl}
+      {#if mediaKind === "image"}
+        <ImageArtifactViewer
+          src={mediaUrl}
+          imageKey={artifactStore.activeId || artifactStore.filename || mediaUrl}
+          filename={artifactStore.filename || artifactStore.title || "image"}
+          title={artifactStore.title || artifactStore.filename || "Image"}
+          mimeType={artifactStore.mimeType}
+        />
+      {:else if mediaKind === "video"}
+        <div
+          data-artifact-media-viewer="video"
+          class="flex h-full w-full items-center justify-center bg-black/90 p-4"
+        >
+          <!-- svelte-ignore a11y_media_has_caption -->
+          <video
+            src={mediaUrl}
+            controls
+            preload="metadata"
+            class="max-h-full max-w-full rounded-lg shadow-xl"
+          ></video>
+        </div>
+      {:else if mediaKind === "audio"}
+        <div
+          data-artifact-media-viewer="audio"
+          class="flex h-full w-full items-center justify-center bg-bg p-6"
+        >
+          <div class="flex w-full max-w-md flex-col items-center gap-4 rounded-xl border border-line bg-bg-elevated p-6 shadow-md">
+            <div class="flex h-14 w-14 items-center justify-center rounded-2xl border border-line bg-bg-inset text-accent">
+              <Volume2 size={26} />
+            </div>
+            <div class="text-center min-w-0 max-w-full">
+              <p class="truncate text-sm font-semibold text-fg">
+                {artifactStore.filename || artifactStore.title}
+              </p>
+              <p class="mt-0.5 font-mono text-[11px] text-fg-subtle">
+                {artifactStore.mimeType || "audio"}
+              </p>
+            </div>
+            <audio src={mediaUrl} controls preload="metadata" class="w-full"></audio>
+          </div>
+        </div>
+      {:else if mediaKind === "pdf"}
+        <div data-artifact-media-viewer="pdf" class="flex h-full w-full flex-col bg-bg">
+          <iframe
+            src={mediaUrl}
+            title={artifactStore.title || artifactStore.filename || "PDF preview"}
+            class="h-full w-full border-0 bg-white"
+          ></iframe>
+        </div>
+      {/if}
+    {:else if viewMode === "preview"}
       {#if artifactStore.language === "markdown" || artifactStore.language === "md"}
         <div class="h-full w-full overflow-auto bg-bg text-fg">
           <div class="p-6">

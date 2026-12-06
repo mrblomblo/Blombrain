@@ -6,7 +6,7 @@ export interface MessageSegment {
   content?: string;
   isDone?: boolean;
   execution?: ToolExecutionEvent;
-  noticeKind?: "trimmed" | "tools_pruned";
+  noticeKind?: "trimmed" | "tools_pruned" | "compacted";
 }
 
 /**
@@ -316,7 +316,7 @@ export function parseMessageSegments(
         const jsonStr = fullRaw.slice(firstTagPos + NOTICE_OPEN.length, endTag).trim();
         try {
           const parsedNotice = JSON.parse(jsonStr) as {
-            kind?: "trimmed" | "tools_pruned";
+            kind?: "trimmed" | "tools_pruned" | "compacted";
             message?: string;
           };
           if (parsedNotice.message) {
@@ -391,9 +391,9 @@ export type DisplayItem =
     };
 
 /**
- * Groups consecutive agentic work segments (router, think, tool) into compact collapsible
- * "Worked for [time]" blocks, while keeping standalone single thinking blocks un-nested
- * and keeping prose text / context notices outside the collapsed dropdowns.
+ * Consolidates work segments (router, think, tool) and intermediate progress notes between the
+ * first and last work segment into a single collapsible "Worked for [time]" block, while keeping
+ * standalone single thinking blocks un-nested and keeping final prose / context notices outside.
  */
 export function groupMessageSegments(
   segments: MessageSegment[],
@@ -410,51 +410,139 @@ export function groupMessageSegments(
   }
   input.push(...segments);
 
-  const result: DisplayItem[] = [];
-  let workRun: MessageSegment[] = [];
-  let groupIndex = 0;
+  const isWorkSeg = (seg: MessageSegment): boolean =>
+    seg.type === "router" ||
+    seg.type === "think" ||
+    (seg.type === "tool" && Boolean(seg.execution));
 
-  const flushWorkRun = () => {
-    if (workRun.length === 0) return;
-    const hasTools = workRun.some((s) => s.type === "tool" && Boolean(s.execution));
-    const hasRouter = workRun.some((s) => s.type === "router");
-
-    // Single thinking block (no tools, no router) or standalone router while routing: render directly without double-nesting
-    if (workRun.length === 1 && (workRun[0].type === "think" || workRun[0].type === "router")) {
-      result.push({
-        kind: "segment",
-        id: workRun[0].id,
-        segment: workRun[0],
-      });
-    } else {
-      result.push({
-        kind: "work_group",
-        id: `work_group_${groupIndex++}`,
-        items: workRun,
-        hasTools,
-        hasRouter,
-      });
+  let firstWorkIdx = -1;
+  let lastWorkIdx = -1;
+  for (let i = 0; i < input.length; i++) {
+    if (isWorkSeg(input[i])) {
+      if (firstWorkIdx === -1) firstWorkIdx = i;
+      lastWorkIdx = i;
     }
-    workRun = [];
-  };
+  }
 
-  for (const seg of input) {
-    const isWorkSeg =
-      seg.type === "router" ||
-      seg.type === "think" ||
-      (seg.type === "tool" && Boolean(seg.execution));
-    if (isWorkSeg) {
-      workRun.push(seg);
-    } else {
-      flushWorkRun();
+  // No work segments at all: emit every segment as-is
+  if (firstWorkIdx === -1) {
+    return input.map((seg) => ({
+      kind: "segment" as const,
+      id: seg.id,
+      segment: seg,
+    }));
+  }
+
+  // Single standalone thinking or router segment (no tools): keep un-nested
+  if (
+    firstWorkIdx === lastWorkIdx &&
+    (input[firstWorkIdx].type === "think" || input[firstWorkIdx].type === "router")
+  ) {
+    return input.map((seg) => ({
+      kind: "segment" as const,
+      id: seg.id,
+      segment: seg,
+    }));
+  }
+
+  // Check whether there is visible prose text after the last work segment.
+  const hasTrailingText = input
+    .slice(lastWorkIdx + 1)
+    .some((s) => s.type === "text" && Boolean(s.content?.trim()));
+
+  // Edge-case guard: if there is NO trailing text after the last work item, check whether
+  // the last text segment inside [firstWorkIdx..lastWorkIdx] is a substantial final response
+  // followed only by trailing tool(s) such as present_artifact, so replies never appear empty.
+  let effectiveLastWorkIdx = lastWorkIdx;
+  if (!hasTrailingText) {
+    let lastInnerTextIdx = -1;
+    for (let i = lastWorkIdx - 1; i > firstWorkIdx; i--) {
+      if (input[i].type === "text" && input[i].content?.trim()) {
+        lastInnerTextIdx = i;
+        break;
+      }
+    }
+    if (lastInnerTextIdx !== -1) {
+      const candidateText = input[lastInnerTextIdx].content!.trim();
+      const afterCandidate = input.slice(lastInnerTextIdx + 1, lastWorkIdx + 1);
+      const onlyPresentArtifactAfter =
+        afterCandidate.length > 0 &&
+        afterCandidate.every((s) => {
+          if (s.type !== "tool" || !s.execution) return false;
+          const rawName = s.execution.toolName || "";
+          const shortName = rawName.includes("__") ? rawName.split("__").slice(1).join("__") : rawName;
+          return shortName === "present_artifact";
+        });
+      const isSubstantialFinalReply =
+        onlyPresentArtifactAfter ||
+        candidateText.length >= 200 ||
+        candidateText.includes("\n");
+      if (isSubstantialFinalReply) {
+        let prevWork = -1;
+        for (let i = lastInnerTextIdx - 1; i >= firstWorkIdx; i--) {
+          if (isWorkSeg(input[i])) {
+            prevWork = i;
+            break;
+          }
+        }
+        if (prevWork !== -1) {
+          effectiveLastWorkIdx = prevWork;
+        }
+      }
+    }
+  }
+
+  const result: DisplayItem[] = [];
+
+  // Emit anything before the first work segment
+  for (let i = 0; i < firstWorkIdx; i++) {
+    result.push({
+      kind: "segment",
+      id: input[i].id,
+      segment: input[i],
+    });
+  }
+
+  // Lift any <context_notice> inside the consolidated span right above the work group
+  // so notices stay visible while work items + intermediate notes fold into one work_group.
+  const workItems: MessageSegment[] = [];
+  for (let i = firstWorkIdx; i <= effectiveLastWorkIdx; i++) {
+    const seg = input[i];
+    if (seg.type === "notice") {
       result.push({
         kind: "segment",
         id: seg.id,
         segment: seg,
       });
+    } else {
+      workItems.push(seg);
     }
   }
-  flushWorkRun();
+
+  if (workItems.length === 1 && (workItems[0].type === "think" || workItems[0].type === "router")) {
+    result.push({
+      kind: "segment",
+      id: workItems[0].id,
+      segment: workItems[0],
+    });
+  } else if (workItems.length > 0) {
+    result.push({
+      kind: "work_group",
+      id: "work_group_0",
+      items: workItems,
+      hasTools: workItems.some((s) => s.type === "tool" && Boolean(s.execution)),
+      hasRouter: workItems.some((s) => s.type === "router"),
+    });
+  }
+
+  // Emit everything after effectiveLastWorkIdx (final answer, or preserved final reply + trailing present_artifact)
+  for (let i = effectiveLastWorkIdx + 1; i < input.length; i++) {
+    result.push({
+      kind: "segment",
+      id: input[i].id,
+      segment: input[i],
+    });
+  }
 
   return result;
 }
@@ -537,6 +625,7 @@ export function summarizeWorkItems(items: MessageSegment[]): {
   let searches = 0;
   let edits = 0;
   let artifacts = 0;
+  let compactions = 0;
   let otherTools = 0;
   let errorCount = 0;
   let toolCount = 0;
@@ -576,6 +665,8 @@ export function summarizeWorkItems(items: MessageSegment[]): {
         name === "present_artifact"
       ) {
         artifacts++;
+      } else if (name === "context_compaction") {
+        compactions++;
       } else {
         otherTools++;
       }
@@ -588,6 +679,9 @@ export function summarizeWorkItems(items: MessageSegment[]): {
   if (searches > 0) phrases.push(`searched ${searches === 1 ? "workspace" : `${searches} times`}`);
   if (edits > 0) phrases.push(`edited ${edits} ${edits === 1 ? "file" : "files"}`);
   if (artifacts > 0) phrases.push(`updated ${artifacts} ${artifacts === 1 ? "artifact" : "artifacts"}`);
+  if (compactions > 0) {
+    phrases.push(compactions === 1 ? "compacted context" : `compacted context ${compactions} times`);
+  }
   if (otherTools > 0) phrases.push(`used ${otherTools} ${otherTools === 1 ? "tool" : "tools"}`);
 
   if (phrases.length === 0) {

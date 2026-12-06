@@ -14,10 +14,12 @@
     Globe,
     Pencil,
     CornerDownLeft,
+    Minimize2,
   } from "@lucide/svelte";
   import { slide } from "svelte/transition";
   import { submitToolApproval } from "../api";
   import { chatStore } from "../stores/chat.svelte";
+  import ScrollFadeBox from "./ui/ScrollFadeBox.svelte";
 
   type CommandOptionKey = "once" | "conversation" | "folder" | "global" | "reject";
 
@@ -222,6 +224,20 @@
       const sc = typeof args.script === "string" ? args.script : typeof args.script_name === "string" ? args.script_name : "";
       return { verb: active ? "Running script" : "Ran script", detail: sc, isCode: Boolean(sc) };
     }
+    if (name === "context_compaction") {
+      const rawMsg = typeof execution?.message === "string" ? execution.message.trim() : "";
+      if (active) {
+        const cleaned = rawMsg.replace(/^Compacting\s+/i, "");
+        return {
+          verb: "Compacting",
+          detail: cleaned || "conversation context...",
+        };
+      }
+      return {
+        verb: "Compacted",
+        detail: rawMsg || "conversation context",
+      };
+    }
     if (name === "scratchpad_set" || name === "scratchpad_get") {
       const k = typeof args.key === "string" ? args.key : "";
       return { verb: name === "scratchpad_set" ? "Saved note" : "Read note", detail: k };
@@ -240,12 +256,31 @@
   });
 
   let diffStats = $derived.by(() => {
+    if (execution?.diffStats) {
+      const { added, removed } = execution.diffStats;
+      if (added === 0 && removed === 0) return null;
+      return { added, removed };
+    }
     if (!extractedDiffLines) return null;
     let added = 0;
     let removed = 0;
     for (const line of extractedDiffLines) {
-      if (line.startsWith("+") && !line.startsWith("+++")) added++;
-      else if (line.startsWith("-") && !line.startsWith("---")) removed++;
+      if (line.startsWith("+") && !line.startsWith("+++")) {
+        added++;
+      } else if (line.startsWith("-") && !line.startsWith("---")) {
+        removed++;
+      } else {
+        // Recover omitted count from older persisted diffs that lacked diffStats
+        const omittedAdded = line.match(/^\.\.\.\s*\((\d+)\s+more\s+added\s+lines?\s+omitted\)/i);
+        if (omittedAdded) {
+          added += Number(omittedAdded[1]) || 0;
+          continue;
+        }
+        const omittedRemoved = line.match(/^\.\.\.\s*\((\d+)\s+more\s+removed\s+lines?\s+omitted\)/i);
+        if (omittedRemoved) {
+          removed += Number(omittedRemoved[1]) || 0;
+        }
+      }
     }
     if (added === 0 && removed === 0) return null;
     return { added, removed };
@@ -465,14 +500,24 @@
             : ''}"
         />
         <div class="flex items-center gap-1.5 min-w-0">
-          <Wrench
-            size={13}
-            class="shrink-0 {execution.status === 'polling' ||
-            execution.status === 'executing' ||
-            execution.status === 'awaiting_approval'
-              ? 'animate-pulse text-accent'
-              : 'text-fg-subtle'}"
-          />
+          {#if displayName === "context_compaction"}
+            <Minimize2
+              size={13}
+              class="shrink-0 {execution.status === 'polling' ||
+              execution.status === 'executing'
+                ? 'animate-pulse text-accent'
+                : 'text-info'}"
+            />
+          {:else}
+            <Wrench
+              size={13}
+              class="shrink-0 {execution.status === 'polling' ||
+              execution.status === 'executing' ||
+              execution.status === 'awaiting_approval'
+                ? 'animate-pulse text-accent'
+                : 'text-fg-subtle'}"
+            />
+          {/if}
           <span class="shrink-0 text-fg-muted">{actionSummary.verb}</span>
           {#if actionSummary.detail}
             <span
@@ -534,31 +579,9 @@
           {/if}
         </span>
       </button>
-
-      {#if execution.status === "completed" && execution.checkpointId}
-        {#if execution.reverted}
-          <span
-            class="ml-1.5 shrink-0 rounded bg-bg-inset border border-line px-1.5 py-0.5 font-mono text-[10px] text-fg-subtle"
-          >
-            Reverted
-          </span>
-        {:else}
-          <button
-            type="button"
-            onclick={handleRevert}
-            disabled={isReverting}
-            title="Revert this workspace file change"
-            aria-label="Revert workspace change"
-            class="ml-1.5 shrink-0 inline-flex items-center gap-1 rounded border border-danger/40 bg-danger/10 px-1.5 py-0.5 text-[10px] font-medium text-danger hover:border-danger/70 hover:bg-danger/20 transition-colors cursor-pointer disabled:opacity-40"
-          >
-            <RotateCcw size={10} />
-            <span>{isReverting ? "Reverting..." : "Revert"}</span>
-          </button>
-        {/if}
-      {/if}
     </div>
 
-    {#if revertError}
+    {#if revertError && !isExpanded}
       <div class="mt-1 pl-5 text-[11px] text-danger">{revertError}</div>
     {/if}
 
@@ -572,7 +595,7 @@
         onkeydown={handleCommandCardKeydown}
         class="mt-2 ml-4 rounded-xl border {execution.sandboxKind === 'unsandboxed'
           ? 'border-danger/60'
-          : 'border-warning/40'} bg-bg-elevated p-3 space-y-2.5 shadow-md"
+          : 'border-warning/50'} bg-bg p-3 space-y-2.5 shadow-md"
       >
         <!-- Header row: title + sandbox status badges -->
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -705,13 +728,13 @@
                   data-approval-option={opt.key}
                   onclick={() => (selectedCommandOption = opt.key)}
                   class="flex w-full items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer {isSelected
-                    ? 'border-accent/50 bg-bg-hover/70 text-fg font-medium'
-                    : 'border-transparent bg-transparent text-fg-muted hover:bg-bg-inset/70 hover:text-fg'}"
+                    ? 'border-accent bg-accent/15 text-fg font-medium shadow-xs'
+                    : 'border-line/70 bg-bg-elevated text-fg-muted hover:bg-bg-hover/70 hover:border-line hover:text-fg'}"
                 >
                   <span
                     class="flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded border font-mono text-[10px] {isSelected
-                      ? 'border-accent/60 bg-accent/15 text-accent'
-                      : 'border-line/70 bg-bg-inset text-fg-subtle'}"
+                      ? 'border-accent/60 bg-accent/20 text-accent'
+                      : 'border-line bg-bg text-fg-subtle'}"
                   >
                     {idx + 1}
                   </span>
@@ -763,7 +786,7 @@
               type="button"
               onclick={() => handleApprovalDecision(false, false, "once")}
               disabled={isSubmittingDecision}
-              class="rounded-lg px-2.5 py-1 text-xs font-medium text-fg-muted hover:bg-bg-inset hover:text-fg transition-colors cursor-pointer disabled:opacity-40"
+              class="rounded-lg border border-line/80 bg-bg-elevated px-2.5 py-1 text-xs font-medium text-fg-muted hover:bg-bg-hover hover:text-fg transition-colors cursor-pointer disabled:opacity-40"
             >
               Skip
             </button>
@@ -780,24 +803,29 @@
         {/if}
 
         {#if extractedDiffLines}
-          <div
-            data-approval-preview
-            class="max-h-56 overflow-auto rounded-lg border border-line bg-bg font-mono text-[11px] p-1.5"
-          >
-            {#each extractedDiffLines as dLine}
-              <div
-                class="whitespace-pre-wrap break-all px-1.5 py-0.2 rounded-xs {dLine.startsWith('+') &&
-                !dLine.startsWith('+++')
-                  ? 'bg-success/15 text-success'
-                  : dLine.startsWith('-') && !dLine.startsWith('---')
-                    ? 'bg-danger/15 text-danger'
-                    : dLine.startsWith('@@')
-                      ? 'text-accent font-semibold'
-                      : 'text-fg-muted'}"
-              >
-                {dLine || " "}
-              </div>
-            {/each}
+          <div data-approval-preview class="rounded-lg border border-line bg-bg overflow-hidden">
+            <ScrollFadeBox
+              fadeTone="bg"
+              shadowHeightClass="h-5"
+              dataAttr="tool-scroll-box"
+              scrollClass="max-h-56 overflow-x-auto font-mono text-[11px]"
+              contentClass="p-1.5"
+            >
+              {#each extractedDiffLines as dLine}
+                <div
+                  class="whitespace-pre-wrap break-all px-1.5 py-0.2 rounded-xs {dLine.startsWith('+') &&
+                  !dLine.startsWith('+++')
+                    ? 'bg-success/15 text-success'
+                    : dLine.startsWith('-') && !dLine.startsWith('---')
+                      ? 'bg-danger/15 text-danger'
+                      : dLine.startsWith('@@')
+                        ? 'text-accent font-semibold'
+                        : 'text-fg-muted'}"
+                >
+                  {dLine || " "}
+                </div>
+              {/each}
+            </ScrollFadeBox>
           </div>
         {/if}
 
@@ -811,7 +839,7 @@
               type="button"
               onclick={() => handleApprovalDecision(false, false)}
               disabled={isSubmittingDecision}
-              class="rounded-lg border border-line bg-bg-inset px-2.5 py-1 text-xs font-medium text-fg-muted hover:bg-danger/15 hover:border-danger/50 hover:text-danger transition-colors cursor-pointer disabled:opacity-40"
+              class="rounded-lg border border-line bg-bg-elevated px-2.5 py-1 text-xs font-medium text-fg-muted hover:bg-danger/15 hover:border-danger/50 hover:text-danger transition-colors cursor-pointer disabled:opacity-40"
             >
               Reject
             </button>
@@ -844,8 +872,18 @@
     {/if}
 
     {#if execution.status === "executing" && execution.liveOutput}
-      <div class="mt-1.5 ml-4 max-h-40 overflow-auto rounded-lg border border-line bg-bg-inset p-2 font-mono text-[11px] text-fg-muted whitespace-pre-wrap break-all">
-        {execution.liveOutput}
+      <div class="mt-1.5 ml-4 rounded-lg border border-line bg-bg-inset overflow-hidden">
+        <ScrollFadeBox
+          fadeTone="inset"
+          shadowHeightClass="h-5"
+          dataAttr="tool-scroll-box"
+          autoStickToBottom={true}
+          watchKey={execution.liveOutput.length}
+          scrollClass="max-h-40 overflow-x-auto font-mono text-[11px] text-fg-muted whitespace-pre-wrap break-all"
+          contentClass="p-2"
+        >
+          {execution.liveOutput}
+        </ScrollFadeBox>
       </div>
     {/if}
 
@@ -879,42 +917,96 @@
     {#if isExpanded}
       <div
         transition:slide={{ duration: 200 }}
+        data-tool-expanded-panel
         class="mt-1.5 pl-4 text-[11px] leading-relaxed text-fg-muted opacity-90 border-l-2 border-line/50 ml-1.5 py-1 space-y-1.5"
       >
+        {#if execution.status === "completed" && execution.checkpointId}
+          <div class="flex items-center justify-between gap-2 pb-0.5">
+            <span class="text-[10px] text-fg-subtle">Workspace checkpoint</span>
+            {#if execution.reverted}
+              <span
+                class="shrink-0 rounded bg-bg-inset border border-line px-1.5 py-0.5 font-mono text-[10px] text-fg-subtle"
+              >
+                Reverted
+              </span>
+            {:else}
+              <button
+                type="button"
+                onclick={handleRevert}
+                disabled={isReverting}
+                title="Revert this workspace file change"
+                aria-label="Revert workspace change"
+                class="shrink-0 inline-flex items-center gap-1 rounded border border-danger/40 bg-danger/10 px-2 py-0.5 text-[10px] font-medium text-danger hover:border-danger/70 hover:bg-danger/20 transition-colors cursor-pointer disabled:opacity-40"
+              >
+                <RotateCcw size={10} />
+                <span>{isReverting ? "Reverting..." : "Revert change"}</span>
+              </button>
+            {/if}
+          </div>
+          {#if revertError}
+            <div class="text-[11px] text-danger">{revertError}</div>
+          {/if}
+        {/if}
         <div>
           <span class="font-semibold text-fg-subtle">Args:</span>
-          <pre
-            class="mt-1 max-h-28 overflow-x-auto whitespace-pre-wrap rounded bg-bg p-1.5 text-fg font-mono">{JSON.stringify(
-              execution.args,
-              null,
-              2,
-            )}</pre>
+          <div class="mt-1 rounded bg-bg overflow-hidden">
+            <ScrollFadeBox
+              fadeTone="bg"
+              shadowHeightClass="h-5"
+              dataAttr="tool-scroll-box"
+              scrollClass="max-h-28 overflow-x-auto"
+              contentClass="p-1.5"
+            >
+              <pre class="whitespace-pre-wrap text-fg font-mono">{JSON.stringify(
+                  execution.args,
+                  null,
+                  2,
+                )}</pre>
+            </ScrollFadeBox>
+          </div>
         </div>
         {#if cleanResultText}
           <div>
             <span class="font-semibold text-fg-subtle">Result:</span>
-            <pre
-              class="mt-1 max-h-40 overflow-x-auto whitespace-pre-wrap rounded bg-bg p-1.5 text-fg font-mono">{cleanResultText}</pre>
+            <div class="mt-1 rounded bg-bg overflow-hidden">
+              <ScrollFadeBox
+                fadeTone="bg"
+                shadowHeightClass="h-5"
+                dataAttr="tool-scroll-box"
+                scrollClass="max-h-40 overflow-x-auto"
+                contentClass="p-1.5"
+              >
+                <pre class="whitespace-pre-wrap text-fg font-mono">{cleanResultText}</pre>
+              </ScrollFadeBox>
+            </div>
           </div>
         {/if}
         {#if extractedDiffLines}
           <div>
             <span class="font-semibold text-fg-subtle">Diff Preview:</span>
-            <div class="mt-1 max-h-56 overflow-auto rounded bg-bg font-mono text-[11px] p-1.5 border border-line/60">
-              {#each extractedDiffLines as dLine}
-                <div
-                  class="whitespace-pre-wrap break-all px-1.5 py-0.2 rounded-xs {dLine.startsWith('+') &&
-                  !dLine.startsWith('+++')
-                    ? 'bg-success/15 text-success'
-                    : dLine.startsWith('-') && !dLine.startsWith('---')
-                      ? 'bg-danger/15 text-danger'
-                      : dLine.startsWith('@@')
-                        ? 'text-accent font-semibold'
-                        : 'text-fg-muted'}"
-                >
-                  {dLine || " "}
-                </div>
-              {/each}
+            <div class="mt-1 rounded bg-bg border border-line/60 overflow-hidden">
+              <ScrollFadeBox
+                fadeTone="bg"
+                shadowHeightClass="h-5"
+                dataAttr="tool-scroll-box"
+                scrollClass="max-h-56 overflow-x-auto font-mono text-[11px]"
+                contentClass="p-1.5"
+              >
+                {#each extractedDiffLines as dLine}
+                  <div
+                    class="whitespace-pre-wrap break-all px-1.5 py-0.2 rounded-xs {dLine.startsWith('+') &&
+                    !dLine.startsWith('+++')
+                      ? 'bg-success/15 text-success'
+                      : dLine.startsWith('-') && !dLine.startsWith('---')
+                        ? 'bg-danger/15 text-danger'
+                        : dLine.startsWith('@@')
+                          ? 'text-accent font-semibold'
+                          : 'text-fg-muted'}"
+                  >
+                    {dLine || " "}
+                  </div>
+                {/each}
+              </ScrollFadeBox>
             </div>
           </div>
         {/if}

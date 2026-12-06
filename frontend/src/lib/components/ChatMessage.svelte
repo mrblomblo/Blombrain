@@ -21,6 +21,7 @@
     groupMessageSegments,
     getCleanVisibleText,
   } from "../utils/segmentParser";
+  import { copyToClipboard } from "../utils/clipboard";
 
   interface Props {
     message: ChatMessageType;
@@ -101,6 +102,8 @@
   let isSaving = $state(false);
   let editError = $state<string | null>(null);
   let showStats = $state(false);
+  let statsCopied = $state(false);
+  let statsCopyTimer: ReturnType<typeof setTimeout> | null = null;
   let statsContainerEl: HTMLDivElement | undefined = $state();
 
   $effect(() => {
@@ -150,6 +153,54 @@
 
     return tps ? tps.toFixed(1) : null;
   });
+
+  let statsLines = $derived.by(() => {
+    const s = message.stats;
+    if (!s) return [];
+    const lines: string[] = [];
+    if (s.contextTokens !== undefined) {
+      lines.push(`Context: ${s.contextTokens.toLocaleString()} tok`);
+    }
+    if (s.promptTokens !== undefined) {
+      lines.push(`Input: ${s.promptTokens.toLocaleString()} tok`);
+    }
+    if (s.completionTokens !== undefined) {
+      lines.push(`Output: ${s.completionTokens.toLocaleString()} tok`);
+    }
+    if (s.totalTokens !== undefined) {
+      lines.push(`Total: ${s.totalTokens.toLocaleString()} tok`);
+    }
+    if (s.passes !== undefined) {
+      lines.push(`Passes: ${s.passes.toLocaleString()}`);
+    }
+    if (s.durationMs !== undefined) {
+      lines.push(`Time: ${(s.durationMs / 1000).toFixed(1)}s`);
+    }
+    if (tps) {
+      lines.push(`Speed: ${tps} tok/s`);
+    }
+    return lines;
+  });
+
+  $effect(() => {
+    return () => {
+      if (statsCopyTimer) clearTimeout(statsCopyTimer);
+    };
+  });
+
+  async function handleCopyStats(e: MouseEvent) {
+    e.stopPropagation();
+    showStats = true;
+    if (statsLines.length === 0) return;
+    const copied = await copyToClipboard(statsLines.join("\n"));
+    if (copied) {
+      statsCopied = true;
+      if (statsCopyTimer) clearTimeout(statsCopyTimer);
+      statsCopyTimer = setTimeout(() => {
+        statsCopied = false;
+      }, 1600);
+    }
+  }
 
   function startEdit() {
     editDraft =
@@ -329,8 +380,7 @@
         <MessageTimestamp timestamp={message.createdAt} />
 
         <!-- Inline stats icon for assistant messages -->
-        {#if message.stats}
-          {@const s = message.stats}
+        {#if message.stats && statsLines.length > 0}
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           <div
             bind:this={statsContainerEl}
@@ -340,37 +390,31 @@
           >
             <button
               type="button"
-              aria-label="Response stats"
+              data-stats-copy-btn
+              aria-label={statsCopied ? "Copied response stats" : "Copy response stats"}
               aria-expanded={showStats}
-              onclick={(e) => {
-                e.stopPropagation();
-                showStats = !showStats;
-              }}
-              class="flex items-center justify-center text-fg-subtle hover:text-fg-muted transition-colors cursor-pointer"
+              title={statsCopied ? "Copied stats to clipboard" : "Click to copy response stats"}
+              onclick={handleCopyStats}
+              class="flex items-center justify-center transition-colors cursor-pointer {statsCopied
+                ? 'text-success'
+                : 'text-fg-subtle hover:text-fg-muted'}"
             >
-              <Info size={12} />
+              {#if statsCopied}
+                <Check size={12} />
+              {:else}
+                <Info size={12} />
+              {/if}
             </button>
             <!-- Stats tooltip -->
             {#if showStats}
               <div
                 transition:fly={{ y: 6, duration: 150 }}
+                data-stats-tooltip
                 class="absolute bottom-full right-0 mb-1.5 z-20 flex flex-col gap-1 whitespace-nowrap rounded-lg border border-line bg-bg-elevated px-3 py-2 shadow-lg text-[11px] font-mono text-fg-muted"
               >
-                {#if s.promptTokens !== undefined}
-                  <span>Input: {s.promptTokens.toLocaleString()} tok</span>
-                {/if}
-                {#if s.completionTokens !== undefined}
-                  <span>Output: {s.completionTokens.toLocaleString()} tok</span>
-                {/if}
-                {#if s.totalTokens !== undefined}
-                  <span>Total: {s.totalTokens.toLocaleString()} tok</span>
-                {/if}
-                {#if s.durationMs !== undefined}
-                  <span>Time: {(s.durationMs / 1000).toFixed(1)}s</span>
-                {/if}
-                {#if tps}
-                  <span>Speed: {tps} tok/s</span>
-                {/if}
+                {#each statsLines as line}
+                  <span>{line}</span>
+                {/each}
               </div>
             {/if}
           </div>

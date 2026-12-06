@@ -2,6 +2,8 @@
   import { ChevronRight, Brain, Toolbox } from "@lucide/svelte";
   import { slide } from "svelte/transition";
   import Markdown from "./Markdown.svelte";
+  import LiveThinkingLine from "./LiveThinkingLine.svelte";
+  import ScrollFadeBox from "./ui/ScrollFadeBox.svelte";
   import { extractLiveThinkingPreview } from "../utils/segmentParser";
 
   interface Props {
@@ -232,13 +234,7 @@
         </span>
         {#if liveThinkingPreview}
           <span class="text-fg-subtle/60 shrink-0">·</span>
-          <span
-            data-live-thinking-preview
-            class="flex min-w-0 flex-1 justify-end overflow-hidden text-[11px] font-normal text-fg-subtle"
-            title={liveThinkingPreview}
-          >
-            <span class="mr-auto whitespace-nowrap">{liveThinkingPreview}</span>
-          </span>
+          <LiveThinkingLine content={displayThinkingContent} />
         {/if}
       </div>
     </button>
@@ -263,78 +259,85 @@
     {/if}
 
     {#if isOpen}
-      <div
-        transition:slide={{ duration: 200 }}
-        class="mt-1.5 pl-4 text-[11px] leading-relaxed text-fg-muted opacity-90 border-l-2 border-line/50 ml-1.5 py-1"
-      >
-        {#if status === "routing" || isRouter}
-          {#if parsedRouterInfo}
-            {#if parsedRouterInfo.fallback}
-              <div class="mb-1.5 rounded border border-warning/30 bg-warning/10 px-2 py-1 text-[10px] text-warning">
-                Router pre-pass fell back to all enabled tools and skills.
-              </div>
-            {/if}
-            {#if parsedRouterInfo.text}
-              <Markdown
-                content={parsedRouterInfo.text}
-                streaming={status === "routing"}
-                class="text-[11px]"
-              />
-            {/if}
-            {#if parsedRouterInfo.tools.length > 0 || parsedRouterInfo.skills.length > 0}
-              <div class="mt-2 flex flex-col gap-1.5">
-                {#if parsedRouterInfo.tools.length > 0}
-                  <div class="flex items-center gap-2">
-                    <span
-                      class="text-[10px] text-fg-muted font-medium uppercase tracking-wider"
-                      >Tools:</span
-                    >
-                    <div class="flex flex-wrap gap-1">
-                      {#each parsedRouterInfo.tools as tool}
-                        <span
-                          class="inline-flex items-center rounded bg-accent/10 px-1.5 py-0.5 text-[10px] font-medium text-accent border border-accent/20"
-                        >
-                          {formatToolName(tool)}
-                        </span>
-                      {/each}
+      <div transition:slide={{ duration: 200 }}>
+        <ScrollFadeBox
+          fadeTone="elevated"
+          dataAttr="thinking-body"
+          autoStickToBottom={isActivelyThinking || status === "routing"}
+          watchKey={displayThinkingContent.length + (routerOutput?.length ?? 0)}
+          wrapperClass="mt-1.5 ml-1.5 border-l-2 border-line/50"
+          scrollClass="max-h-60 pl-4 pr-2 text-[11px] leading-relaxed text-fg-muted"
+          contentClass="py-1"
+        >
+          {#if status === "routing" || isRouter}
+            {#if parsedRouterInfo}
+              {#if parsedRouterInfo.fallback}
+                <div class="mb-1.5 rounded border border-warning/30 bg-warning/10 px-2 py-1 text-[10px] text-warning">
+                  Router pre-pass fell back to all enabled tools and skills.
+                </div>
+              {/if}
+              {#if parsedRouterInfo.text}
+                <Markdown
+                  content={parsedRouterInfo.text}
+                  streaming={status === "routing"}
+                  class="text-[11px]"
+                />
+              {/if}
+              {#if parsedRouterInfo.tools.length > 0 || parsedRouterInfo.skills.length > 0}
+                <div class="mt-2 flex flex-col gap-1.5">
+                  {#if parsedRouterInfo.tools.length > 0}
+                    <div class="flex items-center gap-2">
+                      <span
+                        class="text-[10px] text-fg-muted font-medium uppercase tracking-wider"
+                        >Tools:</span
+                      >
+                      <div class="flex flex-wrap gap-1">
+                        {#each parsedRouterInfo.tools as tool}
+                          <span
+                            class="inline-flex items-center rounded bg-accent/10 px-1.5 py-0.5 text-[10px] font-medium text-accent border border-accent/20"
+                          >
+                            {formatToolName(tool)}
+                          </span>
+                        {/each}
+                      </div>
                     </div>
-                  </div>
-                {/if}
-                {#if parsedRouterInfo.skills.length > 0}
-                  <div class="flex items-center gap-2">
-                    <span
-                      class="text-[10px] text-fg-muted font-medium uppercase tracking-wider"
-                      >Skills:</span
-                    >
-                    <div class="flex flex-wrap gap-1">
-                      {#each parsedRouterInfo.skills as skill}
-                        <span
-                          class="inline-flex items-center rounded bg-important/10 px-1.5 py-0.5 text-[10px] font-medium text-important border border-important/20"
-                        >
-                          {skill}
-                        </span>
-                      {/each}
+                  {/if}
+                  {#if parsedRouterInfo.skills.length > 0}
+                    <div class="flex items-center gap-2">
+                      <span
+                        class="text-[10px] text-fg-muted font-medium uppercase tracking-wider"
+                        >Skills:</span
+                      >
+                      <div class="flex flex-wrap gap-1">
+                        {#each parsedRouterInfo.skills as skill}
+                          <span
+                            class="inline-flex items-center rounded bg-important/10 px-1.5 py-0.5 text-[10px] font-medium text-important border border-important/20"
+                          >
+                            {skill}
+                          </span>
+                        {/each}
+                      </div>
                     </div>
-                  </div>
-                {/if}
-              </div>
-            {:else if parsedRouterInfo.hasValidJson || status !== "routing"}
-              <div class="mt-1 italic text-fg-subtle text-[10px]">
-                No tools or skills selected.
+                  {/if}
+                </div>
+              {:else if parsedRouterInfo.hasValidJson || status !== "routing"}
+                <div class="mt-1 italic text-fg-subtle text-[10px]">
+                  No tools or skills selected.
+                </div>
+              {/if}
+            {:else}
+              <div class="italic text-fg-subtle">
+                Evaluating tools and skills catalog...
               </div>
             {/if}
           {:else}
-            <div class="italic text-fg-subtle">
-              Evaluating tools and skills catalog...
-            </div>
+            <Markdown
+              content={displayThinkingContent ?? ""}
+              streaming={streaming && !thinkingDone}
+              class="text-[11px]"
+            />
           {/if}
-        {:else}
-          <Markdown
-            content={displayThinkingContent ?? ""}
-            streaming={streaming && !thinkingDone}
-            class="text-[11px]"
-          />
-        {/if}
+        </ScrollFadeBox>
       </div>
     {/if}
   </div>

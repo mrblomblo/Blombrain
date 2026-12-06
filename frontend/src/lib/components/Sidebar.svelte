@@ -8,7 +8,6 @@
     Settings,
     X,
     ChevronUp,
-    ChevronDown,
     ChevronRight,
     Plus,
     MoreHorizontal,
@@ -18,6 +17,7 @@
     Archive,
     Download,
     Folder,
+    FolderOpen,
     CheckSquare,
     Check,
     Play,
@@ -372,10 +372,17 @@
   }
 
   async function handleToggleFolderExpand(folder: FolderInfo) {
+    const nextExpanded = !folder.isExpanded;
+    const prevFolders = queryClient.getQueryData<FolderInfo[]>(["folders"]);
+    queryClient.setQueryData<FolderInfo[]>(["folders"], (old) =>
+      old ? old.map((f) => (f.id === folder.id ? { ...f, isExpanded: nextExpanded } : f)) : old,
+    );
     try {
-      await updateFolder(folder.id, { isExpanded: !folder.isExpanded });
-      await queryClient.invalidateQueries({ queryKey: ["folders"] });
+      await updateFolder(folder.id, { isExpanded: nextExpanded });
     } catch (err) {
+      if (prevFolders) {
+        queryClient.setQueryData(["folders"], prevFolders);
+      }
       sidebarError = `Failed to toggle folder: ${(err as Error).message || "Unknown error"}`;
     }
   }
@@ -1061,11 +1068,10 @@
               onclick={() => (foldersSectionOpen = !foldersSectionOpen)}
               class="flex items-center gap-1 text-[11px] font-semibold tracking-wider text-fg-subtle uppercase hover:text-fg transition-colors cursor-pointer"
             >
-              {#if foldersSectionOpen}
-                <ChevronDown size={11} />
-              {:else}
-                <ChevronRight size={11} />
-              {/if}
+              <ChevronRight
+                size={11}
+                class="shrink-0 transition-transform duration-200 {foldersSectionOpen ? 'rotate-90' : ''}"
+              />
               <span>Folders</span>
               {#if folders.length > 0}
                 <span class="ml-0.5 font-mono text-[10px] font-normal">
@@ -1086,13 +1092,18 @@
           </div>
 
           {#if foldersSectionOpen && folders.length > 0}
-            <ul class="flex flex-col gap-0.5">
+            <ul
+              transition:slide={{ duration: 200 }}
+              class="flex flex-col gap-0.5"
+            >
               {#each folders as folder (folder.id)}
                 {@const folderConvs = folderConversationsMap.get(folder.id) ?? []}
                 {@const isFolderViewActive =
                   chatStore.activeConversationId === null &&
                   chatStore.activeFolderId === folder.id}
                 {@const isDropHover = dragOverTarget === folder.id}
+                {@const isFolderExpanded =
+                  folder.isExpanded || searchQuery.trim().length > 0}
                 <li
                   class="list-none"
                   ondragover={(e) => handleFolderDragOver(e, folder.id)}
@@ -1108,18 +1119,30 @@
                   >
                     <button
                       type="button"
+                      data-folder-toggle={folder.id}
                       onclick={(e) => {
                         e.stopPropagation();
                         handleToggleFolderExpand(folder);
                       }}
+                      aria-expanded={isFolderExpanded}
                       aria-label={folder.isExpanded ? `Collapse ${folder.name}` : `Expand ${folder.name}`}
-                      class="flex h-5 w-5 shrink-0 items-center justify-center rounded text-fg-subtle hover:text-fg cursor-pointer"
+                      title={folder.isExpanded ? `Collapse ${folder.name}` : `Expand ${folder.name}`}
+                      class="flex h-5 w-5 shrink-0 items-center justify-center rounded text-accent/85 hover:text-accent hover:bg-bg-hover/60 transition-colors cursor-pointer"
                     >
-                      {#if folder.isExpanded}
-                        <ChevronDown size={12} />
-                      {:else}
-                        <ChevronRight size={12} />
-                      {/if}
+                      <span class="relative flex h-3.5 w-3.5 items-center justify-center">
+                        <Folder
+                          size={14}
+                          class="absolute inset-0 m-auto transition-all duration-200 {isFolderExpanded
+                            ? 'opacity-0 scale-75 -rotate-6'
+                            : 'opacity-100 scale-100 rotate-0'}"
+                        />
+                        <FolderOpen
+                          size={14}
+                          class="absolute inset-0 m-auto transition-all duration-200 {isFolderExpanded
+                            ? 'opacity-100 scale-100 rotate-0'
+                            : 'opacity-0 scale-75 rotate-6'}"
+                        />
+                      </span>
                     </button>
                     <button
                       type="button"
@@ -1134,7 +1157,6 @@
                         : folder.name}
                       class="flex min-w-0 flex-1 items-center gap-1.5 text-left cursor-pointer disabled:pointer-events-none disabled:opacity-50"
                     >
-                      <Folder size={13} class="shrink-0 text-accent/85" />
                       <span class="truncate">{folder.name}</span>
                       {#if folder.workspacePath}
                         <span
@@ -1195,7 +1217,11 @@
                   </div>
 
                   {#if folder.isExpanded || searchQuery.trim().length > 0}
-                    <div class="ml-3.5 mt-0.5 border-l border-line/50 pl-1.5">
+                    <div
+                      transition:slide={{ duration: 200 }}
+                      data-folder-children={folder.id}
+                      class="ml-3.5 mt-0.5 border-l border-line/50 pl-1.5 overflow-hidden"
+                    >
                       {#if folderConvs.length === 0}
                         <p class="px-2 py-1 text-[11px] text-fg-subtle/75 select-none">
                           {searchQuery.trim() ? "No matching chats" : "No chats"}
@@ -1233,11 +1259,10 @@
             onclick={() => (chatsSectionOpen = !chatsSectionOpen)}
             class="flex items-center gap-1 text-[11px] font-semibold tracking-wider text-fg-subtle uppercase hover:text-fg transition-colors cursor-pointer truncate"
           >
-            {#if chatsSectionOpen}
-              <ChevronDown size={11} />
-            {:else}
-              <ChevronRight size={11} />
-            {/if}
+            <ChevronRight
+              size={11}
+              class="shrink-0 transition-transform duration-200 {chatsSectionOpen ? 'rotate-90' : ''}"
+            />
             <span class="truncate">
               {showArchived ? "Archived Chats" : "Chats"}
             </span>
@@ -1250,6 +1275,7 @@
         </div>
 
         {#if chatsSectionOpen}
+          <div transition:slide={{ duration: 200 }}>
           {#if convsQuery.isLoading}
             <p class="px-2 text-xs text-fg-muted">Loading…</p>
           {:else if convsQuery.isError}
@@ -1284,6 +1310,7 @@
               </button>
             {/if}
           {/if}
+          </div>
         {/if}
       </div>
     </div>

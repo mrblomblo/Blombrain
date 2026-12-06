@@ -5,6 +5,7 @@ import {
   removeConversationSandboxTmpDir,
 } from "../services/sandbox/index.js";
 import { deleteCommandRulesByScope } from "../services/commandAllowlist.js";
+import { detectMediaFileInfo, streamFileWithRange } from "../utils/mediaTypes.js";
 import db, { DATA_DIR } from "../db.js";
 import { backendRegistry } from "../registry.js";
 import { getAdapter } from "../adapters/index.js";
@@ -924,11 +925,12 @@ export async function conversationsRoutes(app: FastifyInstance) {
       if (!stat.isFile()) {
         return reply.code(404).send({ error: { message: `'${target.relPath}' is not a regular file.` } });
       }
-      if (stat.size > 15 * 1024 * 1024) {
+      if (stat.size > 200 * 1024 * 1024) {
         return reply.code(413).send({ error: { message: "Asset too large." } });
       }
 
       const ext = path.extname(target.realPath).toLowerCase();
+      const media = detectMediaFileInfo(target.realPath);
       const mimeMap: Record<string, string> = {
         ".html": "text/html; charset=utf-8",
         ".htm": "text/html; charset=utf-8",
@@ -938,24 +940,14 @@ export async function conversationsRoutes(app: FastifyInstance) {
         ".cjs": "application/javascript; charset=utf-8",
         ".json": "application/json; charset=utf-8",
         ".svg": "image/svg+xml",
-        ".png": "image/png",
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".gif": "image/gif",
-        ".webp": "image/webp",
-        ".ico": "image/x-icon",
         ".woff2": "font/woff2",
         ".woff": "font/woff",
         ".ttf": "font/ttf",
         ".otf": "font/otf",
         ".txt": "text/plain; charset=utf-8",
       };
-      const contentType = mimeMap[ext] || "application/octet-stream";
-      const buf = fs.readFileSync(target.realPath);
-      return reply
-        .header("Content-Type", contentType)
-        .header("Cache-Control", "no-store")
-        .send(buf);
+      const contentType = media?.mimeType || mimeMap[ext] || "application/octet-stream";
+      return streamFileWithRange(req, reply, target.realPath, contentType, target.relPath);
     } catch (err: any) {
       const msg = err?.message || String(err);
       const code = msg.includes("does not exist") ? 404 : msg.includes("Access denied") ? 403 : 400;
@@ -1038,6 +1030,39 @@ export async function conversationsRoutes(app: FastifyInstance) {
           language: inferLanguageFromPath(target.relPath),
           truncated,
         };
+      } catch (err: any) {
+        const msg = err?.message || String(err);
+        const code = msg.includes("does not exist") ? 404 : msg.includes("Access denied") ? 403 : 400;
+        return reply.code(code).send({ error: { message: msg } });
+      }
+    }
+  );
+
+  /** GET /api/workspace/raw?root=...&path=... -- stream raw media file from a workspace directory (used for unsaved chats). */
+  app.get<{ Querystring: { root?: string; path?: string } }>(
+    "/api/workspace/raw",
+    async (req, reply) => {
+      const rawRoot = typeof req.query.root === "string" ? req.query.root.trim() : "";
+      const reqPath = typeof req.query.path === "string" ? req.query.path.trim() : "";
+      if (!rawRoot || !reqPath) {
+        return reply.code(400).send({ error: { message: "Query parameters 'root' and 'path' are required." } });
+      }
+      const check = validateWorkspaceDirectory(rawRoot);
+      if (!check.ok) {
+        return reply.code(400).send({ error: { message: check.error } });
+      }
+      try {
+        const target = resolveWorkspacePath(check.realPath, reqPath);
+        const stat = fs.statSync(target.realPath);
+        if (!stat.isFile()) {
+          return reply.code(404).send({ error: { message: `'${target.relPath}' is not a regular file.` } });
+        }
+        if (stat.size > 200 * 1024 * 1024) {
+          return reply.code(413).send({ error: { message: "Asset too large." } });
+        }
+        const media = detectMediaFileInfo(target.realPath);
+        const contentType = media?.mimeType || "application/octet-stream";
+        return streamFileWithRange(req, reply, target.realPath, contentType, target.relPath);
       } catch (err: any) {
         const msg = err?.message || String(err);
         const code = msg.includes("does not exist") ? 404 : msg.includes("Access denied") ? 403 : 400;

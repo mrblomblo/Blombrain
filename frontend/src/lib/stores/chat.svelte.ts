@@ -1972,9 +1972,26 @@ class ChatStore {
       onContextTrimmed: (evt) => {
         const msg = this.messages.find((m) => m.id === currentAsstId);
         if (!msg) return;
+        const trimMsg =
+          evt.droppedMessageCount > 0
+            ? `Trimmed ${evt.droppedMessageCount} older message(s) (${evt.behavior}) to fit context window.`
+            : `Compacted oversized context content to fit context window.`;
         const notice = `<context_notice>${JSON.stringify({
           kind: "trimmed",
-          message: `Trimmed ${evt.droppedMessageCount} older message(s) (${evt.behavior}) to fit context window.`,
+          message: trimMsg,
+        })}</context_notice>\n\n`;
+        if (!rawBuffer.includes(notice)) {
+          rawBuffer = notice + rawBuffer;
+          msg.content = rawBuffer;
+        }
+      },
+      onContextCompacted: (evt) => {
+        const msg = this.messages.find((m) => m.id === currentAsstId);
+        if (!msg) return;
+        const fmtK = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+        const notice = `<context_notice>${JSON.stringify({
+          kind: "compacted",
+          message: `Compacted earlier context (~${fmtK(evt.estimatedTokensBefore)} -> ~${fmtK(evt.estimatedTokensAfter)} tokens) to stay within context window.`,
         })}</context_notice>\n\n`;
         if (!rawBuffer.includes(notice)) {
           rawBuffer = notice + rawBuffer;
@@ -2279,9 +2296,26 @@ class ChatStore {
       onContextTrimmed: (evt) => {
         const msg = this.messages.find((m) => m.id === asstMsg.id);
         if (!msg) return;
+        const trimMsg =
+          evt.droppedMessageCount > 0
+            ? `Trimmed ${evt.droppedMessageCount} older message(s) (${evt.behavior}) to fit context window.`
+            : `Compacted oversized context content to fit context window.`;
         const notice = `<context_notice>${JSON.stringify({
           kind: "trimmed",
-          message: `Trimmed ${evt.droppedMessageCount} older message(s) (${evt.behavior}) to fit context window.`,
+          message: trimMsg,
+        })}</context_notice>\n\n`;
+        if (!rawBuffer.includes(notice)) {
+          rawBuffer = notice + rawBuffer;
+          msg.content = rawBuffer;
+        }
+      },
+      onContextCompacted: (evt) => {
+        const msg = this.messages.find((m) => m.id === asstMsg.id);
+        if (!msg) return;
+        const fmtK = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+        const notice = `<context_notice>${JSON.stringify({
+          kind: "compacted",
+          message: `Compacted earlier context (~${fmtK(evt.estimatedTokensBefore)} -> ~${fmtK(evt.estimatedTokensAfter)} tokens) to stay within context window.`,
         })}</context_notice>\n\n`;
         if (!rawBuffer.includes(notice)) {
           rawBuffer = notice + rawBuffer;

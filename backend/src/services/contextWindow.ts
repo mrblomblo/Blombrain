@@ -40,6 +40,8 @@ export interface ApplyContextOverflowPolicyOptions {
   safetyReserve?: number | null;
   behavior?: CtxOverflowBehavior | null;
   forcedToolNames?: string[];
+  /** When true, head+tail truncates oversized protected messages instead of returning impossible_fit. */
+  allowHardTruncate?: boolean;
 }
 
 /**
@@ -189,7 +191,9 @@ export function partitionMessageGroups(messages: any[]): MessageGroup[] {
     }
 
     // 3. Tool round lookahead grouping
-    // If assistant message with tool_calls (or tool role message), consume assistant + tools + continuations
+    // Keep each individual (assistant tool_calls + matching tool results + ephemeral media + optional
+    // non-tool assistant continuation) as its OWN atomic tool_round group so multi-round agentic turns
+    // can compact/drop earlier rounds cleanly instead of locking the entire turn into one giant group.
     if (
       current.role === "assistant" &&
       Array.isArray(current.tool_calls) &&
@@ -198,8 +202,21 @@ export function partitionMessageGroups(messages: any[]): MessageGroup[] {
       const roundMsgs: any[] = [current];
       i++;
 
-      // Consume all subsequent tool results AND assistant continuations until the next user message
-      while (i < messages.length && messages[i].role !== "user") {
+      // Consume all tool results and immediately following ephemeral media messages for THIS round
+      while (
+        i < messages.length &&
+        (messages[i].role === "tool" || Boolean(messages[i]._ephemeralToolMedia))
+      ) {
+        roundMsgs.push(messages[i]);
+        i++;
+      }
+
+      // If immediately followed by a plain assistant continuation (no tool_calls), include it in this round
+      if (
+        i < messages.length &&
+        messages[i].role === "assistant" &&
+        (!Array.isArray(messages[i].tool_calls) || messages[i].tool_calls.length === 0)
+      ) {
         roundMsgs.push(messages[i]);
         i++;
       }
@@ -293,31 +310,174 @@ export function pruneToolDefinitionsToFit(
   };
 }
 
+export interface CompactStaleToolOutputsResult {
+  messages: any[];
+  compactedCount: number;
+  savedTokens: number;
+}
+
+/**
+ * Layer 1 compaction: replaces bulky tool outputs and raw base64 workspace media from
+ * older tool rounds with crisp 1-line stubs while leaving the most recent rounds intact.
+ */
+export function compactStaleToolOutputs(
+  messages: any[],
+  opts?: { keepRecentToolRounds?: number; maxStubTriggerChars?: number }
+): CompactStaleToolOutputsResult {
+  const keepRecent = Math.max(0, opts?.keepRecentToolRounds ?? 3);
+  const triggerChars = Math.max(200, opts?.maxStubTriggerChars ?? 1200);
+
+  // Identify indices of assistant messages with tool_calls (each marks a round)
+  const roundStartIndices: number[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (m?.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+      roundStartIndices.push(i);
+    }
+  }
+
+  if (roundStartIndices.length <= keepRecent) {
+    return { messages, compactedCount: 0, savedTokens: 0 };
+  }
+
+  const protectedStartIdx =
+    keepRecent > 0
+      ? roundStartIndices[roundStartIndices.length - keepRecent]
+      : messages.length;
+
+  let compactedCount = 0;
+  let savedTokens = 0;
+
+  const nextMessages = messages.map((msg, idx) => {
+    if (idx >= protectedStartIdx) return msg;
+
+    if (msg?._ephemeralToolMedia && Array.isArray(msg.content)) {
+      const paths: string[] = Array.isArray(msg._ephemeralToolMediaPaths)
+        ? msg._ephemeralToolMediaPaths
+        : [];
+      const placeholder = `[Previously inspected workspace media omitted to save context${paths.length > 0 ? `: ${paths.join(", ")}` : ""}]`;
+      const before = estimateTokens(msg.content);
+      const after = estimateTokens(placeholder);
+      if (after < before) {
+        compactedCount++;
+        savedTokens += before - after;
+        return {
+          ...msg,
+          content: placeholder,
+          _ephemeralToolMediaCompacted: true,
+        };
+      }
+      return msg;
+    }
+
+    if (msg?.role === "tool" && typeof msg.content === "string" && msg.content.length > triggerChars) {
+      const lineCount = msg.content.split(/\r?\n/).length;
+      const head = msg.content.slice(0, 240).trimEnd();
+      const toolLabel = typeof msg.name === "string" && msg.name ? msg.name : "tool";
+      const stub = `${head}\n... [Earlier ${toolLabel} output compacted: ${lineCount} lines / ${msg.content.length} chars omitted to save context]`;
+      const before = estimateTokens(msg.content);
+      const after = estimateTokens(stub);
+      if (after < before) {
+        compactedCount++;
+        savedTokens += before - after;
+        return { ...msg, content: stub };
+      }
+    }
+
+    return msg;
+  });
+
+  return { messages: nextMessages, compactedCount, savedTokens };
+}
+
+function truncateTextHeadTail(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const notice = `\n\n[... ${text.length - maxChars} chars truncated to fit context window ...]\n\n`;
+  const budget = Math.max(120, maxChars - notice.length);
+  const headLen = Math.ceil(budget * 0.6);
+  const tailLen = Math.max(0, budget - headLen);
+  return `${text.slice(0, headLen)}${notice}${tailLen > 0 ? text.slice(text.length - tailLen) : ""}`;
+}
+
+function hardTruncateMessagesToFit(messages: any[], promptBudget: number): any[] {
+  let result = messages.map((m) => ({ ...m }));
+  let currentTokens = estimateMessagesTokens(result);
+  if (currentTokens <= promptBudget) return result;
+
+  // First shrink bulky non-system messages proportionally (starting from largest)
+  const shrinkIndices = (indices: number[]) => {
+    for (let pass = 0; pass < 4 && currentTokens > promptBudget; pass++) {
+      // Sort descending by token size so the biggest culprit shrinks first
+      const ranked = indices
+        .map((idx) => ({ idx, tokens: estimateTokens(result[idx].content) }))
+        .filter((x) => x.tokens > 80)
+        .sort((a, b) => b.tokens - a.tokens);
+      if (ranked.length === 0) break;
+
+      for (const item of ranked) {
+        if (currentTokens <= promptBudget) break;
+        const msg = result[item.idx];
+        const excess = currentTokens - promptBudget;
+        const targetTokens = Math.max(64, item.tokens - excess - 32);
+        const targetChars = Math.max(200, targetTokens * 3);
+
+        if (typeof msg.content === "string" && msg.content.length > targetChars) {
+          msg.content = truncateTextHeadTail(msg.content, targetChars);
+          currentTokens = estimateMessagesTokens(result);
+        } else if (Array.isArray(msg.content)) {
+          msg.content = msg.content.map((part: any) => {
+            if (part?.type === "text" && typeof part.text === "string" && part.text.length > targetChars) {
+              return { ...part, text: truncateTextHeadTail(part.text, targetChars) };
+            }
+            return part;
+          });
+          currentTokens = estimateMessagesTokens(result);
+        }
+      }
+    }
+  };
+
+  const nonSystemIndices = result
+    .map((m, idx) => (m.role !== "system" ? idx : -1))
+    .filter((idx) => idx !== -1);
+  shrinkIndices(nonSystemIndices);
+
+  if (currentTokens > promptBudget) {
+    const systemIndices = result
+      .map((m, idx) => (m.role === "system" ? idx : -1))
+      .filter((idx) => idx !== -1);
+    shrinkIndices(systemIndices);
+  }
+
+  return result;
+}
+
 /**
  * Main context overflow policy function.
- * Evaluates budget and applies truncate_middle, rolling, or stop behavior.
+ * Evaluates budget and applies stale tool compaction, truncate_middle, rolling, or stop behavior.
  */
 export function applyContextOverflowPolicy(
   opts: ApplyContextOverflowPolicyOptions
 ): ContextTrimResult {
   const {
-    messages,
+    messages: rawMessages,
     toolDefinitions = [],
     contextLimit,
     completionReserve: rawCompletionReserve,
     safetyReserve: rawSafetyReserve,
     behavior = "truncate_middle",
     forcedToolNames = [],
+    allowHardTruncate = false,
   } = opts;
 
   const effectiveBehavior: CtxOverflowBehavior = behavior || "truncate_middle";
 
   // If no context limit is set or invalid, proceed without trimming
   if (!contextLimit || contextLimit <= 0) {
-    const messagesTokens = estimateMessagesTokens(messages);
+    const messagesTokens = estimateMessagesTokens(rawMessages);
     const toolSchemasTokens = estimateToolDefinitionsTokens(toolDefinitions);
     return {
-      messages,
+      messages: rawMessages,
       trimmed: false,
       action: "proceed",
       breakdown: {
@@ -339,25 +499,25 @@ export function applyContextOverflowPolicy(
   const safetyReserve =
     rawSafetyReserve ?? Math.max(256, Math.ceil(contextLimit * 0.10));
 
-  const promptBudget = contextLimit - completionReserve - safetyReserve;
+  const promptBudget = Math.max(256, contextLimit - completionReserve - safetyReserve);
 
-  const messagesTokens = estimateMessagesTokens(messages);
+  const initialMessagesTokens = estimateMessagesTokens(rawMessages);
   const toolSchemasTokens = estimateToolDefinitionsTokens(toolDefinitions);
-  const totalTokens = messagesTokens + toolSchemasTokens;
+  const initialTotalTokens = initialMessagesTokens + toolSchemasTokens;
 
   const initialBreakdown: TokenEstimateBreakdown = {
-    messagesTokens,
+    messagesTokens: initialMessagesTokens,
     toolSchemasTokens,
     systemTokens: 0,
-    totalTokens,
+    totalTokens: initialTotalTokens,
     promptBudget,
     contextLimit,
   };
 
   // If already fits within promptBudget, proceed directly
-  if (totalTokens <= promptBudget) {
+  if (initialTotalTokens <= promptBudget) {
     return {
-      messages,
+      messages: rawMessages,
       trimmed: false,
       action: "proceed",
       breakdown: initialBreakdown,
@@ -371,13 +531,36 @@ export function applyContextOverflowPolicy(
   // If behavior is stop, reject immediately (no pruning, user asked to stop)
   if (effectiveBehavior === "stop") {
     return {
-      messages,
+      messages: rawMessages,
       trimmed: false,
       action: "stop",
       breakdown: initialBreakdown,
       droppedMessageCount: 0,
       droppedGroupCount: 0,
-      reason: `Context overflow: total estimated tokens (${totalTokens}) exceeds prompt budget (${promptBudget}).`,
+      reason: `Context overflow: total estimated tokens (${initialTotalTokens}) exceeds prompt budget (${promptBudget}).`,
+      toolDefinitions,
+      prunedToolCount: 0,
+    };
+  }
+
+  // Layer 1: Compact bulky older tool outputs and stale workspace media first before dropping turns
+  const staleCompact = compactStaleToolOutputs(rawMessages);
+  const messages = staleCompact.messages;
+  const messagesTokens = estimateMessagesTokens(messages);
+  const totalTokens = messagesTokens + toolSchemasTokens;
+
+  if (totalTokens <= promptBudget) {
+    return {
+      messages,
+      trimmed: staleCompact.compactedCount > 0,
+      action: "proceed",
+      breakdown: {
+        ...initialBreakdown,
+        messagesTokens,
+        totalTokens,
+      },
+      droppedMessageCount: 0,
+      droppedGroupCount: 0,
       toolDefinitions,
       prunedToolCount: 0,
     };
@@ -415,18 +598,47 @@ export function applyContextOverflowPolicy(
 
   const protectedTokens = protectedMessagesTokens + effectiveToolSchemasTokens;
 
-  // Only fail with impossible_fit if system prompt + current query alone
-  // (after pruning every tool/skill schema we're allowed to drop) still
-  // exceed the prompt budget.
+  // If system prompt + latest turn alone exceed promptBudget:
+  // When allowHardTruncate is enabled, shrink oversized protected messages instead of soft-blocking.
   if (protectedTokens > promptBudget) {
+    if (!allowHardTruncate) {
+      return {
+        messages,
+        trimmed: false,
+        action: "impossible_fit",
+        breakdown: initialBreakdown,
+        droppedMessageCount: 0,
+        droppedGroupCount: 0,
+        reason: `Required system prompt, tools, and current query (${protectedTokens} tokens) exceed prompt budget (${promptBudget}).`,
+        toolDefinitions: effectiveToolDefinitions,
+        prunedToolCount,
+      };
+    }
+
+    const protectedOnly = groups.filter((g) => g.protected);
+    const droppedGroups = groups.length - protectedOnly.length;
+    const droppedMsgs = groups
+      .filter((g) => !g.protected)
+      .reduce((acc, g) => acc + g.messages.length, 0);
+    const hardTrimmed = hardTruncateMessagesToFit(
+      protectedOnly.flatMap((g) => g.messages),
+      Math.max(256, promptBudget - effectiveToolSchemasTokens)
+    );
+    const finalMessagesTokens = estimateMessagesTokens(hardTrimmed);
     return {
-      messages,
-      trimmed: false,
-      action: "impossible_fit",
-      breakdown: initialBreakdown,
-      droppedMessageCount: 0,
-      droppedGroupCount: 0,
-      reason: `Required system prompt, tools, and current query (${protectedTokens} tokens) exceed prompt budget (${promptBudget}).`,
+      messages: hardTrimmed,
+      trimmed: true,
+      action: "proceed",
+      breakdown: {
+        messagesTokens: finalMessagesTokens,
+        toolSchemasTokens: effectiveToolSchemasTokens,
+        systemTokens,
+        totalTokens: finalMessagesTokens + effectiveToolSchemasTokens,
+        promptBudget,
+        contextLimit,
+      },
+      droppedMessageCount: droppedMsgs,
+      droppedGroupCount: droppedGroups,
       toolDefinitions: effectiveToolDefinitions,
       prunedToolCount,
     };

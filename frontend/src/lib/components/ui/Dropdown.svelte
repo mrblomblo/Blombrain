@@ -49,6 +49,58 @@
   }: Props = $props();
 
   let highlightedIndex = $state(-1);
+  let triggerEl = $state<HTMLButtonElement | null>(null);
+  let menuEl = $state<HTMLDivElement | null>(null);
+  let listEl = $state<HTMLDivElement | null>(null);
+  let menuStyle = $state("top:-9999px;left:-9999px;");
+  let listMaxHeight = $state("calc(100vh - 16px)");
+  let menuPlacement = $state<"bottom" | "top">("bottom");
+
+  const GAP = 4;
+  const VIEWPORT_PAD = 8;
+
+  function portal(node: HTMLElement) {
+    if (typeof document !== "undefined") {
+      document.body.appendChild(node);
+    }
+    return {
+      destroy() {
+        node.remove();
+      },
+    };
+  }
+
+  function updatePosition() {
+    if (!triggerEl || !menuEl || typeof window === "undefined") return;
+    const rect = triggerEl.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+
+    const minW = unstyledTrigger ? 176 : Math.max(rect.width, 160);
+    const maxW = Math.max(160, vw - VIEWPORT_PAD * 2);
+    const measuredW = Math.max(minW, menuEl.offsetWidth || minW);
+    const width = Math.min(measuredW, maxW);
+
+    const spaceBelow = vh - rect.bottom - GAP - VIEWPORT_PAD;
+    const spaceAbove = rect.top - GAP - VIEWPORT_PAD;
+
+    const naturalH = (listEl ? listEl.scrollHeight : menuEl.scrollHeight) + 2;
+    const openUp = naturalH > spaceBelow && spaceAbove > spaceBelow;
+    const availH = Math.max(120, openUp ? spaceAbove : spaceBelow);
+    const maxHeight = Math.min(availH, vh - VIEWPORT_PAD * 2);
+    const renderedH = Math.min(naturalH, maxHeight);
+
+    const top = openUp
+      ? Math.max(VIEWPORT_PAD, rect.top - GAP - renderedH)
+      : Math.min(vh - VIEWPORT_PAD - renderedH, rect.bottom + GAP);
+
+    let left = align === "right" ? rect.right - width : rect.left;
+    left = Math.max(VIEWPORT_PAD, Math.min(left, vw - VIEWPORT_PAD - width));
+
+    menuPlacement = openUp ? "top" : "bottom";
+    menuStyle = `top:${Math.round(top)}px;left:${Math.round(left)}px;min-width:${Math.round(minW)}px;max-width:${Math.round(maxW)}px;`;
+    listMaxHeight = `${Math.round(maxHeight)}px`;
+  }
 
   $effect(() => {
     onopenchange?.(isOpen);
@@ -60,9 +112,38 @@
     }
   });
 
-  let selectedOption = $derived(options.find((o) => o.value === value));
+  $effect(() => {
+    if (!isOpen || typeof window === "undefined") return;
+    // Measure immediately once menuEl mounts and again on next frame for exact dimensions
+    const _menu = menuEl;
+    const _list = listEl;
+    const _count = options.length;
+    if (_menu) {
+      updatePosition();
+      requestAnimationFrame(() => updatePosition());
+    }
 
-  const componentId = Math.random().toString(36).substring(2, 9);
+    const handleViewportChange = () => updatePosition();
+    const handleOutsideEvent = (e: Event) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (triggerEl?.contains(target) || menuEl?.contains(target)) return;
+      isOpen = false;
+    };
+
+    window.addEventListener("resize", handleViewportChange);
+    window.addEventListener("scroll", handleViewportChange, true);
+    document.addEventListener("pointerdown", handleOutsideEvent, true);
+    document.addEventListener("click", handleOutsideEvent, true);
+    return () => {
+      window.removeEventListener("resize", handleViewportChange);
+      window.removeEventListener("scroll", handleViewportChange, true);
+      document.removeEventListener("pointerdown", handleOutsideEvent, true);
+      document.removeEventListener("click", handleOutsideEvent, true);
+    };
+  });
+
+  let selectedOption = $derived(options.find((o) => o.value === value));
 
   function handleSelect(val: string) {
     if (resetOnSelect) {
@@ -72,13 +153,6 @@
     }
     isOpen = false;
     onchange?.(val);
-  }
-
-  function handleWindowClick(e: MouseEvent) {
-    const target = e.target as HTMLElement;
-    if (!target.closest(`.dropdown-${componentId}`)) {
-      isOpen = false;
-    }
   }
 
   function handleKeydown(e: KeyboardEvent) {
@@ -110,10 +184,11 @@
   }
 </script>
 
-<svelte:window onclick={handleWindowClick} onkeydown={handleKeydown} />
+<svelte:window onkeydown={handleKeydown} />
 
-<div class="relative inline-block w-full dropdown-{componentId}">
+<div class="relative inline-block w-full">
   <button
+    bind:this={triggerEl}
     {id}
     type="button"
     {disabled}
@@ -140,16 +215,21 @@
 
   {#if isOpen}
     <div
+      use:portal
+      bind:this={menuEl}
+      data-dropdown-menu
+      data-placement={menuPlacement}
       data-tauri-drag-region={desktopWindow.isTauri ? "false" : undefined}
-      transition:fly={{ y: -4, duration: 150 }}
-      class="absolute {align === 'right'
-        ? 'right-0'
-        : 'left-0'} top-full z-50 mt-1 w-full min-w-40 rounded-lg border border-line bg-bg shadow-xl overflow-hidden"
+      transition:fly={{ y: menuPlacement === "top" ? 4 : -4, duration: 140 }}
+      style={menuStyle}
+      class="fixed z-[90] rounded-lg border border-line bg-bg shadow-xl overflow-hidden"
     >
       <div
+        bind:this={listEl}
         role="listbox"
         aria-label={ariaLabel || placeholder}
-        class="max-h-56 overflow-y-auto p-1 space-y-0.5"
+        style="max-height:{listMaxHeight};"
+        class="overflow-y-auto overscroll-contain p-1 space-y-0.5"
       >
         {#each options as option, idx (option.value)}
           {@const isSelected = !resetOnSelect && value === option.value}
