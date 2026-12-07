@@ -800,7 +800,17 @@ import { createQuery, useQueryClient } from "@tanstack/svelte-query";
       </div>
     {/if}
 
-    {#if settingsStore.webEnabled && !isLoopbackHostStr(settingsStore.webHost) && !authStore.authEnabled}
+    {#if webStatus?.headless}
+      <div class="rounded-md border border-accent/35 bg-accent/10 px-3 py-2 text-xs text-fg">
+        Running in <strong>headless mode</strong> (browser access is temporarily enabled for this session{settingsStore.webEnabled ? "" : "; your saved toggle above remains off for normal desktop launches"}).
+      </div>
+    {:else if webStatus?.temporary}
+      <div class="rounded-md border border-accent/35 bg-accent/10 px-3 py-2 text-xs text-fg">
+        Web browser access is <strong>temporarily enabled</strong> for this session via CLI flag (your saved toggle above remains off).
+      </div>
+    {/if}
+
+    {#if (settingsStore.webEnabled || webStatus?.listening) && !isLoopbackHostStr(webStatus?.activeHost || settingsStore.webHost) && !authStore.authEnabled}
       <div class="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning">
         <AlertTriangle size={14} class="shrink-0 mt-0.5" />
         <span>

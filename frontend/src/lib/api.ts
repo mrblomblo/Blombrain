@@ -1180,6 +1180,8 @@ export interface WebServerStatus {
   urls: string[];
   interfaces: Array<{ name: string; address: string; family: "IPv4" | "IPv6" }>;
   error: string | null;
+  headless?: boolean;
+  temporary?: boolean;
 }
 
 export async function fetchWebServerStatus(): Promise<WebServerStatus> {

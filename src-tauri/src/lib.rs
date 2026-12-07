@@ -1,3 +1,5 @@
+mod cli;
+
 use std::collections::{HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -629,6 +631,31 @@ async fn pick_workspace_directory(app: AppHandle) -> Result<Option<String>, Stri
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let cli_opts = match cli::parse_cli_args(std::env::args().skip(1)) {
+        Ok(opts) => opts,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            eprintln!("Run 'blombrain --help' for usage.");
+            std::process::exit(2);
+        }
+    };
+
+    if cli_opts.show_help {
+        print!("{}", cli::format_help());
+        std::process::exit(0);
+    }
+
+    if cli_opts.show_version {
+        println!("Blombrain {}", env!("CARGO_PKG_VERSION"));
+        std::process::exit(0);
+    }
+
+    if cli_opts.headless {
+        let resolved_path = resolve_login_shell_path();
+        let code = cli::run_headless_mode(&cli_opts, &resolved_path);
+        std::process::exit(code);
+    }
+
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_opener::init())
@@ -666,9 +693,12 @@ pub fn run() {
         ]);
 
     let app = builder
-        .setup(|app| {
+        .setup(move |app| {
             let is_dev = cfg!(debug_assertions) || std::env::var("BLOMBRAIN_DEV_EXTERNAL").is_ok();
-            let app_data_dir = app.path().app_data_dir()?;
+            let app_data_dir = match &cli_opts.data_dir {
+                Some(custom) => custom.clone(),
+                None => app.path().app_data_dir()?,
+            };
             fs::create_dir_all(&app_data_dir)?;
 
             let port = if is_dev {
@@ -800,18 +830,36 @@ pub fn run() {
                 .env("BLOMBRAIN_PARENT_WATCH", "1")
                 .env("PATH", &resolved_path);
 
-            let legacy_migrate_dir = std::env::current_dir()
-                .ok()
-                .map(|cwd| cwd.join("backend").join("data"))
-                .filter(|p| p.join("blombrain.db").exists())
-                .or_else(|| {
-                    option_env!("BLOMBRAIN_DEFAULT_MIGRATE_DIR")
-                        .map(PathBuf::from)
-                        .filter(|p| p.join("blombrain.db").exists())
-                });
+            if cli_opts.web {
+                cmd = cmd.env("BLOMBRAIN_WEB_TEMP_ENABLED", "1");
+            }
+            if let Some(ref host) = cli_opts.host {
+                cmd = cmd.env("BLOMBRAIN_WEB_HOST", host);
+            }
+            if let Some(web_port) = cli_opts.port {
+                cmd = cmd.env("BLOMBRAIN_WEB_PORT", web_port.to_string());
+            }
+            if let Some(ref level) = cli_opts.log_level {
+                cmd = cmd.env("LOG_LEVEL", level);
+            }
+            if cli_opts.no_auto_backends {
+                cmd = cmd.env("BLOMBRAIN_NO_AUTO_BACKENDS", "1");
+            }
 
-            if let Some(ref legacy_dir) = legacy_migrate_dir {
-                cmd = cmd.env("BLOMBRAIN_MIGRATE_FROM", legacy_dir.to_string_lossy().as_ref());
+            if cli_opts.data_dir.is_none() {
+                let legacy_migrate_dir = std::env::current_dir()
+                    .ok()
+                    .map(|cwd| cwd.join("backend").join("data"))
+                    .filter(|p| p.join("blombrain.db").exists())
+                    .or_else(|| {
+                        option_env!("BLOMBRAIN_DEFAULT_MIGRATE_DIR")
+                            .map(PathBuf::from)
+                            .filter(|p| p.join("blombrain.db").exists())
+                    });
+
+                if let Some(ref legacy_dir) = legacy_migrate_dir {
+                    cmd = cmd.env("BLOMBRAIN_MIGRATE_FROM", legacy_dir.to_string_lossy().as_ref());
+                }
             }
 
             let (mut rx, child) = cmd.spawn()?;

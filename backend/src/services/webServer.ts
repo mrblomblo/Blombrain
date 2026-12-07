@@ -22,6 +22,8 @@ export interface WebServerStatus {
   urls: string[];
   interfaces: NetworkInterfaceAddress[];
   error: string | null;
+  headless?: boolean;
+  temporary?: boolean;
 }
 
 export interface WebServerConfig {
@@ -43,12 +45,12 @@ function isWildcardHost(host: string): boolean {
   return h === "0.0.0.0" || h === "::";
 }
 
-function formatHostForUrl(host: string): string {
+export function formatHostForUrl(host: string): string {
   const clean = normalizeHost(host);
   return clean.includes(":") ? `[${clean}]` : clean;
 }
 
-function getLocalNetworkInterfaces(): NetworkInterfaceAddress[] {
+export function getLocalNetworkInterfaces(): NetworkInterfaceAddress[] {
   const out: NetworkInterfaceAddress[] = [];
   const ifaces = os.networkInterfaces();
   for (const [name, entries] of Object.entries(ifaces)) {
@@ -97,7 +99,41 @@ class WebServerManager {
   private activeHost: string | null = null;
   private activePort: number | null = null;
   private lastError: string | null = null;
+  private headlessMode = false;
+  private temporaryOverride = false;
+  private sessionOverrides: {
+    enabled?: boolean;
+    host?: string;
+    port?: number;
+  } = {};
   private pendingOp: Promise<WebServerStatus> = Promise.resolve(this.getStatus());
+
+  setHeadlessEndpoint(host: string, port: number) {
+    const cleanHost = normalizeHost(host || "127.0.0.1");
+    this.headlessMode = true;
+    this.activeHost = cleanHost;
+    this.activePort = port;
+    this.configured = {
+      enabled: true,
+      host: cleanHost,
+      port,
+    };
+    this.lastError = null;
+    try {
+      const row = db
+        .prepare<[string], { web_enabled?: number }>(
+          "SELECT web_enabled FROM global_settings WHERE id = ?",
+        )
+        .get("default");
+      this.temporaryOverride = !row?.web_enabled;
+    } catch {
+      this.temporaryOverride = true;
+    }
+  }
+
+  setSessionOverrides(overrides: { enabled?: boolean; host?: string; port?: number }) {
+    this.sessionOverrides = { ...overrides };
+  }
 
   setPrimaryEndpoint(
     host: string,
@@ -133,7 +169,9 @@ class WebServerManager {
 
   getStatus(): WebServerStatus {
     const interfaces = getLocalNetworkInterfaces();
-    const listening = Boolean(this.instance && this.activeHost && this.activePort);
+    const listening = Boolean(
+      (this.headlessMode || this.instance) && this.activeHost && this.activePort,
+    );
     const urls: string[] = [];
 
     if (listening && this.activeHost && this.activePort) {
@@ -158,24 +196,56 @@ class WebServerManager {
       urls,
       interfaces,
       error: this.lastError,
+      ...(this.headlessMode ? { headless: true } : {}),
+      ...(this.temporaryOverride ? { temporary: true } : {}),
     };
   }
 
   async applyFromDb(): Promise<WebServerStatus> {
+    if (this.headlessMode) {
+      return this.getStatus();
+    }
     const row = db
       .prepare<[string], { web_enabled?: number; web_host?: string; web_port?: number }>(
         "SELECT web_enabled, web_host, web_port FROM global_settings WHERE id = ?",
       )
       .get("default");
 
-    return this.applyConfig({
-      enabled: Boolean(row?.web_enabled),
-      host: row?.web_host?.trim() || "127.0.0.1",
-      port: Number(row?.web_port) || 4300,
+    const dbEnabled = Boolean(row?.web_enabled);
+    const effectiveEnabled = this.sessionOverrides.enabled === true ? true : dbEnabled;
+    const effectiveHost =
+      this.sessionOverrides.host?.trim() || row?.web_host?.trim() || "127.0.0.1";
+    const effectivePort =
+      this.sessionOverrides.port && Number.isFinite(this.sessionOverrides.port)
+        ? this.sessionOverrides.port
+        : Number(row?.web_port) || 4300;
+
+    this.temporaryOverride = !dbEnabled && effectiveEnabled;
+
+    return this.applyConfigInternal({
+      enabled: effectiveEnabled,
+      host: effectiveHost,
+      port: effectivePort,
     });
   }
 
   applyConfig(config: WebServerConfig): Promise<WebServerStatus> {
+    if (this.headlessMode) {
+      // Keep the active headless HTTP server running so the browser session stays connected;
+      // saved DB settings will take effect on future launches.
+      this.configured = {
+        enabled: Boolean(config.enabled),
+        host: normalizeHost(config.host || this.activeHost || "127.0.0.1"),
+        port: Number(config.port) || this.activePort || 4300,
+      };
+      this.temporaryOverride = !config.enabled;
+      return Promise.resolve(this.getStatus());
+    }
+    this.temporaryOverride = false;
+    return this.applyConfigInternal(config);
+  }
+
+  private applyConfigInternal(config: WebServerConfig): Promise<WebServerStatus> {
     const cleanConfig: WebServerConfig = {
       enabled: Boolean(config.enabled),
       host: normalizeHost(config.host || "127.0.0.1"),
@@ -189,7 +259,8 @@ class WebServerManager {
   }
 
   async stop(): Promise<void> {
-    await this.applyConfig({
+    if (this.headlessMode) return;
+    await this.applyConfigInternal({
       enabled: false,
       host: this.configured.host,
       port: this.configured.port,
