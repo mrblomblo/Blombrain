@@ -38,6 +38,8 @@ import type {
   WorkspaceSource,
 } from "../types";
 import { artifactStore } from "./artifact.svelte";
+import { sidePanelStore } from "./sidePanel.svelte";
+import { subagentStore } from "./subagents.svelte";
 import { settingsStore } from "./settings.svelte";
 import { getRandomUUID } from "../utils/uuid";
 import { THINK_TAG_NAMES, reconstructEditedMessageContent } from "../utils/segmentParser";
@@ -188,6 +190,14 @@ function hasUnclosedThinkTag(raw: string): boolean {
     inThink = match[1] !== "/";
   }
   return inThink;
+}
+
+function isChildSubagentToolEvent(
+  evt: { subagentId?: string; toolName?: string } | null | undefined,
+): boolean {
+  // Parent spawn_subagent completions include subagentId to link the card to the spawned run;
+  // only non-spawn_subagent tool events carrying subagentId belong to a child subagent's own loop.
+  return Boolean(evt?.subagentId && evt.toolName !== "spawn_subagent");
 }
 
 function parseClosedToolExecutionsMap(rawContent: string): Map<string, ToolExecutionEvent> {
@@ -862,8 +872,9 @@ class ChatStore {
       void this.refreshWorkspaceFiles(detail.id);
       if (detail.model) this.selectedModel = detail.model;
       this.loadBranchSelections(detail.id);
-      artifactStore.close();
+      sidePanelStore.resetForConversationSwitch();
       artifactStore.loadConversationArtifacts(detail.id);
+      subagentStore.setConversationRuns(detail.id, detail.subagents ?? []);
 
       // Check if this conversation is actively generating on the backend
       const lastMsg = this.messages.length > 0 ? this.messages[this.messages.length - 1] : undefined;
@@ -872,6 +883,7 @@ class ChatStore {
         (lastMsg?.role === "assistant" && (lastMsg as any).streaming === true);
 
       if (isGenerating && lastMsg && lastMsg.role === "assistant") {
+        subagentStore.attachRunningStreams();
         await this.reconnectAssistantResponse(lastMsg);
       }
     } catch (err) {
@@ -910,8 +922,9 @@ class ChatStore {
     this.workspaceFiles = [];
     this.streamingConvId = null;
     this.streamingAssistantId = null;
-    artifactStore.close();
+    sidePanelStore.resetForConversationSwitch();
     artifactStore.loadConversationArtifacts(null);
+    subagentStore.setConversationRuns(null, []);
     if (folderId) {
       void this.syncUnsavedFolderWorkspace(folderId);
     }
@@ -1160,6 +1173,7 @@ class ChatStore {
     options?: { allowNetwork?: boolean; editedCommand?: string },
   ) {
     this.submittedApprovalCallIds.add(callId);
+    subagentStore.markToolApprovalSubmitted(callId, approved, options);
     for (const msg of this.messages) {
       if (!msg.toolExecutions) continue;
       const idx = msg.toolExecutions.findIndex((t) => t.callId === callId);
@@ -1192,6 +1206,7 @@ class ChatStore {
   async revertCheckpoint(checkpointId: string, callId?: string | null) {
     if (!this.activeConversationId) return;
     await revertWorkspaceCheckpoint(this.activeConversationId, checkpointId);
+    subagentStore.markCheckpointReverted(checkpointId, callId);
     for (const msg of this.messages) {
       if (msg.toolExecutions) {
         for (const te of msg.toolExecutions) {
@@ -1848,6 +1863,10 @@ class ChatStore {
 
     const settledCallIds = new Set<string>();
     const handleToolExecutionEvent = (evt: ToolExecutionEvent) => {
+      if (isChildSubagentToolEvent(evt)) {
+        subagentStore.handleSubagentToolExecution(evt);
+        return;
+      }
       const msg = this.messages.find((m) => m.id === currentAsstId);
       if (!msg) return;
 
@@ -1910,6 +1929,10 @@ class ChatStore {
         if (Array.isArray(res?.approvals)) {
           for (const pending of res.approvals) {
             pendingIds.add(pending.callId);
+            if (isChildSubagentToolEvent(pending)) {
+              subagentStore.handleSubagentToolExecution(pending);
+              continue;
+            }
             if (this.submittedApprovalCallIds.has(pending.callId)) continue;
             const current = msg.toolExecutions?.find((t) => t.callId === pending.callId);
             if (!current || current.status === "executing") {
@@ -2000,6 +2023,7 @@ class ChatStore {
       },
       onToolExecution: handleToolExecutionEvent,
       onToolProgress: (evt) => {
+        if (isChildSubagentToolEvent(evt as any)) return;
         if (settledCallIds.has(evt.callId)) return;
         const msg = this.messages.find((m) => m.id === currentAsstId);
         if (!msg) return;
@@ -2129,7 +2153,28 @@ class ChatStore {
           this.checklist = evt.checklist;
         }
       },
+      onSubagentStarted: (evt) => {
+        if (evt.conversationId === this.activeConversationId || !this.activeConversationId) {
+          subagentStore.handleStarted(evt);
+        }
+      },
+      onSubagentEvent: (evt) => {
+        if (evt.conversationId === this.activeConversationId || !this.activeConversationId) {
+          subagentStore.handleEvent(evt, "parent");
+        }
+      },
+      onSubagentFinished: (evt) => {
+        if (evt.conversationId === this.activeConversationId || !this.activeConversationId) {
+          subagentStore.handleFinished(evt);
+          if (evt.filesChanged && evt.filesChanged.length > 0) {
+            void this.refreshWorkspaceFiles();
+          }
+        }
+      },
       onMeta: (meta) => {
+        if (meta.conversationId) {
+          subagentStore.bindConversationId(meta.conversationId);
+        }
         if (meta.isReconnect) {
           rawBuffer = "";
         }
@@ -2229,9 +2274,21 @@ class ChatStore {
     let insideThink = false;
     let thinkingStartMs = 0;
 
+    const settledReconnectCallIds = new Set<string>(
+      parseClosedToolExecutionsMap(rawBuffer).keys(),
+    );
     const handleReconnectToolExecution = (evt: ToolExecutionEvent) => {
+      if (isChildSubagentToolEvent(evt)) {
+        subagentStore.handleSubagentToolExecution(evt);
+        return;
+      }
       const msg = this.messages.find((m) => m.id === asstMsg.id);
       if (!msg) return;
+
+      const isTerminal =
+        evt.status === "completed" || evt.status === "error" || evt.status === "cancelled";
+
+      if (!isTerminal && settledReconnectCallIds.has(evt.callId)) return;
 
       const existing = msg.toolExecutions ? [...msg.toolExecutions] : [];
       const idx = existing.findIndex((t) => t.callId === evt.callId);
@@ -2246,7 +2303,8 @@ class ChatStore {
         rawBuffer += "\n</think>\n";
       }
 
-      if (evt.status === "completed" || evt.status === "error" || evt.status === "cancelled") {
+      if (isTerminal && !settledReconnectCallIds.has(evt.callId)) {
+        settledReconnectCallIds.add(evt.callId);
         rawBuffer += `\n<tool_execution>${JSON.stringify(evt)}</tool_execution>\n`;
         if (
           (evt.status === "completed" || evt.status === "error") &&
@@ -2278,6 +2336,10 @@ class ChatStore {
         const res = await fetchPendingToolApprovals(convId);
         if (Array.isArray(res?.approvals) && res.approvals.length > 0) {
           for (const pending of res.approvals) {
+            if (isChildSubagentToolEvent(pending)) {
+              subagentStore.handleSubagentToolExecution(pending);
+              continue;
+            }
             const current = msg.toolExecutions?.find((t) => t.callId === pending.callId);
             if (!current || current.status === "executing") {
               handleReconnectToolExecution(pending);
@@ -2333,6 +2395,8 @@ class ChatStore {
       },
       onToolExecution: handleReconnectToolExecution,
       onToolProgress: (evt) => {
+        if (isChildSubagentToolEvent(evt as any)) return;
+        if (settledReconnectCallIds.has(evt.callId)) return;
         const msg = this.messages.find((m) => m.id === asstMsg.id);
         if (!msg) return;
         if (!msg.toolExecutions) msg.toolExecutions = [];
@@ -2463,6 +2527,24 @@ class ChatStore {
           this.checklist = evt.checklist;
         }
       },
+      onSubagentStarted: (evt) => {
+        if (evt.conversationId === this.activeConversationId || !this.activeConversationId) {
+          subagentStore.handleStarted(evt);
+        }
+      },
+      onSubagentEvent: (evt) => {
+        if (evt.conversationId === this.activeConversationId || !this.activeConversationId) {
+          subagentStore.handleEvent(evt, "parent");
+        }
+      },
+      onSubagentFinished: (evt) => {
+        if (evt.conversationId === this.activeConversationId || !this.activeConversationId) {
+          subagentStore.handleFinished(evt);
+          if (evt.filesChanged && evt.filesChanged.length > 0) {
+            void this.refreshWorkspaceFiles();
+          }
+        }
+      },
       onDone: () => {
         const msg = this.messages.find((m) => m.id === asstMsg.id);
         if (msg) {
@@ -2538,6 +2620,7 @@ class ChatStore {
     this.isStreaming = false;
     this.streamingConvId = null;
     this.streamingAssistantId = null;
+    subagentStore.markAllRunningCancelled();
   }
 
   async clearChecklist() {
@@ -2563,7 +2646,8 @@ class ChatStore {
     this.checklist = null;
     this.streamingConvId = null;
     this.streamingAssistantId = null;
-    artifactStore.close();
+    sidePanelStore.resetForConversationSwitch();
+    subagentStore.setConversationRuns(null, []);
   }
 }
 

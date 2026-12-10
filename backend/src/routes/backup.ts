@@ -110,6 +110,7 @@ export async function backupRoutes(app: FastifyInstance) {
       const messages = db.prepare("SELECT * FROM messages").all() as any[];
       const scratchpad = db.prepare("SELECT * FROM conversation_scratchpad").all() as any[];
       const checklists = db.prepare("SELECT * FROM conversation_checklists").all() as any[];
+      const subagentRuns = db.prepare("SELECT * FROM subagent_runs").all() as any[];
 
       const artifacts = (db.prepare("SELECT * FROM artifacts").all() as any[]).map((art) => {
         let content: string | null = null;
@@ -163,6 +164,7 @@ export async function backupRoutes(app: FastifyInstance) {
           messages,
           scratchpad,
           checklists,
+          subagentRuns,
           artifacts,
           attachments,
         },
@@ -214,6 +216,7 @@ export async function backupRoutes(app: FastifyInstance) {
           if (mode === "replace") {
             db.exec(`
               DELETE FROM workspace_checkpoints;
+              DELETE FROM subagent_runs;
               DELETE FROM conversation_checklists;
               DELETE FROM conversation_scratchpad;
               DELETE FROM artifacts;
@@ -268,7 +271,14 @@ export async function backupRoutes(app: FastifyInstance) {
                   speech_idle_timeout_sec = COALESCE(?, speech_idle_timeout_sec),
                   web_enabled = COALESCE(?, web_enabled),
                   web_host = COALESCE(?, web_host),
-                  web_port = COALESCE(?, web_port)
+                  web_port = COALESCE(?, web_port),
+                  subagents_enabled = COALESCE(?, subagents_enabled),
+                  subagent_max_concurrent = COALESCE(?, subagent_max_concurrent),
+                  subagent_max_tool_rounds = COALESCE(?, subagent_max_tool_rounds),
+                  subagent_timeout_sec = COALESCE(?, subagent_timeout_sec),
+                  subagent_allowed_models = COALESCE(?, subagent_allowed_models),
+                  subagent_default_model = ?,
+                  subagent_allow_mcp = COALESCE(?, subagent_allow_mcp)
                 WHERE id = 'default'`
               ).run(
                 gs.user_name ?? null,
@@ -299,7 +309,14 @@ export async function backupRoutes(app: FastifyInstance) {
                 gs.speech_idle_timeout_sec ?? null,
                 gs.web_enabled ?? null,
                 gs.web_host ?? null,
-                gs.web_port ?? null
+                gs.web_port ?? null,
+                gs.subagents_enabled ?? null,
+                gs.subagent_max_concurrent ?? null,
+                gs.subagent_max_tool_rounds ?? null,
+                gs.subagent_timeout_sec ?? null,
+                gs.subagent_allowed_models ?? null,
+                gs.subagent_default_model ?? null,
+                gs.subagent_allow_mcp ?? null
               );
             }
           }
@@ -669,6 +686,42 @@ export async function backupRoutes(app: FastifyInstance) {
                   ? cl.items_json
                   : JSON.stringify(cl.items_json ?? []),
                 cl.updated_at || Date.now()
+              );
+            }
+          }
+
+          // 9c. Subagent runs
+          if (Array.isArray(d.subagentRuns)) {
+            const stmt = db.prepare(
+              `INSERT OR REPLACE INTO subagent_runs (
+                 id, conversation_id, parent_message_id, parent_call_id,
+                 title, instructions, allow_writes, model, status,
+                 report, transcript, files_changed, stats, error, started_at, finished_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            );
+            for (const sr of d.subagentRuns) {
+              if (!sr.id || !sr.conversation_id) continue;
+              stmt.run(
+                sr.id,
+                sr.conversation_id,
+                sr.parent_message_id ?? null,
+                sr.parent_call_id ?? null,
+                sr.title ?? "Subagent",
+                sr.instructions ?? "",
+                sr.allow_writes ? 1 : 0,
+                sr.model ?? "",
+                sr.status === "running" || sr.status === "queued" ? "error" : (sr.status || "completed"),
+                sr.report ?? null,
+                sr.transcript ?? "",
+                typeof sr.files_changed === "string" ? sr.files_changed : JSON.stringify(sr.files_changed ?? []),
+                sr.stats === null || sr.stats === undefined
+                  ? null
+                  : typeof sr.stats === "string"
+                    ? sr.stats
+                    : JSON.stringify(sr.stats),
+                sr.error ?? null,
+                sr.started_at || Date.now(),
+                sr.finished_at ?? null
               );
             }
           }

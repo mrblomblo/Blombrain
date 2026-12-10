@@ -179,4 +179,53 @@ describe("Implementation plan & checklist built-in tools", () => {
     assert.equal(getConversationChecklist(convId), null);
     assert.equal(emitted.at(-1)?.payload.checklist, null);
   });
+
+  it("checklist_update leniently accepts 'items' array with notes and status aliases", async () => {
+    const convId = "conv-checklist-lenient";
+    seedConversation(convId);
+    const setTool = builtInToolRegistry.getTool("checklist_set")!;
+    const updateTool = builtInToolRegistry.getTool("checklist_update")!;
+    const ctx = { conversationId: convId, emitEvent: () => {} };
+
+    await setTool.execute(
+      {
+        title: "Suite",
+        items: [
+          { id: "1", text: "Step one" },
+          { id: "2", text: "Step two" },
+          { id: "3", text: "Step three" },
+        ],
+      },
+      ctx,
+    );
+
+    const res = await updateTool.execute(
+      {
+        items: [
+          { id: "1", status: "completed" },
+          { id: "2", status: "completed", note: "14/14 tests pass" },
+          { id: "3", status: "in_progress" },
+        ],
+      },
+      ctx,
+    );
+    assert.equal(res.isError, undefined);
+    const updated = getConversationChecklist(convId)!;
+    assert.equal(updated.items[0].status, "completed");
+    assert.equal(updated.items[1].status, "completed");
+    assert.equal(updated.items[1].note, "14/14 tests pass");
+    assert.equal(updated.items[2].status, "in_progress");
+
+    // Also test alias keys (tasks + item_id + notes + done)
+    const aliasRes = await updateTool.execute(
+      {
+        tasks: [{ item_id: "3", state: "done", notes: "All clean" }],
+      },
+      ctx,
+    );
+    assert.equal(aliasRes.isError, undefined);
+    const afterAlias = getConversationChecklist(convId)!;
+    assert.equal(afterAlias.items[2].status, "completed");
+    assert.equal(afterAlias.items[2].note, "All clean");
+  });
 });

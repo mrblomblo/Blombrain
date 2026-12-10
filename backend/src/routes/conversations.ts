@@ -23,6 +23,7 @@ import {
   deleteConversationChecklist,
   getConversationChecklist,
 } from "../services/checklist.js";
+import { subagentManager } from "../services/subagents/subagentManager.js";
 import {
   getWorkspaceGitDiff,
   getWorkspaceGitStatus,
@@ -435,6 +436,7 @@ export async function conversationsRoutes(app: FastifyInstance) {
       excludedSkills: (row as any).excluded_skills ? JSON.parse((row as any).excluded_skills) : [],
       scratchpad: getScratchpadEntries(id),
       checklist: getConversationChecklist(id),
+      subagents: subagentManager.listByConversation(id),
       messages,
       isGenerating: active && !active.isDone ? true : undefined,
     });
@@ -1101,6 +1103,7 @@ export async function conversationsRoutes(app: FastifyInstance) {
       return reply.code(404).send({ error: { message: `Conversation "${id}" not found.` } });
     }
 
+    subagentManager.stopAllForConversation(id);
     removeConversationUploads(id);
     removeConversationSandboxTmpDir(id);
     deleteCommandRulesByScope("conversation", id);
@@ -1126,6 +1129,7 @@ export async function conversationsRoutes(app: FastifyInstance) {
     const action = body.action;
     if (action === "delete") {
       for (const id of ids) {
+        subagentManager.stopAllForConversation(id);
         removeConversationUploads(id);
         removeConversationSandboxTmpDir(id);
         deleteCommandRulesByScope("conversation", id);

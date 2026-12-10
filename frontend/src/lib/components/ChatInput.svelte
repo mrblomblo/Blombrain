@@ -18,6 +18,8 @@
     ShieldCheck,
     ShieldAlert,
     ShieldOff,
+    Plus,
+    SlidersHorizontal,
   } from "@lucide/svelte";
   import { fade, fly } from "svelte/transition";
   import { chatStore } from "../stores/chat.svelte";
@@ -56,6 +58,9 @@
   let promptTemplatesModalOpen = $state(false);
   let reasoningMenuOpen = $state(false);
   let approvalMenuOpen = $state(false);
+  let mobileLeftMenuOpen = $state(false);
+  let mobileRightMenuOpen = $state(false);
+  let toolsPopoverRef: ToolsPopover | undefined = $state();
 
   const APPROVAL_MODE_OPTIONS: ReadonlyArray<{
     value: WorkspaceApprovalMode;
@@ -216,7 +221,8 @@
         isDisabled:
           !chatStore.conversationToolsEnabled ||
           disabledBuiltIn.has(t.name) ||
-          (t.requiresNetwork && !settingsStore.networkToolsEnabled),
+          (t.requiresNetwork && !settingsStore.networkToolsEnabled) ||
+          (t.name === "spawn_subagent" && !settingsStore.subagentsEnabled),
       });
     }
 
@@ -1082,7 +1088,7 @@
       ondragleave={handleDragLeave}
       ondrop={handleDrop}
       onclick={handleContainerClick}
-      class="input-container relative flex flex-col {floating
+      class="input-container @container relative flex flex-col {floating
         ? 'rounded-xl border'
         : 'sm:rounded-xl border-t sm:border'}
      bg-bg-elevated p-2.5 cursor-text hover:border-accent transition-all duration-150
@@ -1090,6 +1096,108 @@
         ? 'shadow-lg'
         : 'shadow-sm'}"
     >
+      {#if mobileRightMenuOpen}
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <!-- svelte-ignore a11y_click_events_have_key_events -->
+        <div
+          class="fixed inset-0 z-40 @[460px]:hidden"
+          onclick={() => (mobileRightMenuOpen = false)}
+        ></div>
+        <div
+          role="menu"
+          aria-label="Input controls"
+          data-input-right-overflow-menu
+          transition:fly={{ y: 6, duration: 140 }}
+          class="absolute bottom-full left-2 right-2 mb-2 z-50 max-h-[65vh] overflow-y-auto rounded-xl border border-line bg-bg-elevated p-2.5 shadow-2xl space-y-2.5 text-xs @[460px]:hidden"
+        >
+          {#if supportsOnFlyReasoning}
+            <div class="space-y-1.5">
+              <div class="flex items-center gap-1.5 px-1.5 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
+                <Brain size={11} />
+                <span>Reasoning Effort</span>
+              </div>
+              <div class="flex flex-wrap gap-1.5 px-1">
+                {#each REASONING_OPTIONS as opt (opt.value)}
+                  {@const isSelected = activeReasoningOverride === opt.value}
+                  <button
+                    type="button"
+                    onclick={() => {
+                      selectReasoningEffort(opt.value);
+                      mobileRightMenuOpen = false;
+                    }}
+                    class="rounded-md border px-2.5 py-1 text-[11px] transition-colors cursor-pointer {isSelected
+                      ? 'border-accent bg-accent/15 text-accent font-medium'
+                      : 'border-line bg-bg text-fg-muted hover:text-fg hover:bg-bg-hover'}"
+                  >
+                    {opt.value === "" ? "Default" : opt.label}
+                  </button>
+                {/each}
+              </div>
+            </div>
+            <div class="h-px bg-line/70"></div>
+          {/if}
+
+          <div class="space-y-1">
+            <div class="px-1.5 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
+              Approval Prompts (This Chat)
+            </div>
+            {#each APPROVAL_MODE_OPTIONS as opt (opt.value)}
+              {@const isSelected = activeApprovalMode === opt.value}
+              <button
+                type="button"
+                role="menuitemradio"
+                aria-checked={isSelected}
+                onclick={() => {
+                  selectApprovalMode(opt.value);
+                  mobileRightMenuOpen = false;
+                }}
+                class="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-2 text-left transition-colors cursor-pointer {isSelected
+                  ? opt.value === 'never'
+                    ? 'bg-warning/15 text-warning font-medium'
+                    : 'bg-accent/15 text-accent font-medium'
+                  : 'text-fg hover:bg-bg-hover'}"
+              >
+                <span class="flex items-center gap-2 min-w-0">
+                  {#if opt.value === "ask"}
+                    <ShieldCheck size={14} class="shrink-0 {isSelected ? 'text-accent' : 'text-fg-muted'}" />
+                  {:else if opt.value === "never"}
+                    <ShieldOff size={14} class="shrink-0 {isSelected ? 'text-warning' : 'text-warning/80'}" />
+                  {:else}
+                    <ShieldAlert size={14} class="shrink-0 {isSelected ? 'text-accent' : 'text-fg-muted'}" />
+                  {/if}
+                  <span class="truncate">{opt.label}</span>
+                </span>
+                {#if isSelected}
+                  <Check size={13} class="shrink-0 {opt.value === 'never' ? 'text-warning' : 'text-accent'}" />
+                {/if}
+              </button>
+            {/each}
+          </div>
+
+          <div class="h-px bg-line/70"></div>
+
+          <button
+            type="button"
+            role="menuitem"
+            disabled={isTranscribing}
+            onclick={() => {
+              mobileRightMenuOpen = false;
+              void toggleVoiceRecording();
+            }}
+            class="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left transition-colors cursor-pointer {isRecording
+              ? 'bg-danger/15 text-danger font-medium'
+              : 'text-fg hover:bg-bg-hover'} disabled:opacity-40"
+          >
+            {#if isRecording}
+              <Square size={13} class="shrink-0" />
+              <span>Stop voice recording</span>
+            {:else}
+              <Mic size={14} class="shrink-0 text-fg-muted" />
+              <span>{isTranscribing ? "Transcribing..." : "Voice input (STT)"}</span>
+            {/if}
+          </button>
+        </div>
+      {/if}
       {#if isTriggerVisible && activeTrigger}
         <div
           bind:this={popoverListEl}
@@ -1284,248 +1392,416 @@
       />
 
       <!-- Bottom Action Bar Row -->
-      <div class="flex items-center justify-between gap-2 pt-1.5">
-        <!-- Left Side Tools (Attachments, MCP/Skills, Prompt Templates) -->
-        <div class="flex items-center gap-1">
-          {#if allowedAccepts}
-            <Button
-              variant="default"
-              outline
-              size="icon"
-              onclick={() => fileInput?.click()}
-              disabled={isUploading}
-              aria-label="Add attachment"
-              title="Add attachment"
-            >
-              <Paperclip size={16} />
-            </Button>
-          {/if}
-          <ToolsPopover />
-          <Button
-            variant="default"
-            outline
-            size="icon"
-            onclick={() => (promptTemplatesModalOpen = true)}
-            aria-label="Prompt templates"
-            title="Reusable slash prompt templates (/commands)"
-          >
-            <FileText size={15} />
-          </Button>
-        </div>
-
-        <!-- Right Side Actions ([Reasoning], [Approval], [Mic], [Queue / Send / Stop]) -->
-        <div class="flex items-center gap-1.5">
-          {#if supportsOnFlyReasoning}
-            <div class="relative">
+      <div class="pt-1.5">
+        <div class="flex items-center justify-between gap-2">
+          <!-- Left Side Tools (Attachments, MCP/Skills, Prompt Templates) -->
+          <div class="flex items-center gap-1">
+            <!-- Compact '+' dropup on narrow displays -->
+            <div class="relative flex @[460px]:hidden">
               <button
                 type="button"
+                data-input-left-overflow-btn
                 onclick={() => {
+                  mobileRightMenuOpen = false;
+                  reasoningMenuOpen = false;
                   approvalMenuOpen = false;
-                  reasoningMenuOpen = !reasoningMenuOpen;
+                  mobileLeftMenuOpen = !mobileLeftMenuOpen;
                 }}
-                aria-label="Reasoning effort"
-                aria-haspopup="listbox"
-                aria-expanded={reasoningMenuOpen}
-                title={activeReasoningOverride
-                  ? `Reasoning effort override: ${formatReasoningLabel(activeReasoningOverride)}`
-                  : selectedModelInfo?.reasoningEffort
-                    ? `Reasoning effort: Model default (${formatReasoningLabel(selectedModelInfo.reasoningEffort)})`
-                    : "Reasoning effort (model default)"}
-                class="flex h-8 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors cursor-pointer {activeReasoningOverride ||
-                reasoningMenuOpen
+                aria-label="Attachments, tools & templates"
+                aria-haspopup="menu"
+                aria-expanded={mobileLeftMenuOpen}
+                title="Attachments, tools & templates"
+                class="flex h-8 w-8 items-center justify-center rounded-lg border text-xs transition-colors cursor-pointer {mobileLeftMenuOpen
                   ? 'border-accent bg-accent/10 text-accent'
                   : 'border-line bg-bg-elevated text-fg-muted hover:text-fg hover:bg-bg-hover'}"
               >
-                <Brain size={14} class="shrink-0" />
-                {#if activeReasoningShortLabel}
-                  <span class="font-mono text-[11px]">{activeReasoningShortLabel}</span>
-                {/if}
-                <ChevronUp
-                  size={12}
-                  class="shrink-0 opacity-70 transition-transform duration-150 {reasoningMenuOpen
-                    ? 'rotate-180'
-                    : ''}"
-                />
+                <Plus size={15} class="transition-transform duration-150 {mobileLeftMenuOpen ? 'rotate-45' : ''}" />
               </button>
 
-              {#if reasoningMenuOpen}
+              {#if mobileLeftMenuOpen}
                 <!-- svelte-ignore a11y_no_static_element_interactions -->
                 <!-- svelte-ignore a11y_click_events_have_key_events -->
                 <div
                   class="fixed inset-0 z-40"
-                  onclick={() => (reasoningMenuOpen = false)}
+                  onclick={() => (mobileLeftMenuOpen = false)}
                 ></div>
                 <div
-                  role="listbox"
-                  aria-label="Reasoning effort options"
+                  role="menu"
+                  aria-label="Input tools and attachments"
+                  data-input-left-overflow-menu
                   transition:fly={{ y: 6, duration: 140 }}
-                  class="absolute bottom-full right-0 mb-1.5 z-50 w-44 rounded-xl border border-line bg-bg-elevated p-1 shadow-2xl space-y-0.5 text-xs"
+                  class="absolute bottom-full left-0 mb-1.5 z-50 w-52 max-w-[calc(100vw-2rem)] rounded-xl border border-line bg-bg-elevated p-1 shadow-2xl space-y-0.5 text-xs"
                 >
-                  <div class="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
-                    Reasoning Effort
-                  </div>
-                  {#each REASONING_OPTIONS as opt (opt.value)}
-                    {@const isSelected = activeReasoningOverride === opt.value}
+                  {#if allowedAccepts}
                     <button
                       type="button"
-                      role="option"
-                      aria-selected={isSelected}
-                      onclick={() => selectReasoningEffort(opt.value)}
-                      class="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors cursor-pointer {isSelected
-                        ? 'bg-accent/15 text-accent font-medium'
-                        : 'text-fg hover:bg-bg-hover'}"
+                      role="menuitem"
+                      disabled={isUploading}
+                      onclick={() => {
+                        mobileLeftMenuOpen = false;
+                        fileInput?.click();
+                      }}
+                      class="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-fg hover:bg-bg-hover transition-colors cursor-pointer disabled:opacity-40"
                     >
-                      <span class="truncate">
-                        {#if opt.value === "" && selectedModelInfo?.reasoningEffort}
-                          Default ({formatReasoningLabel(selectedModelInfo.reasoningEffort)})
-                        {:else}
-                          {opt.label}
-                        {/if}
-                      </span>
-                      {#if isSelected}
-                        <Check size={13} class="shrink-0 text-accent" />
-                      {/if}
+                      <Paperclip size={14} class="shrink-0 text-fg-muted" />
+                      <span>Add attachment</span>
                     </button>
-                  {/each}
+                  {/if}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      mobileLeftMenuOpen = false;
+                      toolsPopoverRef?.open();
+                    }}
+                    class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-fg hover:bg-bg-hover transition-colors cursor-pointer"
+                  >
+                    <span class="flex items-center gap-2 min-w-0">
+                      <Wrench size={14} class="shrink-0 text-fg-muted" />
+                      <span class="truncate">Tools &amp; Skills</span>
+                    </span>
+                    {#if !chatStore.conversationToolsEnabled}
+                      <span class="rounded bg-bg-inset px-1.5 py-0.2 text-[10px] text-fg-subtle">Off</span>
+                    {/if}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onclick={() => {
+                      mobileLeftMenuOpen = false;
+                      promptTemplatesModalOpen = true;
+                    }}
+                    class="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-fg hover:bg-bg-hover transition-colors cursor-pointer"
+                  >
+                    <FileText size={14} class="shrink-0 text-fg-muted" />
+                    <span>Prompt templates</span>
+                  </button>
                 </div>
               {/if}
             </div>
-          {/if}
-          <div class="relative" data-approval-mode-control>
-            <button
-              type="button"
-              onclick={() => {
-                reasoningMenuOpen = false;
-                approvalMenuOpen = !approvalMenuOpen;
-              }}
-              aria-label="Approval prompt frequency"
-              aria-haspopup="listbox"
-              aria-expanded={approvalMenuOpen}
-              data-approval-mode-trigger
-              data-approval-mode={activeApprovalMode}
-              title={`Approval prompts (this chat): ${activeApprovalOption.label}: ${activeApprovalOption.description}`}
-              class="flex h-8 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors cursor-pointer {activeApprovalMode ===
-              'never'
-                ? 'border-warning/60 bg-warning/10 text-warning'
-                : activeApprovalMode === 'ask' || approvalMenuOpen
-                  ? 'border-accent bg-accent/10 text-accent'
-                  : 'border-line bg-bg-elevated text-fg-muted hover:text-fg hover:bg-bg-hover'}"
-            >
-              {#if activeApprovalMode === "ask"}
-                <ShieldCheck size={14} class="shrink-0" />
-              {:else if activeApprovalMode === "never"}
-                <ShieldOff size={14} class="shrink-0" />
-              {:else}
-                <ShieldAlert size={14} class="shrink-0" />
-              {/if}
-              <ChevronUp
-                size={12}
-                class="shrink-0 opacity-70 transition-transform duration-150 {approvalMenuOpen
-                  ? 'rotate-180'
-                  : ''}"
-              />
-            </button>
 
-            {#if approvalMenuOpen}
-              <!-- svelte-ignore a11y_no_static_element_interactions -->
-              <!-- svelte-ignore a11y_click_events_have_key_events -->
-              <div
-                class="fixed inset-0 z-40"
-                onclick={() => (approvalMenuOpen = false)}
-              ></div>
-              <div
-                role="listbox"
-                aria-label="Approval prompt frequency options"
-                data-approval-mode-menu
-                transition:fly={{ y: 6, duration: 140 }}
-                class="absolute bottom-full right-0 mb-1.5 z-50 w-64 rounded-xl border border-line bg-bg-elevated p-1 shadow-2xl space-y-0.5 text-xs"
-              >
-                <div class="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
-                  Approval Prompts (This Chat)
-                </div>
-                {#each APPROVAL_MODE_OPTIONS as opt (opt.value)}
-                  {@const isSelected = activeApprovalMode === opt.value}
-                  <button
-                    type="button"
-                    role="option"
-                    aria-selected={isSelected}
-                    data-approval-option={opt.value}
-                    onclick={() => selectApprovalMode(opt.value)}
-                    class="flex w-full items-start justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors cursor-pointer {isSelected
-                      ? opt.value === 'never'
-                        ? 'bg-warning/15 text-warning font-medium'
-                        : 'bg-accent/15 text-accent font-medium'
-                      : 'text-fg hover:bg-bg-hover'}"
-                  >
-                    <div class="flex items-start gap-2 min-w-0">
-                      {#if opt.value === "ask"}
-                        <ShieldCheck size={14} class="mt-0.5 shrink-0 {isSelected ? 'text-accent' : 'text-fg-muted'}" />
-                      {:else if opt.value === "never"}
-                        <ShieldOff size={14} class="mt-0.5 shrink-0 {isSelected ? 'text-warning' : 'text-warning/80'}" />
-                      {:else}
-                        <ShieldAlert size={14} class="mt-0.5 shrink-0 {isSelected ? 'text-accent' : 'text-fg-muted'}" />
-                      {/if}
-                      <div class="min-w-0">
-                        <div class="truncate leading-tight">{opt.label}</div>
-                        <div class="text-[10px] font-normal text-fg-subtle leading-snug mt-0.5">
-                          {opt.description}
-                        </div>
-                      </div>
-                    </div>
-                    {#if isSelected}
-                      <Check
-                        size={13}
-                        class="mt-0.5 shrink-0 {opt.value === 'never' ? 'text-warning' : 'text-accent'}"
-                      />
-                    {/if}
-                  </button>
-                {/each}
+            <!-- Inline left buttons on wide displays -->
+            {#if allowedAccepts}
+              <div class="hidden @[460px]:inline-flex">
+                <Button
+                  variant="default"
+                  outline
+                  size="icon"
+                  onclick={() => fileInput?.click()}
+                  disabled={isUploading}
+                  aria-label="Add attachment"
+                  title="Add attachment"
+                >
+                  <Paperclip size={16} />
+                </Button>
               </div>
             {/if}
+            <ToolsPopover
+              bind:this={toolsPopoverRef}
+              triggerClass="hidden @[460px]:inline-flex"
+            />
+            <div class="hidden @[460px]:inline-flex">
+              <Button
+                variant="default"
+                outline
+                size="icon"
+                onclick={() => (promptTemplatesModalOpen = true)}
+                aria-label="Prompt templates"
+                title="Reusable slash prompt templates (/commands)"
+              >
+                <FileText size={15} />
+              </Button>
+            </div>
           </div>
-          <Button
-            variant={isRecording ? "danger" : "default"}
-            outline={!isRecording}
-            size="icon"
-            onclick={toggleVoiceRecording}
-            disabled={isTranscribing}
-            aria-label={isRecording ? "Stop voice input" : "Start voice input (STT)"}
-            title={isRecording
-              ? "Stop voice recording"
-              : isTranscribing
-                ? "Transcribing voice input..."
-                : "Voice input (STT)"}
-          >
-            {#if isTranscribing}
-              <span class="animate-spin text-xs">⟳</span>
-            {:else if isRecording}
-              <Square size={13} />
-            {:else}
-              <Mic size={15} />
+
+          <!-- Right Side Actions ([Reasoning], [Approval], [Mic], [Queue / Send / Stop]) -->
+          <div class="flex items-center gap-1.5">
+            <!-- Compact controls dropup trigger on narrow displays (menu renders centered above .input-container) -->
+            <div class="flex @[460px]:hidden">
+              <button
+                type="button"
+                data-input-right-overflow-btn
+                onclick={() => {
+                  mobileLeftMenuOpen = false;
+                  reasoningMenuOpen = false;
+                  approvalMenuOpen = false;
+                  mobileRightMenuOpen = !mobileRightMenuOpen;
+                }}
+                aria-label="Chat input options"
+                aria-haspopup="menu"
+                aria-expanded={mobileRightMenuOpen}
+                title="Reasoning effort, approval prompts & voice input"
+                class="flex h-8 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors cursor-pointer {activeApprovalMode ===
+                'never'
+                  ? 'border-warning/60 bg-warning/10 text-warning'
+                  : activeReasoningOverride || activeApprovalMode === 'ask' || mobileRightMenuOpen
+                    ? 'border-accent bg-accent/10 text-accent'
+                    : 'border-line bg-bg-elevated text-fg-muted hover:text-fg hover:bg-bg-hover'}"
+              >
+                <SlidersHorizontal size={13} class="shrink-0" />
+                <ChevronUp
+                  size={12}
+                  class="shrink-0 opacity-70 transition-transform duration-150 {mobileRightMenuOpen
+                    ? 'rotate-180'
+                    : ''}"
+                />
+              </button>
+            </div>
+
+            {#if isRecording}
+              <div class="inline-flex @[460px]:hidden">
+                <Button
+                  variant="danger"
+                  size="icon"
+                  onclick={toggleVoiceRecording}
+                  aria-label="Stop voice input"
+                  title="Stop voice recording"
+                >
+                  <Square size={13} />
+                </Button>
+              </div>
             {/if}
-          </Button>
-          {#if chatStore.activeEditingQueuedItem}
-            {@const editingItem = chatStore.activeEditingQueuedItem}
-            <Button
-              variant="ghost"
-              outline
-              onclick={() => chatStore.cancelEditQueuedMessage()}
-              class="px-2.5! py-1.5! h-8 text-xs font-medium"
-            >
-              Cancel
-            </Button>
-            <Button
-              variant="accent"
-              onclick={handleSend}
-              disabled={(!chatStore.draftText.trim() &&
-                chatStore.pendingAttachments.length === 0) ||
-                isUploading}
-              aria-label="Save queued message"
-              class="px-3! py-1.5! h-8 text-xs font-semibold"
-            >
-              Save #{editingItem.index + 1}
-            </Button>
-            {#if chatStore.isStreaming}
+
+            <!-- Inline right secondary controls on wide displays -->
+            <div class="hidden @[460px]:flex items-center gap-1.5">
+              {#if supportsOnFlyReasoning}
+                <div class="relative">
+                  <button
+                    type="button"
+                    onclick={() => {
+                      approvalMenuOpen = false;
+                      reasoningMenuOpen = !reasoningMenuOpen;
+                    }}
+                    aria-label="Reasoning effort"
+                    aria-haspopup="listbox"
+                    aria-expanded={reasoningMenuOpen}
+                    title={activeReasoningOverride
+                      ? `Reasoning effort override: ${formatReasoningLabel(activeReasoningOverride)}`
+                      : selectedModelInfo?.reasoningEffort
+                        ? `Reasoning effort: Model default (${formatReasoningLabel(selectedModelInfo.reasoningEffort)})`
+                        : "Reasoning effort (model default)"}
+                    class="flex h-8 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors cursor-pointer {activeReasoningOverride ||
+                    reasoningMenuOpen
+                      ? 'border-accent bg-accent/10 text-accent'
+                      : 'border-line bg-bg-elevated text-fg-muted hover:text-fg hover:bg-bg-hover'}"
+                  >
+                    <Brain size={14} class="shrink-0" />
+                    {#if activeReasoningShortLabel}
+                      <span class="font-mono text-[11px]">{activeReasoningShortLabel}</span>
+                    {/if}
+                    <ChevronUp
+                      size={12}
+                      class="shrink-0 opacity-70 transition-transform duration-150 {reasoningMenuOpen
+                        ? 'rotate-180'
+                        : ''}"
+                    />
+                  </button>
+
+                  {#if reasoningMenuOpen}
+                    <!-- svelte-ignore a11y_no_static_element_interactions -->
+                    <!-- svelte-ignore a11y_click_events_have_key_events -->
+                    <div
+                      class="fixed inset-0 z-40"
+                      onclick={() => (reasoningMenuOpen = false)}
+                    ></div>
+                    <div
+                      role="listbox"
+                      aria-label="Reasoning effort options"
+                      transition:fly={{ y: 6, duration: 140 }}
+                      class="absolute bottom-full right-0 mb-1.5 z-50 w-44 rounded-xl border border-line bg-bg-elevated p-1 shadow-2xl space-y-0.5 text-xs"
+                    >
+                      <div class="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
+                        Reasoning Effort
+                      </div>
+                      {#each REASONING_OPTIONS as opt (opt.value)}
+                        {@const isSelected = activeReasoningOverride === opt.value}
+                        <button
+                          type="button"
+                          role="option"
+                          aria-selected={isSelected}
+                          onclick={() => selectReasoningEffort(opt.value)}
+                          class="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors cursor-pointer {isSelected
+                            ? 'bg-accent/15 text-accent font-medium'
+                            : 'text-fg hover:bg-bg-hover'}"
+                        >
+                          <span class="truncate">
+                            {#if opt.value === "" && selectedModelInfo?.reasoningEffort}
+                              Default ({formatReasoningLabel(selectedModelInfo.reasoningEffort)})
+                            {:else}
+                              {opt.label}
+                            {/if}
+                          </span>
+                          {#if isSelected}
+                            <Check size={13} class="shrink-0 text-accent" />
+                          {/if}
+                        </button>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+              {/if}
+              <div class="relative" data-approval-mode-control>
+                <button
+                  type="button"
+                  onclick={() => {
+                    reasoningMenuOpen = false;
+                    approvalMenuOpen = !approvalMenuOpen;
+                  }}
+                  aria-label="Approval prompt frequency"
+                  aria-haspopup="listbox"
+                  aria-expanded={approvalMenuOpen}
+                  data-approval-mode-trigger
+                  data-approval-mode={activeApprovalMode}
+                  title={`Approval prompts (this chat): ${activeApprovalOption.label}: ${activeApprovalOption.description}`}
+                  class="flex h-8 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors cursor-pointer {activeApprovalMode ===
+                  'never'
+                    ? 'border-warning/60 bg-warning/10 text-warning'
+                    : activeApprovalMode === 'ask' || approvalMenuOpen
+                      ? 'border-accent bg-accent/10 text-accent'
+                      : 'border-line bg-bg-elevated text-fg-muted hover:text-fg hover:bg-bg-hover'}"
+                >
+                  {#if activeApprovalMode === "ask"}
+                    <ShieldCheck size={14} class="shrink-0" />
+                  {:else if activeApprovalMode === "never"}
+                    <ShieldOff size={14} class="shrink-0" />
+                  {:else}
+                    <ShieldAlert size={14} class="shrink-0" />
+                  {/if}
+                  <ChevronUp
+                    size={12}
+                    class="shrink-0 opacity-70 transition-transform duration-150 {approvalMenuOpen
+                      ? 'rotate-180'
+                      : ''}"
+                  />
+                </button>
+
+                {#if approvalMenuOpen}
+                  <!-- svelte-ignore a11y_no_static_element_interactions -->
+                  <!-- svelte-ignore a11y_click_events_have_key_events -->
+                  <div
+                    class="fixed inset-0 z-40"
+                    onclick={() => (approvalMenuOpen = false)}
+                  ></div>
+                  <div
+                    role="listbox"
+                    aria-label="Approval prompt frequency options"
+                    data-approval-mode-menu
+                    transition:fly={{ y: 6, duration: 140 }}
+                    class="absolute bottom-full right-0 mb-1.5 z-50 w-64 rounded-xl border border-line bg-bg-elevated p-1 shadow-2xl space-y-0.5 text-xs"
+                  >
+                    <div class="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
+                      Approval Prompts (This Chat)
+                    </div>
+                    {#each APPROVAL_MODE_OPTIONS as opt (opt.value)}
+                      {@const isSelected = activeApprovalMode === opt.value}
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        data-approval-option={opt.value}
+                        onclick={() => selectApprovalMode(opt.value)}
+                        class="flex w-full items-start justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors cursor-pointer {isSelected
+                          ? opt.value === 'never'
+                            ? 'bg-warning/15 text-warning font-medium'
+                            : 'bg-accent/15 text-accent font-medium'
+                          : 'text-fg hover:bg-bg-hover'}"
+                      >
+                        <div class="flex items-start gap-2 min-w-0">
+                          {#if opt.value === "ask"}
+                            <ShieldCheck size={14} class="mt-0.5 shrink-0 {isSelected ? 'text-accent' : 'text-fg-muted'}" />
+                          {:else if opt.value === "never"}
+                            <ShieldOff size={14} class="mt-0.5 shrink-0 {isSelected ? 'text-warning' : 'text-warning/80'}" />
+                          {:else}
+                            <ShieldAlert size={14} class="mt-0.5 shrink-0 {isSelected ? 'text-accent' : 'text-fg-muted'}" />
+                          {/if}
+                          <div class="min-w-0">
+                            <div class="truncate leading-tight">{opt.label}</div>
+                            <div class="text-[10px] font-normal text-fg-subtle leading-snug mt-0.5">
+                              {opt.description}
+                            </div>
+                          </div>
+                        </div>
+                        {#if isSelected}
+                          <Check
+                            size={13}
+                            class="mt-0.5 shrink-0 {opt.value === 'never' ? 'text-warning' : 'text-accent'}"
+                          />
+                        {/if}
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+              <Button
+                variant={isRecording ? "danger" : "default"}
+                outline={!isRecording}
+                size="icon"
+                onclick={toggleVoiceRecording}
+                disabled={isTranscribing}
+                aria-label={isRecording ? "Stop voice input" : "Start voice input (STT)"}
+                title={isRecording
+                  ? "Stop voice recording"
+                  : isTranscribing
+                    ? "Transcribing voice input..."
+                    : "Voice input (STT)"}
+              >
+                {#if isTranscribing}
+                  <span class="animate-spin text-xs">⟳</span>
+                {:else if isRecording}
+                  <Square size={13} />
+                {:else}
+                  <Mic size={15} />
+                {/if}
+              </Button>
+            </div>
+            {#if chatStore.activeEditingQueuedItem}
+              {@const editingItem = chatStore.activeEditingQueuedItem}
+              <Button
+                variant="ghost"
+                outline
+                onclick={() => chatStore.cancelEditQueuedMessage()}
+                class="px-2.5! py-1.5! h-8 text-xs font-medium"
+              >
+                Cancel
+              </Button>
+              <Button
+                variant="accent"
+                onclick={handleSend}
+                disabled={(!chatStore.draftText.trim() &&
+                  chatStore.pendingAttachments.length === 0) ||
+                  isUploading}
+                aria-label="Save queued message"
+                class="px-3! py-1.5! h-8 text-xs font-semibold"
+              >
+                Save #{editingItem.index + 1}
+              </Button>
+              {#if chatStore.isStreaming}
+                <Button
+                  variant="danger"
+                  onclick={() => chatStore.stop()}
+                  aria-label="Stop generating"
+                  class="px-3! py-1.5! h-8 text-xs font-semibold"
+                >
+                  <Square size={13} />
+                  Stop
+                </Button>
+              {/if}
+            {:else if chatStore.isStreaming}
+              {#if chatStore.draftText.trim() || chatStore.pendingAttachments.length > 0}
+                <Button
+                  variant="default"
+                  outline
+                  onclick={handleSend}
+                  disabled={isUploading}
+                  aria-label="Queue follow-up message"
+                  title="Send automatically when current response finishes"
+                  class="px-2.5! py-1.5! h-8 text-xs font-medium"
+                >
+                  <Clock size={12} />
+                  Queue
+                </Button>
+              {/if}
               <Button
                 variant="danger"
                 onclick={() => chatStore.stop()}
@@ -1535,45 +1811,21 @@
                 <Square size={13} />
                 Stop
               </Button>
-            {/if}
-          {:else if chatStore.isStreaming}
-            {#if chatStore.draftText.trim() || chatStore.pendingAttachments.length > 0}
+            {:else}
               <Button
-                variant="default"
-                outline
+                variant="accent"
                 onclick={handleSend}
-                disabled={isUploading}
-                aria-label="Queue follow-up message"
-                title="Send automatically when current response finishes"
-                class="px-2.5! py-1.5! h-8 text-xs font-medium"
+                disabled={(!chatStore.draftText.trim() &&
+                  chatStore.pendingAttachments.length === 0) ||
+                  isUploading}
+                aria-label="Send message"
+                class="px-3! py-1.5! h-8 text-xs font-semibold"
               >
-                <Clock size={12} />
-                Queue
+                <Send size={13} />
+                Send
               </Button>
             {/if}
-            <Button
-              variant="danger"
-              onclick={() => chatStore.stop()}
-              aria-label="Stop generating"
-              class="px-3! py-1.5! h-8 text-xs font-semibold"
-            >
-              <Square size={13} />
-              Stop
-            </Button>
-          {:else}
-            <Button
-              variant="accent"
-              onclick={handleSend}
-              disabled={(!chatStore.draftText.trim() &&
-                chatStore.pendingAttachments.length === 0) ||
-                isUploading}
-              aria-label="Send message"
-              class="px-3! py-1.5! h-8 text-xs font-semibold"
-            >
-              <Send size={13} />
-              Send
-            </Button>
-          {/if}
+          </div>
         </div>
       </div>
     </div>

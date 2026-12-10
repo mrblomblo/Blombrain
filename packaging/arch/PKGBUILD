@@ -1,0 +1,70 @@
+# Maintainer: Blombrain
+pkgname=blombrain
+pkgver=0.8.6
+pkgrel=1
+pkgdesc="Local-first LLM desktop & web workspace"
+arch=('x86_64' 'aarch64')
+url="https://blombrain.app"
+license=('MIT')
+depends=(
+  'cairo'
+  'dbus'
+  'gdk-pixbuf2'
+  'glib2'
+  'gtk3'
+  'hicolor-icon-theme'
+  'libsoup3'
+  'pango'
+  'webkit2gtk-4.1'
+)
+optdepends=(
+  'bubblewrap: lightweight Linux workspace command sandbox'
+  'docker: container-based workspace command sandbox'
+  'pipewire: native microphone recording (pw-record)'
+  'alsa-utils: fallback microphone recording (arecord)'
+)
+# CRITICAL: never strip blombrain-backend because it is a Node SEA binary
+# with an injected JS bundle blob that `strip` would destroy.
+options=('!strip' '!debug')
+
+package() {
+  local stage="${BLOMBRAIN_STAGE_DIR:-${startdir}/stage}"
+  if [[ ! -d "${stage}" ]]; then
+    echo "Error: staging directory not found at ${stage}. Run 'npm run build:arch' from the repo root." >&2
+    return 1
+  fi
+
+  install -Dm755 "${stage}/usr/bin/blombrain" "${pkgdir}/usr/bin/blombrain"
+  install -Dm755 "${stage}/usr/bin/blombrain-backend" "${pkgdir}/usr/bin/blombrain-backend"
+
+  install -dm755 "${pkgdir}/usr/lib/Blombrain/resources"
+  cp -r --no-preserve=ownership "${stage}/usr/lib/Blombrain/resources/." "${pkgdir}/usr/lib/Blombrain/resources/"
+
+  install -Dm644 "${stage}/usr/share/applications/blombrain.desktop" \
+    "${pkgdir}/usr/share/applications/blombrain.desktop"
+
+  if [[ -f "${stage}/usr/share/icons/hicolor/32x32/apps/blombrain.png" ]]; then
+    install -Dm644 "${stage}/usr/share/icons/hicolor/32x32/apps/blombrain.png" \
+      "${pkgdir}/usr/share/icons/hicolor/32x32/apps/blombrain.png"
+  fi
+  if [[ -f "${stage}/usr/share/icons/hicolor/128x128/apps/blombrain.png" ]]; then
+    install -Dm644 "${stage}/usr/share/icons/hicolor/128x128/apps/blombrain.png" \
+      "${pkgdir}/usr/share/icons/hicolor/128x128/apps/blombrain.png"
+  fi
+  if [[ -f "${stage}/usr/share/icons/hicolor/256x256/apps/blombrain.png" ]]; then
+    install -Dm644 "${stage}/usr/share/icons/hicolor/256x256/apps/blombrain.png" \
+      "${pkgdir}/usr/share/icons/hicolor/256x256/apps/blombrain.png"
+  fi
+  if [[ -f "${stage}/usr/share/icons/hicolor/512x512/apps/blombrain.png" ]]; then
+    install -Dm644 "${stage}/usr/share/icons/hicolor/512x512/apps/blombrain.png" \
+      "${pkgdir}/usr/share/icons/hicolor/512x512/apps/blombrain.png"
+  fi
+  if [[ -f "${stage}/usr/share/pixmaps/blombrain.png" ]]; then
+    install -Dm644 "${stage}/usr/share/pixmaps/blombrain.png" \
+      "${pkgdir}/usr/share/pixmaps/blombrain.png"
+  fi
+  if [[ -f "${stage}/usr/lib/Blombrain/resources/LICENSES.md" ]]; then
+    install -Dm644 "${stage}/usr/lib/Blombrain/resources/LICENSES.md" \
+      "${pkgdir}/usr/share/licenses/${pkgname}/LICENSES.md"
+  fi
+}

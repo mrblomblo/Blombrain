@@ -11,9 +11,16 @@
     Square,
     Pin,
     Brain,
+    Bot,
   } from "@lucide/svelte";
   import { slide } from "svelte/transition";
   import ToggleSwitch from "./ui/ToggleSwitch.svelte";
+
+  let {
+    triggerClass = "inline-flex",
+  }: {
+    triggerClass?: string;
+  } = $props();
 
   let isOpen = $state(false);
   let wrapperEl: HTMLDivElement | undefined = $state();
@@ -58,6 +65,10 @@
     isOpen = !isOpen;
   }
 
+  export function open() {
+    isOpen = true;
+  }
+
   function handleOutsideClick(e: MouseEvent) {
     if (!isOpen) return;
     if (wrapperEl && e.composedPath().includes(wrapperEl)) return;
@@ -73,9 +84,9 @@
 
 <svelte:document onclick={handleOutsideClick} onkeydown={handleKeydown} />
 
-<div bind:this={wrapperEl} class="relative">
+<div bind:this={wrapperEl} class="@[460px]:relative">
   <!-- Trigger Button (same style as the paperclip) -->
-  <div class="relative inline-flex">
+  <div class="relative {triggerClass}">
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <button
@@ -105,10 +116,17 @@
 
   <!-- Panel -->
   {#if isOpen}
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <div
+      class="fixed inset-0 z-40 @[460px]:hidden"
+      onclick={() => (isOpen = false)}
+    ></div>
     <div
       bind:this={panelEl}
+      data-tools-popover-panel
       transition:slide={{ duration: 180, axis: "y" }}
-      class="absolute bottom-full mb-2 left-0 z-50 w-72 rounded-xl border border-line bg-bg-elevated shadow-lg overflow-hidden"
+      class="absolute bottom-full mb-2 left-2 right-2 z-50 @[460px]:left-0 @[460px]:right-auto @[460px]:w-72 rounded-xl border border-line bg-bg-elevated shadow-2xl overflow-hidden"
     >
       <div class="px-3 py-2.5 border-b border-line flex items-center justify-between">
         <div class="flex items-center gap-2">
@@ -140,6 +158,20 @@
           checked={chatStore.conversationMemoryEnabled ?? settingsStore.memoryEnabled}
           onchange={(checked) => chatStore.setConversationMemoryEnabled(checked)}
           label="Toggle persistent memory for this conversation"
+        />
+      </div>
+
+      <!-- Global Subagents Quick Toggle -->
+      <div class="px-3 py-2 border-b border-line flex items-center justify-between bg-bg/40">
+        <div class="flex items-center gap-2">
+          <Bot size={13} class="text-accent shrink-0" />
+          <span class="text-xs font-medium text-fg">Subagents</span>
+        </div>
+        <ToggleSwitch
+          id="popover-subagents-enable-toggle"
+          checked={settingsStore.subagentsEnabled}
+          onchange={(checked) => void settingsStore.update({ subagentsEnabled: checked })}
+          label="Allow the model to spawn subagents"
         />
       </div>
 

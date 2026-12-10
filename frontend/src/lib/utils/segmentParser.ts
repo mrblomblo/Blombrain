@@ -611,6 +611,14 @@ export function extractLiveThinkingPreview(content?: string, maxChars = 220): st
   return combined;
 }
 
+function normalizeWorkFilePath(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  let cleaned = raw.trim().replace(/\\/g, "/");
+  while (cleaned.startsWith("./")) cleaned = cleaned.slice(2);
+  cleaned = cleaned.replace(/\/+$/, "");
+  return cleaned || null;
+}
+
 export function summarizeWorkItems(items: MessageSegment[]): {
   summary: string;
   errorCount: number;
@@ -618,10 +626,12 @@ export function summarizeWorkItems(items: MessageSegment[]): {
   thinkCount: number;
 } {
   let commands = 0;
-  let reads = 0;
+  let subagents = 0;
+  const readFiles = new Set<string>();
+  let listings = 0;
   let searches = 0;
-  let edits = 0;
-  let artifacts = 0;
+  const editedFiles = new Set<string>();
+  const updatedArtifacts = new Set<string>();
   let compactions = 0;
   let otherTools = 0;
   let errorCount = 0;
@@ -640,29 +650,71 @@ export function summarizeWorkItems(items: MessageSegment[]): {
     }
     if (item.type === "tool" && item.execution) {
       toolCount++;
-      if (item.execution.status === "error") errorCount++;
+      const status = item.execution.status;
+      if (status === "error") errorCount++;
+      const succeededOrRunning = status !== "error" && status !== "cancelled";
+      const appliedEdit =
+        status !== "error" && status !== "cancelled" && status !== "awaiting_approval";
+      const args = item.execution.args ?? {};
       const rawName = item.execution.toolName || "";
       const name = rawName.includes("__") ? rawName.split("__").slice(1).join("__") : rawName;
-      if (name === "workspace_run" || name === "execute_skill_script") {
+
+      if (name === "spawn_subagent") {
+        subagents++;
+      } else if (name === "workspace_run" || name === "execute_skill_script") {
         commands++;
-      } else if (name === "workspace_read" || name === "workspace_list") {
-        reads++;
-      } else if (name === "workspace_search") {
+      } else if (name === "workspace_read" || name === "read_file") {
+        if (succeededOrRunning) {
+          const key =
+            normalizeWorkFilePath(name === "read_file" ? args.filename ?? args.path : args.path) ??
+            `__read_${toolCount}`;
+          readFiles.add(key);
+        }
+      } else if (name === "workspace_list" || name === "list_files") {
+        listings++;
+      } else if (name === "workspace_search" || name === "find_in_file") {
         searches++;
       } else if (
         name === "workspace_edit" ||
         name === "workspace_write" ||
         name === "workspace_delete" ||
-        name === "workspace_rename"
+        name === "workspace_rename" ||
+        name === "write_file" ||
+        name === "edit_file"
       ) {
-        edits++;
+        if (appliedEdit) {
+          if (name === "workspace_rename") {
+            const fromKey = normalizeWorkFilePath(args.from_path);
+            const toKey = normalizeWorkFilePath(args.to_path);
+            if (fromKey && editedFiles.has(fromKey)) {
+              editedFiles.delete(fromKey);
+            }
+            editedFiles.add(toKey ?? fromKey ?? `__edit_${toolCount}`);
+          } else {
+            const key =
+              normalizeWorkFilePath(
+                name === "write_file" || name === "edit_file"
+                  ? args.filename ?? args.path
+                  : args.path,
+              ) ?? `__edit_${toolCount}`;
+            editedFiles.add(key);
+          }
+        }
       } else if (
         name === "create_artifact" ||
         name === "update_artifact" ||
         name === "present_artifact" ||
         name === "write_implementation_plan"
       ) {
-        artifacts++;
+        if (succeededOrRunning) {
+          const key =
+            normalizeWorkFilePath(
+              name === "write_implementation_plan"
+                ? "implementation_plan.md"
+                : args.filename ?? args.path,
+            ) ?? `__artifact_${toolCount}`;
+          updatedArtifacts.add(key);
+        }
       } else if (
         name === "checklist_set" ||
         name === "checklist_update" ||
@@ -678,12 +730,20 @@ export function summarizeWorkItems(items: MessageSegment[]): {
     }
   }
 
+  const readCount = readFiles.size;
+  const editCount = editedFiles.size;
+  const artifactCount = updatedArtifacts.size;
+
   const phrases: string[] = [];
+  if (subagents > 0) phrases.push(`ran ${subagents} ${subagents === 1 ? "subagent" : "subagents"}`);
   if (commands > 0) phrases.push(`ran ${commands} ${commands === 1 ? "command" : "commands"}`);
-  if (reads > 0) phrases.push(`read ${reads} ${reads === 1 ? "file" : "files"}`);
+  if (readCount > 0) phrases.push(`read ${readCount} ${readCount === 1 ? "file" : "files"}`);
   if (searches > 0) phrases.push(`searched ${searches === 1 ? "workspace" : `${searches} times`}`);
-  if (edits > 0) phrases.push(`edited ${edits} ${edits === 1 ? "file" : "files"}`);
-  if (artifacts > 0) phrases.push(`updated ${artifacts} ${artifacts === 1 ? "artifact" : "artifacts"}`);
+  if (listings > 0 && readCount === 0 && searches === 0) {
+    phrases.push(listings === 1 ? "listed files" : `listed ${listings} folders`);
+  }
+  if (editCount > 0) phrases.push(`edited ${editCount} ${editCount === 1 ? "file" : "files"}`);
+  if (artifactCount > 0) phrases.push(`updated ${artifactCount} ${artifactCount === 1 ? "artifact" : "artifacts"}`);
   if (compactions > 0) {
     phrases.push(compactions === 1 ? "compacted context" : `compacted context ${compactions} times`);
   }

@@ -11,17 +11,23 @@
     Plus,
     X,
     Terminal,
+    Bot,
+    Loader2,
+    EllipsisVertical,
+    FolderOpen,
   } from "@lucide/svelte";
   import { fly, fade } from "svelte/transition";
   import { quintOut, cubicOut } from "svelte/easing";
   import ChatInput from "./lib/components/ChatInput.svelte";
   import ChecklistBar from "./lib/components/ChecklistBar.svelte";
+  import SubagentApprovalBar from "./lib/components/SubagentApprovalBar.svelte";
   import ChatMessageList from "./lib/components/ChatMessageList.svelte";
   import ModelPicker from "./lib/components/ModelPicker.svelte";
   import Sidebar from "./lib/components/Sidebar.svelte";
   import AttachmentModal from "./lib/components/AttachmentModal.svelte";
   import ConfirmModal from "./lib/components/ConfirmModal.svelte";
   import ArtifactPanel from "./lib/components/ArtifactPanel.svelte";
+  import SubagentPanel from "./lib/components/SubagentPanel.svelte";
   import TerminalPanel from "./lib/components/TerminalPanel.svelte";
   import LoginScreen from "./lib/components/LoginScreen.svelte";
   import CommandPaletteModal from "./lib/components/CommandPaletteModal.svelte";
@@ -39,6 +45,8 @@
   } from "./lib/stores/chat.svelte";
   import { settingsStore } from "./lib/stores/settings.svelte";
   import { artifactStore } from "./lib/stores/artifact.svelte";
+  import { sidePanelStore } from "./lib/stores/sidePanel.svelte";
+  import { subagentStore } from "./lib/stores/subagents.svelte";
   import { terminalStore } from "./lib/stores/terminal.svelte";
   import { authStore, checkAuth } from "./lib/stores/auth.svelte";
   import { desktopWindow } from "./lib/stores/window.svelte";
@@ -65,6 +73,8 @@
   let promptTemplatesOpen = $state(false);
   let showSessionParams = $state(false);
   let showScratchpad = $state(false);
+  let showHeaderOverflow = $state(false);
+  let workspacePopoverRef: WorkspacePopover | undefined = $state();
   let newScratchKey = $state("");
   let newScratchContent = $state("");
   let mobileSidebarOpen = $state(false);
@@ -106,8 +116,8 @@
       settingsOpen = !settingsOpen;
     } else if (key === ".") {
       e.preventDefault();
-      if (artifactStore.isOpen) {
-        artifactStore.close();
+      if (sidePanelStore.isOpen) {
+        sidePanelStore.close();
       } else if (artifactStore.conversationArtifacts.length > 0) {
         const first = artifactStore.conversationArtifacts[0];
         artifactStore.loadArtifact(
@@ -117,6 +127,8 @@
           first.title,
           first.language,
         );
+      } else if (subagentStore.hasRuns) {
+        subagentStore.openPanel();
       }
     } else if (key === "f") {
       if (desktopWindow.activeModalCount === 0 && chatStore.activePath.length > 0) {
@@ -342,8 +354,8 @@
       >
         <!-- Main Content Pane -->
         <main
-          class="relative flex min-w-0 flex-1 flex-col h-full overflow-hidden transition-all duration-300 ease-in-out {artifactStore.isOpen &&
-          !artifactStore.effectiveExpanded
+          class="relative flex min-w-0 flex-1 flex-col h-full overflow-hidden transition-all duration-300 ease-in-out {sidePanelStore.isOpen &&
+          !sidePanelStore.effectiveExpanded
             ? 'lg:mr-[48%]'
             : ''}"
         >
@@ -363,12 +375,15 @@
               </button>
 
               <!-- Model Picker -->
-              <div class="shrink-0 max-w-[260px]">
+              <div class="min-w-0 flex-1 @[540px]:flex-initial max-w-[260px]">
                 <ModelPicker />
               </div>
 
               <!-- Per-Conversation Project Workspace Popover -->
-              <WorkspacePopover />
+              <WorkspacePopover
+                bind:this={workspacePopoverRef}
+                triggerClass="hidden @[540px]:flex"
+              />
 
               <!-- Per-Conversation Session Parameters Override Popover -->
               <div class="relative shrink-0">
@@ -376,12 +391,15 @@
                   type="button"
                   onclick={() => {
                     showSessionParams = !showSessionParams;
-                    if (showSessionParams) showScratchpad = false;
+                    if (showSessionParams) {
+                      showScratchpad = false;
+                      showHeaderOverflow = false;
+                    }
                   }}
                   aria-label="Chat session parameters"
                   aria-expanded={showSessionParams}
                   title="Per-chat sampling and system prompt overrides"
-                  class="flex h-8 items-center gap-1.5 rounded-lg border px-2 text-xs transition-colors cursor-pointer {hasSessionOverrides ||
+                  class="hidden @[540px]:flex h-8 items-center gap-1.5 rounded-lg border px-2 text-xs transition-colors cursor-pointer {hasSessionOverrides ||
                   showSessionParams
                     ? 'border-accent text-accent bg-accent/10'
                     : 'border-line bg-bg-elevated text-fg-muted hover:text-fg hover:bg-bg-hover'}"
@@ -401,7 +419,7 @@
                   <div
                     data-tauri-drag-region={desktopWindow.isTauri ? "false" : undefined}
                     transition:fly={{ y: -6, duration: 150 }}
-                    class="absolute left-0 top-full mt-1.5 z-50 w-72 sm:w-80 rounded-xl border border-line bg-bg-elevated p-3.5 shadow-2xl space-y-3 text-xs"
+                    class="fixed inset-x-2 top-15 z-50 w-auto sm:absolute sm:inset-x-auto sm:left-0 sm:top-full sm:mt-1.5 sm:w-80 rounded-xl border border-line bg-bg-elevated p-3.5 shadow-2xl space-y-3 text-xs"
                   >
                     <div class="flex items-center justify-between border-b border-line pb-2">
                       <span class="font-semibold text-fg">Chat Session Overrides</span>
@@ -528,12 +546,15 @@
                     type="button"
                     onclick={() => {
                       showScratchpad = !showScratchpad;
-                      if (showScratchpad) showSessionParams = false;
+                      if (showScratchpad) {
+                        showSessionParams = false;
+                        showHeaderOverflow = false;
+                      }
                     }}
                     aria-label="Conversation scratchpad"
                     aria-expanded={showScratchpad}
                     title="View ephemeral conversation scratchpad notes"
-                    class="flex h-8 items-center gap-1.5 rounded-lg border px-2 text-xs transition-colors cursor-pointer {showScratchpad
+                    class="hidden @[540px]:flex h-8 items-center gap-1.5 rounded-lg border px-2 text-xs transition-colors cursor-pointer {showScratchpad
                       ? 'border-accent text-accent bg-accent/10'
                       : 'border-line bg-bg-elevated text-fg-muted hover:text-fg hover:bg-bg-hover'}"
                   >
@@ -555,7 +576,7 @@
                     <div
                       data-tauri-drag-region={desktopWindow.isTauri ? "false" : undefined}
                       transition:fly={{ y: -6, duration: 150 }}
-                      class="absolute left-0 top-full mt-1.5 z-50 w-80 rounded-xl border border-line bg-bg-elevated p-3.5 shadow-2xl space-y-2.5 text-xs"
+                      class="fixed inset-x-2 top-15 z-50 w-auto sm:absolute sm:inset-x-auto sm:left-0 sm:top-full sm:mt-1.5 sm:w-80 rounded-xl border border-line bg-bg-elevated p-3.5 shadow-2xl space-y-2.5 text-xs"
                     >
                       <div class="flex items-center justify-between border-b border-line pb-2">
                         <span class="font-semibold text-fg">Conversation Scratchpad</span>
@@ -626,78 +647,342 @@
               {/if}
             </div>
 
-            <!-- Right Header Controls: Conversation Artifacts Pill & Command Palette -->
+            <!-- Right Header Controls: Compact Overflow Menu on Small Displays + Inline Controls on Wide Displays -->
             <div class="flex items-center gap-1.5 shrink-0">
-              {#if artifactStore.conversationArtifacts.length > 0}
+              <!-- Wide container inline buttons -->
+              <div class="hidden @[540px]:flex items-center gap-1.5 shrink-0">
+                {#if subagentStore.hasRuns}
+                  <button
+                    type="button"
+                    onclick={() => {
+                      if (sidePanelStore.isOpen && sidePanelStore.activeView === "subagents") {
+                        sidePanelStore.close();
+                      } else {
+                        subagentStore.openPanel();
+                      }
+                    }}
+                    aria-label="Toggle subagents panel"
+                    title="Inspect subagents in this conversation"
+                    class="flex h-8 items-center gap-1.5 rounded-lg border px-2 text-xs transition-colors cursor-pointer {sidePanelStore.isOpen &&
+                    sidePanelStore.activeView === 'subagents'
+                      ? 'border-accent bg-accent/15 text-accent font-medium'
+                      : subagentStore.activeCount > 0
+                        ? 'border-accent/50 bg-accent/10 text-accent hover:bg-accent/15'
+                        : 'border-line bg-bg-elevated text-fg-muted hover:text-fg hover:bg-bg-hover'}"
+                  >
+                    {#if subagentStore.activeCount > 0}
+                      <Loader2 size={13} class="animate-spin" aria-hidden="true" />
+                    {:else}
+                      <Bot size={13} aria-hidden="true" />
+                    {/if}
+                    <span class="hidden @[640px]:inline">Agents</span>
+                    <span class="hidden @[560px]:inline rounded-full bg-accent/20 px-1.5 py-0.2 font-mono text-[10px] text-accent">
+                      {subagentStore.activeCount > 0
+                        ? subagentStore.activeCount
+                        : subagentStore.runs.length}
+                    </span>
+                  </button>
+                {/if}
+
+                {#if artifactStore.conversationArtifacts.length > 0}
+                  <button
+                    type="button"
+                    onclick={() => {
+                      if (artifactStore.isOpen) {
+                        artifactStore.close();
+                      } else {
+                        const target =
+                          artifactStore.conversationArtifacts.find(
+                            (a) => a.id === artifactStore.activeId,
+                          ) ?? artifactStore.conversationArtifacts[0];
+                        if (target) {
+                          artifactStore.loadArtifact(
+                            target.id,
+                            target.conversationId,
+                            target.filename,
+                            target.title,
+                            target.language,
+                          );
+                        }
+                      }
+                    }}
+                    aria-label="Toggle conversation artifacts panel"
+                    title="Browse artifacts in this conversation (Ctrl+.)"
+                    class="flex h-8 items-center gap-1.5 rounded-lg border px-2 text-xs transition-colors cursor-pointer {artifactStore.isOpen
+                      ? 'border-accent bg-accent/15 text-accent font-medium'
+                      : 'border-line bg-bg-elevated text-fg-muted hover:text-fg hover:bg-bg-hover'}"
+                  >
+                    <Code size={13} />
+                    <span class="hidden @[640px]:inline">Artifacts</span>
+                    <span class="hidden @[560px]:inline rounded-full bg-accent/20 px-1.5 py-0.2 font-mono text-[10px] text-accent">
+                      {artifactStore.conversationArtifacts.length}
+                    </span>
+                  </button>
+                {/if}
+
                 <button
                   type="button"
-                  onclick={() => {
-                    if (artifactStore.isOpen) {
-                      artifactStore.close();
-                    } else {
-                      const target =
-                        artifactStore.conversationArtifacts.find(
-                          (a) => a.id === artifactStore.activeId,
-                        ) ?? artifactStore.conversationArtifacts[0];
-                      if (target) {
-                        artifactStore.loadArtifact(
-                          target.id,
-                          target.conversationId,
-                          target.filename,
-                          target.title,
-                          target.language,
-                        );
-                      }
-                    }
-                  }}
-                  aria-label="Toggle conversation artifacts panel"
-                  title="Browse artifacts in this conversation (Ctrl+.)"
-                  class="flex h-8 items-center gap-1.5 rounded-lg border px-2 text-xs transition-colors cursor-pointer {artifactStore.isOpen
+                  onclick={() =>
+                    void terminalStore.toggle(chatStore.effectiveWorkspacePath, {
+                      readOnly: !chatStore.effectiveWorkspaceWriteEnabled,
+                      allowNetwork: settingsStore.networkToolsEnabled,
+                    })}
+                  aria-label="Toggle bottom terminal panel"
+                  title="Toggle Terminal Panel (Ctrl+J)"
+                  class="flex h-8 items-center gap-1.5 rounded-lg border px-2 text-xs transition-colors cursor-pointer {terminalStore.isOpen
                     ? 'border-accent bg-accent/15 text-accent font-medium'
                     : 'border-line bg-bg-elevated text-fg-muted hover:text-fg hover:bg-bg-hover'}"
                 >
-                  <Code size={13} />
-                  <span class="hidden @[640px]:inline">Artifacts</span>
-                  <span class="hidden @[560px]:inline rounded-full bg-accent/20 px-1.5 py-0.2 font-mono text-[10px] text-accent">
-                    {artifactStore.conversationArtifacts.length}
-                  </span>
+                  <Terminal size={13} />
+                  <span class="hidden @[720px]:inline">Terminal</span>
                 </button>
-              {/if}
 
-              <button
-                type="button"
-                onclick={() =>
-                  void terminalStore.toggle(chatStore.effectiveWorkspacePath, {
-                    readOnly: !chatStore.effectiveWorkspaceWriteEnabled,
-                    allowNetwork: settingsStore.networkToolsEnabled,
-                  })}
-                aria-label="Toggle bottom terminal panel"
-                title="Toggle Terminal Panel (Ctrl+J)"
-                class="flex h-8 items-center gap-1.5 rounded-lg border px-2 text-xs transition-colors cursor-pointer {terminalStore.isOpen
-                  ? 'border-accent bg-accent/15 text-accent font-medium'
-                  : 'border-line bg-bg-elevated text-fg-muted hover:text-fg hover:bg-bg-hover'}"
-              >
-                <Terminal size={13} />
-                <span class="hidden @[720px]:inline">Terminal</span>
-              </button>
+                <button
+                  type="button"
+                  onclick={() => {
+                    commandPaletteView = "commands";
+                    commandPaletteOpen = true;
+                  }}
+                  aria-label="Open command palette and search"
+                  title="Command Palette & Search (Ctrl+K)"
+                  class="flex h-8 items-center gap-1.5 rounded-lg border border-line bg-bg-elevated px-2 text-xs text-fg-muted hover:text-fg hover:bg-bg-hover transition-colors cursor-pointer"
+                >
+                  <Search size={13} />
+                  <kbd class="hidden @[600px]:inline font-mono text-[10px] text-fg-subtle">
+                    Ctrl+K
+                  </kbd>
+                </button>
+              </div>
 
-              <button
-                type="button"
-                onclick={() => {
-                  commandPaletteView = "commands";
-                  commandPaletteOpen = true;
-                }}
-                aria-label="Open command palette and search"
-                title="Command Palette & Search (Ctrl+K)"
-                class="flex h-8 items-center gap-1.5 rounded-lg border border-line bg-bg-elevated px-2 text-xs text-fg-muted hover:text-fg hover:bg-bg-hover transition-colors cursor-pointer"
-              >
-                <Search size={13} />
-                <kbd class="hidden @[600px]:inline font-mono text-[10px] text-fg-subtle">
-                  Ctrl+K
-                </kbd>
-              </button>
+              <!-- Small / narrow container overflow dropdown -->
+              <div class="relative flex @[540px]:hidden shrink-0">
+                <button
+                  type="button"
+                  data-header-overflow-btn
+                  onclick={() => {
+                    showHeaderOverflow = !showHeaderOverflow;
+                    if (showHeaderOverflow) {
+                      showSessionParams = false;
+                      showScratchpad = false;
+                    }
+                  }}
+                  aria-label="More header actions"
+                  aria-haspopup="menu"
+                  aria-expanded={showHeaderOverflow}
+                  title="Workspace, parameters, panels & search"
+                  class="relative flex h-8 w-8 items-center justify-center rounded-lg border text-xs transition-colors cursor-pointer {showHeaderOverflow
+                    ? 'border-accent bg-accent/10 text-accent'
+                    : 'border-line bg-bg-elevated text-fg-muted hover:text-fg hover:bg-bg-hover'}"
+                >
+                  {#if subagentStore.activeCount > 0}
+                    <Loader2 size={14} class="animate-spin" aria-hidden="true" />
+                  {:else}
+                    <EllipsisVertical size={15} aria-hidden="true" />
+                  {/if}
+                </button>
 
-              {#if !artifactStore.isOpen}
+                {#if showHeaderOverflow}
+                  <!-- svelte-ignore a11y_no_static_element_interactions -->
+                  <!-- svelte-ignore a11y_click_events_have_key_events -->
+                  <div
+                    data-tauri-drag-region={desktopWindow.isTauri ? "false" : undefined}
+                    class="fixed inset-0 z-40"
+                    onclick={() => (showHeaderOverflow = false)}
+                  ></div>
+                  <div
+                    role="menu"
+                    aria-label="Header actions"
+                    data-header-overflow-menu
+                    data-tauri-drag-region={desktopWindow.isTauri ? "false" : undefined}
+                    transition:fly={{ y: -6, duration: 140 }}
+                    class="absolute right-0 top-full mt-1.5 z-50 w-56 max-w-[calc(100vw-1rem)] rounded-xl border border-line bg-bg-elevated p-1 shadow-2xl space-y-0.5 text-xs"
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onclick={() => {
+                        showHeaderOverflow = false;
+                        workspacePopoverRef?.open();
+                      }}
+                      class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer text-fg hover:bg-bg-hover"
+                    >
+                      <span class="flex items-center gap-2 min-w-0">
+                        <FolderOpen size={14} class={chatStore.effectiveWorkspacePath ? "text-accent shrink-0" : "text-fg-muted shrink-0"} />
+                        <span class="truncate">
+                          {chatStore.effectiveWorkspacePath
+                            ? chatStore.effectiveWorkspacePath.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "Workspace"
+                            : "Workspace"}
+                        </span>
+                      </span>
+                      {#if chatStore.effectiveWorkspacePath}
+                        <span class="shrink-0 rounded px-1.5 py-0.2 font-mono text-[10px] font-semibold {!chatStore.effectiveWorkspaceWriteEnabled
+                          ? 'bg-bg-inset text-fg-subtle'
+                          : chatStore.effectiveWorkspaceApprovalMode === 'ask'
+                            ? 'bg-accent/20 text-accent'
+                            : 'bg-warning/20 text-warning'}">
+                          {!chatStore.effectiveWorkspaceWriteEnabled
+                            ? "RO"
+                            : chatStore.effectiveWorkspaceApprovalMode === "ask"
+                              ? "ASK"
+                              : "RW"}
+                        </span>
+                      {/if}
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onclick={() => {
+                        showHeaderOverflow = false;
+                        showSessionParams = true;
+                      }}
+                      class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer text-fg hover:bg-bg-hover"
+                    >
+                      <span class="flex items-center gap-2 min-w-0">
+                        <SlidersHorizontal size={14} class={hasSessionOverrides ? "text-accent shrink-0" : "text-fg-muted shrink-0"} />
+                        <span class="truncate">Session Params</span>
+                      </span>
+                      {#if hasSessionOverrides}
+                        <span class="shrink-0 rounded-full bg-accent/20 px-1.5 py-0.2 text-[10px] font-medium text-accent">
+                          Active
+                        </span>
+                      {/if}
+                    </button>
+
+                    {#if chatStore.activeConversationId && chatStore.scratchpadEntries.length > 0}
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onclick={() => {
+                          showHeaderOverflow = false;
+                          showScratchpad = true;
+                        }}
+                        class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer text-fg hover:bg-bg-hover"
+                      >
+                        <span class="flex items-center gap-2 min-w-0">
+                          <StickyNote size={14} class="text-accent shrink-0" />
+                          <span class="truncate">Scratchpad</span>
+                        </span>
+                        <span class="shrink-0 rounded-full bg-accent/20 px-1.5 py-0.2 font-mono text-[10px] text-accent">
+                          {chatStore.scratchpadEntries.length}
+                        </span>
+                      </button>
+                    {/if}
+
+                    <div class="my-1 h-px bg-line/70"></div>
+
+                    {#if subagentStore.hasRuns}
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onclick={() => {
+                          showHeaderOverflow = false;
+                          if (sidePanelStore.isOpen && sidePanelStore.activeView === "subagents") {
+                            sidePanelStore.close();
+                          } else {
+                            subagentStore.openPanel();
+                          }
+                        }}
+                        class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer {sidePanelStore.isOpen && sidePanelStore.activeView === 'subagents'
+                          ? 'bg-accent/15 text-accent font-medium'
+                          : 'text-fg hover:bg-bg-hover'}"
+                      >
+                        <span class="flex items-center gap-2 min-w-0">
+                          {#if subagentStore.activeCount > 0}
+                            <Loader2 size={14} class="animate-spin text-accent shrink-0" />
+                          {:else}
+                            <Bot size={14} class="text-fg-muted shrink-0" />
+                          {/if}
+                          <span class="truncate">Agents</span>
+                        </span>
+                        <span class="shrink-0 rounded-full bg-accent/20 px-1.5 py-0.2 font-mono text-[10px] text-accent">
+                          {subagentStore.activeCount > 0
+                            ? subagentStore.activeCount
+                            : subagentStore.runs.length}
+                        </span>
+                      </button>
+                    {/if}
+
+                    {#if artifactStore.conversationArtifacts.length > 0}
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onclick={() => {
+                          showHeaderOverflow = false;
+                          if (artifactStore.isOpen) {
+                            artifactStore.close();
+                          } else {
+                            const target =
+                              artifactStore.conversationArtifacts.find(
+                                (a) => a.id === artifactStore.activeId,
+                              ) ?? artifactStore.conversationArtifacts[0];
+                            if (target) {
+                              artifactStore.loadArtifact(
+                                target.id,
+                                target.conversationId,
+                                target.filename,
+                                target.title,
+                                target.language,
+                              );
+                            }
+                          }
+                        }}
+                        class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer {artifactStore.isOpen
+                          ? 'bg-accent/15 text-accent font-medium'
+                          : 'text-fg hover:bg-bg-hover'}"
+                      >
+                        <span class="flex items-center gap-2 min-w-0">
+                          <Code size={14} class="text-fg-muted shrink-0" />
+                          <span class="truncate">Artifacts</span>
+                        </span>
+                        <span class="shrink-0 rounded-full bg-accent/20 px-1.5 py-0.2 font-mono text-[10px] text-accent">
+                          {artifactStore.conversationArtifacts.length}
+                        </span>
+                      </button>
+                    {/if}
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onclick={() => {
+                        showHeaderOverflow = false;
+                        void terminalStore.toggle(chatStore.effectiveWorkspacePath, {
+                          readOnly: !chatStore.effectiveWorkspaceWriteEnabled,
+                          allowNetwork: settingsStore.networkToolsEnabled,
+                        });
+                      }}
+                      class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer {terminalStore.isOpen
+                        ? 'bg-accent/15 text-accent font-medium'
+                        : 'text-fg hover:bg-bg-hover'}"
+                    >
+                      <span class="flex items-center gap-2 min-w-0">
+                        <Terminal size={14} class="text-fg-muted shrink-0" />
+                        <span class="truncate">Terminal</span>
+                      </span>
+                      <kbd class="font-mono text-[10px] text-fg-subtle">Ctrl+J</kbd>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onclick={() => {
+                        showHeaderOverflow = false;
+                        commandPaletteView = "commands";
+                        commandPaletteOpen = true;
+                      }}
+                      class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer text-fg hover:bg-bg-hover"
+                    >
+                      <span class="flex items-center gap-2 min-w-0">
+                        <Search size={14} class="text-fg-muted shrink-0" />
+                        <span class="truncate">Search &amp; Commands</span>
+                      </span>
+                      <kbd class="font-mono text-[10px] text-fg-subtle">Ctrl+K</kbd>
+                    </button>
+                  </div>
+                {/if}
+              </div>
+
+              {#if !sidePanelStore.isOpen}
                 <WindowControls />
               {/if}
             </div>
@@ -711,21 +996,26 @@
               out:fly={{ y: 50, duration: 300, opacity: 0, easing: quintOut }}
               class="absolute bottom-0 left-0 right-0 z-20 w-full"
             >
+              <SubagentApprovalBar />
               <ChecklistBar />
               <ChatInput />
             </div>
           {/if}
         </main>
 
-        <!-- Artifact Side Panel (Overlay expanding from right to left) -->
-        {#if artifactStore.isOpen}
+        <!-- Side Panel (Artifacts / Subagents overlay expanding from right to left) -->
+        {#if sidePanelStore.isOpen}
           <aside
             transition:panelFly={{ duration: 300 }}
-            class="absolute right-0 top-0 bottom-0 h-full overflow-hidden bg-bg transition-all duration-300 ease-in-out border-l border-line {artifactStore.effectiveExpanded
+            class="absolute right-0 top-0 bottom-0 h-full overflow-hidden bg-bg transition-all duration-300 ease-in-out border-l border-line {sidePanelStore.effectiveExpanded
               ? 'w-full z-40 shadow-2xl'
               : 'w-full lg:w-[48%] z-30'}"
           >
-            <ArtifactPanel />
+            {#if sidePanelStore.activeView === "subagents" && subagentStore.hasRuns}
+              <SubagentPanel />
+            {:else}
+              <ArtifactPanel />
+            {/if}
           </aside>
         {/if}
       </div>

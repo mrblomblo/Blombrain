@@ -218,12 +218,20 @@ export const checklistSetToolDef: BuiltInToolDefinition = {
     const convId = ctx.conversationId;
     if (!convId) return { content: "Error: conversationId is missing.", isError: true };
 
-    if (!Array.isArray(args.items) || args.items.length === 0) {
+    const rawItems = Array.isArray(args.items)
+      ? args.items
+      : Array.isArray(args.tasks)
+        ? args.tasks
+        : Array.isArray(args.steps)
+          ? args.steps
+          : null;
+
+    if (!rawItems || rawItems.length === 0) {
       return { content: "Error: 'items' must be a non-empty array of checklist steps.", isError: true };
     }
 
     const title = String(args.title ?? "").trim() || "Task Checklist";
-    const checklist = setConversationChecklist(convId, title, args.items);
+    const checklist = setConversationChecklist(convId, title, rawItems);
     const progress = summarizeChecklistProgress(checklist);
 
     ctx.emitEvent?.("checklist_updated", {
@@ -251,7 +259,7 @@ export const checklistUpdateToolDef: BuiltInToolDefinition = {
   name: "checklist_update",
   category: "memory",
   description:
-    "Update the live task checklist mid-turn as you start, complete, add, or remove steps so both you and the user see real-time progress. Accepts a batch 'updates' array and/or shorthand single-item 'id' + 'status'.",
+    "Update the live task checklist mid-turn as you start, complete, add, or remove steps so both you and the user see real-time progress. Accepts a batch 'updates' (or 'items') array and/or shorthand single-item 'id' + 'status'. You can also attach a concise 'note' (e.g. '14/14 tests pass') to any item.",
   parameters: {
     type: "object",
     properties: {
@@ -270,11 +278,11 @@ export const checklistUpdateToolDef: BuiltInToolDefinition = {
       },
       note: {
         type: "string",
-        description: "Shorthand: optional status note for the single item specified by 'id'.",
+        description: "Shorthand: optional status note for the single item specified by 'id' (e.g. '14/14 tests pass'). Pass '' to clear.",
       },
       updates: {
         type: "array",
-        description: "Batch list of item updates to apply.",
+        description: "Batch list of item updates to apply (alias: 'items').",
         items: {
           type: "object",
           properties: {
@@ -284,9 +292,31 @@ export const checklistUpdateToolDef: BuiltInToolDefinition = {
               enum: ["pending", "in_progress", "completed", "skipped"],
             },
             text: { type: "string" },
-            note: { type: "string" },
+            note: {
+              type: "string",
+              description: "Optional brief status note (e.g. '14/14 tests pass').",
+            },
           },
           required: ["id"],
+        },
+      },
+      items: {
+        type: "array",
+        description: "Alias for 'updates': batch list of item updates to apply.",
+        items: {
+          type: "object",
+          properties: {
+            id: { type: "string", description: "Existing checklist item ID." },
+            status: {
+              type: "string",
+              enum: ["pending", "in_progress", "completed", "skipped"],
+            },
+            text: { type: "string" },
+            note: {
+              type: "string",
+              description: "Optional brief status note (e.g. '14/14 tests pass').",
+            },
+          },
         },
       },
       add: {
@@ -336,36 +366,91 @@ export const checklistUpdateToolDef: BuiltInToolDefinition = {
       };
     }
 
+    const extractUpdateEntry = (u: Record<string, any>) => {
+      const rawId = u.id ?? u.item_id ?? u.itemId ?? u.step_id ?? u.stepId ?? u.index;
+      const rawStatus = u.status ?? u.state;
+      const rawText = u.text ?? u.label ?? u.title ?? u.description ?? u.content;
+      const rawNote =
+        u.note !== undefined
+          ? u.note
+          : u.notes !== undefined
+            ? u.notes
+            : u.comment !== undefined
+              ? u.comment
+              : u.details !== undefined
+                ? u.details
+                : u.summary;
+
+      const text = typeof rawText === "string" ? rawText : undefined;
+      const note =
+        rawNote === null
+          ? null
+          : typeof rawNote === "string"
+            ? rawNote
+            : undefined;
+
+      return {
+        id: rawId !== undefined && rawId !== null ? String(rawId).trim() : "",
+        status: rawStatus,
+        text,
+        note,
+      };
+    };
+
     const updates: Array<{ id: string; status?: unknown; text?: string; note?: string | null }> = [];
-    if (Array.isArray(args.updates)) {
-      for (const u of args.updates) {
-        if (u && typeof u === "object" && u.id !== undefined) {
-          updates.push({
-            id: String(u.id),
-            status: u.status,
-            text: typeof u.text === "string" ? u.text : undefined,
-            note: u.note === null ? null : typeof u.note === "string" ? u.note : undefined,
-          });
+    const inferredAdds: unknown[] = [];
+
+    const batchSources = [args.updates, args.items, args.tasks, args.steps, args.changes];
+    for (const src of batchSources) {
+      const list = Array.isArray(src) ? src : src && typeof src === "object" ? [src] : [];
+      for (const entry of list) {
+        if (typeof entry === "string" && entry.trim()) {
+          inferredAdds.push(entry.trim());
+          continue;
+        }
+        if (!entry || typeof entry !== "object") continue;
+        const parsed = extractUpdateEntry(entry as Record<string, any>);
+        if (parsed.id) {
+          updates.push(parsed);
+        } else if (parsed.text) {
+          inferredAdds.push(entry);
         }
       }
     }
-    if (args.id !== undefined && String(args.id).trim()) {
-      updates.push({
-        id: String(args.id),
-        status: args.status,
-        text: typeof args.text === "string" ? args.text : undefined,
-        note: args.note === null ? null : typeof args.note === "string" ? args.note : undefined,
+
+    const topId = args.id ?? args.item_id ?? args.itemId ?? args.step_id ?? args.stepId;
+    if (topId !== undefined && topId !== null && String(topId).trim()) {
+      const parsed = extractUpdateEntry({
+        id: topId,
+        status: args.status ?? args.state,
+        text: args.text ?? args.label ?? args.description ?? args.content,
+        note: args.note ?? args.notes ?? args.comment ?? args.details ?? args.summary,
       });
+      if (parsed.id) {
+        updates.push(parsed);
+      }
     }
 
-    const hasAdd = Array.isArray(args.add) && args.add.length > 0;
-    const hasRemove = Array.isArray(args.remove) && args.remove.length > 0;
+    const explicitAdds = Array.isArray(args.add)
+      ? args.add
+      : args.add !== undefined && args.add !== null
+        ? [args.add]
+        : [];
+    const combinedAdd = [...explicitAdds, ...inferredAdds];
+    const hasAdd = combinedAdd.length > 0;
+
+    const normalizedRemove = Array.isArray(args.remove)
+      ? args.remove.map((r: unknown) => String(r)).filter(Boolean)
+      : typeof args.remove === "string" || typeof args.remove === "number"
+        ? [String(args.remove)]
+        : [];
+    const hasRemove = normalizedRemove.length > 0;
     const hasTitle = typeof args.title === "string" && args.title.trim().length > 0;
 
     if (updates.length === 0 && !hasAdd && !hasRemove && !hasTitle) {
       return {
         content:
-          "Error: Provide 'updates' (or shorthand 'id' + 'status'), 'add', 'remove', 'title', or 'clear: true'.",
+          "Error: Provide 'updates' or 'items' (or shorthand 'id' + 'status'), 'add', 'remove', 'title', or 'clear: true'.",
         isError: true,
       };
     }
@@ -373,8 +458,8 @@ export const checklistUpdateToolDef: BuiltInToolDefinition = {
     const res = updateConversationChecklist(convId, {
       title: hasTitle ? args.title : undefined,
       updates,
-      add: hasAdd ? args.add : undefined,
-      remove: hasRemove ? args.remove : undefined,
+      add: hasAdd ? combinedAdd : undefined,
+      remove: hasRemove ? normalizedRemove : undefined,
     });
 
     if ("error" in res) {

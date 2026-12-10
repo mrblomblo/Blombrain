@@ -40,6 +40,12 @@
 
   const RECENT_WORKSPACES_KEY = "blombrain_recent_workspaces";
 
+  let {
+    triggerClass = "flex",
+  }: {
+    triggerClass?: string;
+  } = $props();
+
   let isOpen = $state(false);
   let activeTab = $state<"config" | "files" | "checkpoints">("config");
   let pathInput = $state("");
@@ -430,6 +436,11 @@
       revertingId = null;
     }
   }
+  export function open() {
+    if (!isOpen) {
+      openPopover();
+    }
+  }
 </script>
 
 <div class="relative shrink-0">
@@ -441,7 +452,7 @@
     title={effectivePath
       ? `Workspace: ${effectivePath} (${!effectiveWrite ? "Read-Only" : effectiveApproval === "ask" ? "Ask Before Writing" : "Read-Write"}${source === "folder" ? ", inherited from folder" : ""})`
       : "Attach a local project directory as workspace"}
-    class="flex h-8 items-center gap-1.5 rounded-lg border px-2 text-xs transition-colors cursor-pointer {effectivePath ||
+    class="{triggerClass} h-8 items-center gap-1.5 rounded-lg border px-2 text-xs transition-colors cursor-pointer {effectivePath ||
     isOpen
       ? 'border-accent text-accent bg-accent/10'
       : 'border-line bg-bg-elevated text-fg-muted hover:text-fg hover:bg-bg-hover'}"
@@ -482,7 +493,7 @@
     <div
       data-tauri-drag-region={desktopWindow.isTauri ? "false" : undefined}
       transition:fly={{ y: -6, duration: 150 }}
-      class="absolute left-0 top-full mt-1.5 z-50 w-80 sm:w-[420px] rounded-xl border border-line bg-bg-elevated p-3.5 shadow-2xl space-y-3 text-xs"
+      class="fixed inset-x-2 top-15 z-50 w-auto sm:absolute sm:inset-x-auto sm:left-0 sm:top-full sm:mt-1.5 sm:w-[420px] max-h-[calc(100vh-5rem)] overflow-y-auto rounded-xl border border-line bg-bg-elevated p-3.5 shadow-2xl space-y-3 text-xs"
     >
       <div class="flex items-center justify-between border-b border-line pb-2">
         <div class="flex items-center gap-1.5">

@@ -44,6 +44,13 @@ class SettingsStore {
   sandboxProvider = $state<SandboxProviderMode>("auto");
   sandboxDockerImage = $state<string>("alpine:3.21");
   sandboxAllowUnsandboxed = $state<boolean>(false);
+  subagentsEnabled = $state<boolean>(false);
+  subagentMaxConcurrent = $state<number>(2);
+  subagentMaxToolRounds = $state<number>(60);
+  subagentTimeoutSec = $state<number>(900);
+  subagentAllowedModels = $state<string[]>([]);
+  subagentDefaultModel = $state<string | null>(null);
+  subagentAllowMcp = $state<boolean>(true);
   loaded = $state(false);
 
   async init() {
@@ -81,6 +88,13 @@ class SettingsStore {
       this.sandboxProvider = data.sandboxProvider ?? "auto";
       this.sandboxDockerImage = data.sandboxDockerImage ?? "alpine:3.21";
       this.sandboxAllowUnsandboxed = !!data.sandboxAllowUnsandboxed;
+      this.subagentsEnabled = !!data.subagentsEnabled;
+      this.subagentMaxConcurrent = data.subagentMaxConcurrent ?? 2;
+      this.subagentMaxToolRounds = data.subagentMaxToolRounds ?? 60;
+      this.subagentTimeoutSec = data.subagentTimeoutSec ?? 900;
+      this.subagentAllowedModels = Array.isArray(data.subagentAllowedModels) ? data.subagentAllowedModels : [];
+      this.subagentDefaultModel = data.subagentDefaultModel ?? null;
+      this.subagentAllowMcp = data.subagentAllowMcp !== undefined ? !!data.subagentAllowMcp : true;
       themeStore.set(this.theme);
       this.loaded = true;
     } catch (err) {
@@ -122,6 +136,13 @@ class SettingsStore {
       sandboxProvider: SandboxProviderMode;
       sandboxDockerImage: string;
       sandboxAllowUnsandboxed: boolean;
+      subagentsEnabled: boolean;
+      subagentMaxConcurrent: number;
+      subagentMaxToolRounds: number;
+      subagentTimeoutSec: number;
+      subagentAllowedModels: string[];
+      subagentDefaultModel: string | null;
+      subagentAllowMcp: boolean;
       password?: string;
     }>,
   ) {
@@ -158,6 +179,13 @@ class SettingsStore {
       sandboxProvider: this.sandboxProvider,
       sandboxDockerImage: this.sandboxDockerImage,
       sandboxAllowUnsandboxed: this.sandboxAllowUnsandboxed,
+      subagentsEnabled: this.subagentsEnabled,
+      subagentMaxConcurrent: this.subagentMaxConcurrent,
+      subagentMaxToolRounds: this.subagentMaxToolRounds,
+      subagentTimeoutSec: this.subagentTimeoutSec,
+      subagentAllowedModels: [...this.subagentAllowedModels],
+      subagentDefaultModel: this.subagentDefaultModel,
+      subagentAllowMcp: this.subagentAllowMcp,
     };
 
     if (patch.userName !== undefined) this.userName = patch.userName;
@@ -195,6 +223,13 @@ class SettingsStore {
     if (patch.sandboxProvider !== undefined) this.sandboxProvider = patch.sandboxProvider;
     if (patch.sandboxDockerImage !== undefined) this.sandboxDockerImage = patch.sandboxDockerImage;
     if (patch.sandboxAllowUnsandboxed !== undefined) this.sandboxAllowUnsandboxed = patch.sandboxAllowUnsandboxed;
+    if (patch.subagentsEnabled !== undefined) this.subagentsEnabled = patch.subagentsEnabled;
+    if (patch.subagentMaxConcurrent !== undefined) this.subagentMaxConcurrent = patch.subagentMaxConcurrent;
+    if (patch.subagentMaxToolRounds !== undefined) this.subagentMaxToolRounds = patch.subagentMaxToolRounds;
+    if (patch.subagentTimeoutSec !== undefined) this.subagentTimeoutSec = patch.subagentTimeoutSec;
+    if (patch.subagentAllowedModels !== undefined) this.subagentAllowedModels = [...patch.subagentAllowedModels];
+    if (patch.subagentDefaultModel !== undefined) this.subagentDefaultModel = patch.subagentDefaultModel;
+    if (patch.subagentAllowMcp !== undefined) this.subagentAllowMcp = patch.subagentAllowMcp;
 
     try {
       await updateGlobalSettings(patch);
@@ -232,6 +267,13 @@ class SettingsStore {
       this.sandboxProvider = prev.sandboxProvider;
       this.sandboxDockerImage = prev.sandboxDockerImage;
       this.sandboxAllowUnsandboxed = prev.sandboxAllowUnsandboxed;
+      this.subagentsEnabled = prev.subagentsEnabled;
+      this.subagentMaxConcurrent = prev.subagentMaxConcurrent;
+      this.subagentMaxToolRounds = prev.subagentMaxToolRounds;
+      this.subagentTimeoutSec = prev.subagentTimeoutSec;
+      this.subagentAllowedModels = prev.subagentAllowedModels;
+      this.subagentDefaultModel = prev.subagentDefaultModel;
+      this.subagentAllowMcp = prev.subagentAllowMcp;
       console.error("Failed to persist settings to server:", err);
       throw err;
     }

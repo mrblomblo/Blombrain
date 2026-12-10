@@ -8,6 +8,7 @@ import cookie from "@fastify/cookie";
 import websocket from "@fastify/websocket";
 import db from "./db.js";
 import { FRONTEND_DIST } from "./paths.js";
+import { APP_VERSION } from "./version.js";
 import { backendsRoutes } from "./routes/backends.js";
 import { modelsRoutes } from "./routes/models.js";
 import { chatRoutes } from "./routes/chat.js";
@@ -25,6 +26,7 @@ import { speechRoutes } from "./routes/speech.js";
 import { promptTemplatesRoutes } from "./routes/promptTemplates.js";
 import { terminalRoutes } from "./routes/terminal.js";
 import { commandRulesRoutes } from "./routes/commandRules.js";
+import { subagentsRoutes } from "./routes/subagents.js";
 import { verifyUploadViewToken } from "./services/uploadTokens.js";
 import { verifyPreviewToken } from "./services/previewTokens.js";
 
@@ -133,7 +135,7 @@ export async function createBlombrainApp(opts: AppServerOptions): Promise<Fastif
   await app.register(websocket);
 
   app.get("/api/health", async (_req, reply) => {
-    return reply.send({ ok: true, desktop: opts.isDesktopInternal });
+    return reply.send({ ok: true, desktop: opts.isDesktopInternal, version: APP_VERSION });
   });
 
   const enforceLoopbackHostHeader = opts.isDesktopInternal || isLoopbackHost(opts.host);
@@ -269,6 +271,7 @@ export async function createBlombrainApp(opts: AppServerOptions): Promise<Fastif
   await app.register(promptTemplatesRoutes);
   await app.register(terminalRoutes);
   await app.register(commandRulesRoutes);
+  await app.register(subagentsRoutes);
 
   if (existsSync(FRONTEND_DIST)) {
     await app.register(fastifyStatic, { root: FRONTEND_DIST });

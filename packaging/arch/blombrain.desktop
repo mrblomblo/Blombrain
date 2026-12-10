@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Blombrain
+Comment=Local-first LLM desktop and web workspace
+Exec=blombrain %U
+Icon=blombrain
+StartupWMClass=blombrain
+Terminal=false
+Type=Application
+Categories=Development;Utility;Network;

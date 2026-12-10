@@ -1,6 +1,6 @@
 [package]
 name = "blombrain"
-version = "0.1.0"
+version = "0.8.6"
 description = "Blombrain desktop application"
 authors = ["Blomblo"]
 edition = "2021"

@@ -389,10 +389,24 @@ fn resolve_login_shell_path() -> String {
 }
 
 fn find_resource(resource_dir: &Path, candidates: &[&str]) -> Option<PathBuf> {
-    for rel in candidates {
-        let p = resource_dir.join(rel);
-        if p.exists() {
-            return Some(p);
+    let mut base_dirs: Vec<PathBuf> = vec![resource_dir.to_path_buf()];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent().and_then(|d| d.parent()) {
+            base_dirs.push(parent.join("lib/Blombrain"));
+            base_dirs.push(parent.join("lib/blombrain"));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        base_dirs.push(PathBuf::from("/usr/lib/Blombrain"));
+        base_dirs.push(PathBuf::from("/usr/lib/blombrain"));
+    }
+    for base in base_dirs {
+        for rel in candidates {
+            let p = base.join(rel);
+            if p.exists() {
+                return Some(p);
+            }
         }
     }
     None

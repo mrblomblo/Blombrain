@@ -38,6 +38,8 @@
     open: boolean;
     onClose: () => void;
   }
+  const appVersion = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.8.6";
+
   const { open, onClose }: Props = $props();
 
   let activeTab = $state<Tab>("general");
@@ -150,7 +152,16 @@
         class="flex flex-col border-b border-line bg-bg pt-4 shrink-0 min-w-0"
       >
         <div class="flex items-center justify-between px-4 sm:px-5">
-          <h2 class="text-base font-semibold text-fg">Settings</h2>
+          <div class="flex items-center gap-2 min-w-0">
+            <h2 class="text-base font-semibold text-fg">Settings</h2>
+            <span
+              data-app-version
+              title={`Blombrain v${appVersion}`}
+              class="rounded-md border border-line bg-bg-inset px-1.5 py-0.5 font-mono text-[11px] font-medium text-fg-subtle select-all"
+            >
+              v{appVersion}
+            </span>
+          </div>
           <Button
             variant="ghost"
             size="icon"

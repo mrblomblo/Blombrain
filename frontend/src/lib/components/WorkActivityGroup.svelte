@@ -125,6 +125,10 @@
       if (name === "checklist_get") {
         return "Reading checklist...";
       }
+      if (name === "spawn_subagent") {
+        const title = typeof ex.args?.title === "string" ? ex.args.title.trim() : "";
+        return title ? `Running subagent "${title}"...` : "Running subagent...";
+      }
       if (name === "workspace_run") {
         const cmd = (ex.commandPreview || (typeof ex.args?.command === "string" ? ex.args.command : "")).trim();
         return cmd ? `Running ${cmd}` : "Running command...";

@@ -29,6 +29,17 @@ function rowToSettings(row: GlobalSettingsRow): GlobalSettingsOut {
       if (Array.isArray(parsed)) disabledBuiltInTools = parsed.map(String);
     } catch { }
   }
+  let subagentAllowedModels: string[] = [];
+  if (row.subagent_allowed_models) {
+    try {
+      const parsed = JSON.parse(row.subagent_allowed_models);
+      if (Array.isArray(parsed)) {
+        subagentAllowedModels = parsed
+          .map((m) => String(m).trim())
+          .filter(Boolean);
+      }
+    } catch { }
+  }
   return {
     id: row.id,
     userName: row.user_name,
@@ -63,6 +74,13 @@ function rowToSettings(row: GlobalSettingsRow): GlobalSettingsOut {
     sandboxProvider: normalizeSandboxProviderPreference(row.sandbox_provider),
     sandboxDockerImage: sanitizeDockerImage(row.sandbox_docker_image),
     sandboxAllowUnsandboxed: !!row.sandbox_allow_unsandboxed,
+    subagentsEnabled: !!row.subagents_enabled,
+    subagentMaxConcurrent: Math.max(1, Math.min(5, Number(row.subagent_max_concurrent ?? 2) || 2)),
+    subagentMaxToolRounds: Math.max(5, Math.min(300, Number(row.subagent_max_tool_rounds ?? 60) || 60)),
+    subagentTimeoutSec: Math.max(30, Math.min(3600, Number(row.subagent_timeout_sec ?? 900) || 900)),
+    subagentAllowedModels,
+    subagentDefaultModel: row.subagent_default_model ?? null,
+    subagentAllowMcp: row.subagent_allow_mcp !== undefined ? !!row.subagent_allow_mcp : true,
   };
 }
 
@@ -264,9 +282,48 @@ export async function settingsRoutes(app: FastifyInstance) {
         ? (body.sandboxAllowUnsandboxed ? 1 : 0)
         : (current.sandbox_allow_unsandboxed ?? 0);
 
+    const subagentsEnabled =
+      body.subagentsEnabled !== undefined
+        ? (body.subagentsEnabled ? 1 : 0)
+        : (current.subagents_enabled ?? 0);
+    const subagentMaxConcurrent =
+      body.subagentMaxConcurrent !== undefined
+        ? Math.max(1, Math.min(5, Math.round(Number(body.subagentMaxConcurrent) || 2)))
+        : (current.subagent_max_concurrent ?? 2);
+    const subagentMaxToolRounds =
+      body.subagentMaxToolRounds !== undefined
+        ? Math.max(5, Math.min(300, Math.round(Number(body.subagentMaxToolRounds) || 60)))
+        : (current.subagent_max_tool_rounds ?? 60);
+    const subagentTimeoutSec =
+      body.subagentTimeoutSec !== undefined
+        ? Math.max(30, Math.min(3600, Math.round(Number(body.subagentTimeoutSec) || 900)))
+        : (current.subagent_timeout_sec ?? 900);
+    const subagentAllowedModels =
+      body.subagentAllowedModels !== undefined
+        ? JSON.stringify(
+            Array.from(
+              new Set(
+                (Array.isArray(body.subagentAllowedModels) ? body.subagentAllowedModels : [])
+                  .map((m) => String(m).trim())
+                  .filter(Boolean)
+              )
+            )
+          )
+        : (current.subagent_allowed_models ?? "[]");
+    const subagentDefaultModel =
+      body.subagentDefaultModel !== undefined
+        ? (typeof body.subagentDefaultModel === "string" && body.subagentDefaultModel.trim()
+            ? body.subagentDefaultModel.trim()
+            : null)
+        : (current.subagent_default_model ?? null);
+    const subagentAllowMcp =
+      body.subagentAllowMcp !== undefined
+        ? (body.subagentAllowMcp ? 1 : 0)
+        : (current.subagent_allow_mcp ?? 1);
+
     db.prepare(`
       UPDATE global_settings
-      SET user_name = ?, user_avatar = ?, theme = ?, auto_name_mode = ?, auto_name_model = ?, tool_routing_mode = ?, tool_routing_model = ?, ctx_overflow_behavior = ?, reasoning_injection_mode = ?, network_tools_enabled = ?, artifact_network_enabled = ?, disabled_builtin_tools = ?, memory_enabled = ?, cross_chat_recall_enabled = ?, cross_chat_include_archived = ?, embedding_model = ?, stt_provider = ?, stt_endpoint = ?, stt_model = ?, stt_device = ?, tts_provider = ?, tts_endpoint = ?, tts_model = ?, tts_voice = ?, tts_device = ?, speech_idle_timeout_sec = ?, web_enabled = ?, web_host = ?, web_port = ?, sandbox_provider = ?, sandbox_docker_image = ?, sandbox_allow_unsandboxed = ?
+      SET user_name = ?, user_avatar = ?, theme = ?, auto_name_mode = ?, auto_name_model = ?, tool_routing_mode = ?, tool_routing_model = ?, ctx_overflow_behavior = ?, reasoning_injection_mode = ?, network_tools_enabled = ?, artifact_network_enabled = ?, disabled_builtin_tools = ?, memory_enabled = ?, cross_chat_recall_enabled = ?, cross_chat_include_archived = ?, embedding_model = ?, stt_provider = ?, stt_endpoint = ?, stt_model = ?, stt_device = ?, tts_provider = ?, tts_endpoint = ?, tts_model = ?, tts_voice = ?, tts_device = ?, speech_idle_timeout_sec = ?, web_enabled = ?, web_host = ?, web_port = ?, sandbox_provider = ?, sandbox_docker_image = ?, sandbox_allow_unsandboxed = ?, subagents_enabled = ?, subagent_max_concurrent = ?, subagent_max_tool_rounds = ?, subagent_timeout_sec = ?, subagent_allowed_models = ?, subagent_default_model = ?, subagent_allow_mcp = ?
       WHERE id = 'default'
     `).run(
       userName,
@@ -300,7 +357,14 @@ export async function settingsRoutes(app: FastifyInstance) {
       webPort,
       sandboxProvider,
       sandboxDockerImage,
-      sandboxAllowUnsandboxed
+      sandboxAllowUnsandboxed,
+      subagentsEnabled,
+      subagentMaxConcurrent,
+      subagentMaxToolRounds,
+      subagentTimeoutSec,
+      subagentAllowedModels,
+      subagentDefaultModel,
+      subagentAllowMcp
     );
 
     if (

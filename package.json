@@ -1,13 +1,19 @@
 {
   "name": "blombrain-desktop",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.8.6",
   "type": "module",
   "scripts": {
+    "version:sync": "node scripts/sync-version.mjs",
+    "version:set": "node scripts/sync-version.mjs",
     "build:frontend": "npm --prefix frontend run build",
     "build:backend": "npm --prefix backend run build",
     "build:sidecar": "node scripts/build-sidecar.mjs",
     "build:desktop": "node scripts/build-desktop.mjs",
+    "build:arch": "node scripts/build-arch-pkg.mjs",
+    "install:arch": "node scripts/build-arch-pkg.mjs --install",
+    "build:deb": "node scripts/build-desktop.mjs --bundles deb",
+    "build:rpm": "node scripts/build-desktop.mjs --bundles rpm",
     "dev:desktop": "tauri dev",
     "tauri": "tauri"
   },

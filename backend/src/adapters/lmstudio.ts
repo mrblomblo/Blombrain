@@ -113,14 +113,19 @@ export const lmStudioAdapter: ApiAdapter = {
 
       // Calculate Rich Telemetry manually since OpenAI compat doesn't stream tok/s natively
       for (const event of events) {
-        if (event.delta || event.reasoning) {
+        if (event.delta || event.reasoning || (event.toolCalls && event.toolCalls.length > 0)) {
           if (firstTokenTime === null) {
             firstTokenTime = Date.now();
           }
         }
         if (event.usage) {
-          if (event.usage.completionTokens !== undefined) {
-            const elapsedSeconds = (Date.now() - startTime) / 1000;
+          if (event.usage.tokensPerSecond === undefined && event.usage.completionTokens !== undefined) {
+            const now = Date.now();
+            const decodeMs =
+              firstTokenTime !== null && now > firstTokenTime
+                ? now - firstTokenTime
+                : now - startTime;
+            const elapsedSeconds = decodeMs / 1000;
             if (elapsedSeconds > 0) {
               event.usage.tokensPerSecond = Math.round((event.usage.completionTokens / elapsedSeconds) * 100) / 100;
             }

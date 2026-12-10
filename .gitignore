@@ -31,3 +31,8 @@ backend/dist/sea-prep.blob
 backend/dist/sea-config.json
 *.AppImage
 *.deb
+*.rpm
+*.pkg.tar.*
+packaging/arch/pkg/
+packaging/arch/src/
+packaging/arch/stage/

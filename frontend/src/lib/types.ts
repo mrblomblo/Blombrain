@@ -136,6 +136,9 @@ export interface ResponseStats {
   thinkingTimeMs?: number;
   tokensPerSecond?: number;
   generationMs?: number;
+  subagentCount?: number;
+  subagentTokens?: number;
+  subagentPasses?: number;
 }
 
 export interface AttachmentOut {
@@ -191,6 +194,8 @@ export interface ToolExecutionEvent {
   suggestedMatchMode?: CommandMatchMode;
   folderId?: string | null;
   folderName?: string | null;
+  subagentId?: string;
+  subagentTitle?: string;
 }
 
 export type CommandApprovalScope = "global" | "folder" | "conversation";
@@ -257,6 +262,58 @@ export interface ConversationChecklistInfo {
   title: string;
   items: ChecklistItemInfo[];
   updatedAt: number;
+}
+
+export type SubagentStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "stopped_by_user"
+  | "timeout"
+  | "round_limit"
+  | "error"
+  | "cancelled";
+
+export interface SubagentFileChange {
+  path: string;
+  action: "write" | "edit" | "delete" | "rename" | "artifact";
+  diffStats?: { added: number; removed: number };
+  checkpointId?: string;
+}
+
+export interface SubagentRunStats {
+  contextTokens?: number;
+  promptTokens?: number;
+  completionTokens?: number;
+  totalTokens?: number;
+  toolCallCount: number;
+  passes: number;
+  durationMs: number;
+  generationMs?: number;
+  tokensPerSecond?: number;
+}
+
+export interface SubagentRunSummary {
+  id: string;
+  conversationId: string;
+  parentMessageId: string | null;
+  parentCallId: string | null;
+  title: string;
+  instructions: string;
+  allowWrites: boolean;
+  model: string;
+  modelDisplayName?: string;
+  status: SubagentStatus;
+  report: string | null;
+  filesChanged: SubagentFileChange[];
+  stats: SubagentRunStats | null;
+  error: string | null;
+  startedAt: number;
+  finishedAt: number | null;
+}
+
+export interface SubagentRunDetail extends SubagentRunSummary {
+  transcript: string;
 }
 
 export interface MemoryInfo {
@@ -356,6 +413,7 @@ export interface ConversationDetail extends ConversationSummary {
   excludedSkills?: string[];
   scratchpad?: ScratchpadEntryInfo[];
   checklist?: ConversationChecklistInfo | null;
+  subagents?: SubagentRunSummary[];
 }
 
 /** Message shape returned from the API. */

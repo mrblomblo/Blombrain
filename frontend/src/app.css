@@ -643,6 +643,16 @@ select,
   margin-bottom: 0.25rem;
 }
 
+.prose .table-scroll-wrapper {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  margin-top: 1rem;
+  margin-bottom: 1rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--line);
+}
+
 .prose table {
   width: 100%;
   border-collapse: separate;
@@ -655,11 +665,28 @@ select,
   border: 1px solid var(--line);
 }
 
+.prose .table-scroll-wrapper table {
+  margin-top: 0;
+  margin-bottom: 0;
+  border: none;
+  border-radius: 0;
+  min-width: 100%;
+  width: max-content;
+  max-width: none;
+}
+
+.prose th,
+.prose td {
+  word-break: normal;
+  overflow-wrap: normal;
+}
+
 .prose th {
   background-color: var(--bg);
   color: var(--fg);
   font-weight: 600;
   text-align: left;
+  white-space: nowrap;
   padding: 0.6rem 0.85rem;
   border-bottom: 1px solid var(--line);
   border-right: 1px solid var(--line);
@@ -673,6 +700,14 @@ select,
   padding: 0.55rem 0.85rem;
   border-bottom: 1px solid var(--line);
   border-right: 1px solid var(--line);
+  max-width: 24rem;
+  overflow-wrap: break-word;
+  vertical-align: top;
+}
+
+.prose td code,
+.prose th code {
+  white-space: nowrap;
 }
 
 .prose td:last-child {

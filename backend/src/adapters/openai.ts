@@ -109,6 +109,7 @@ export const openAIAdapter: ApiAdapter = {
               delta?.reasoning_content || delta?.reasoning || delta?.thinking_content || delta?.thinking;
             const errMsg: string | undefined = parsed?.error?.message;
             const usage = parsed?.usage || parsed?.x_groq?.usage;
+            const timings = parsed?.timings;
             const finishReason: string | undefined = choice?.finish_reason;
 
             let toolCalls: ToolCall[] | undefined;
@@ -154,14 +155,23 @@ export const openAIAdapter: ApiAdapter = {
               ...(parsed?.id ? { id: parsed.id } : {}),
               ...(toolCalls && toolCalls.length ? { toolCalls } : {}),
               ...(logprobs ? { logprobs } : {}),
-              ...(usage
+              ...(usage || timings
                 ? {
                   usage: {
-                    promptTokens: usage.prompt_tokens,
-                    completionTokens: usage.completion_tokens,
-                    totalTokens: usage.total_tokens,
-                    ...(usage.completion_tokens_details?.reasoning_tokens !== undefined
+                    ...(usage?.prompt_tokens !== undefined ? { promptTokens: usage.prompt_tokens } : timings?.prompt_n !== undefined ? { promptTokens: timings.prompt_n } : {}),
+                    ...(usage?.completion_tokens !== undefined ? { completionTokens: usage.completion_tokens } : timings?.predicted_n !== undefined ? { completionTokens: timings.predicted_n } : {}),
+                    ...(usage?.total_tokens !== undefined ? { totalTokens: usage.total_tokens } : {}),
+                    ...(usage?.completion_tokens_details?.reasoning_tokens !== undefined
                       ? { reasoningTokens: usage.completion_tokens_details.reasoning_tokens }
+                      : {}),
+                    ...(typeof timings?.predicted_ms === "number" && timings.predicted_ms > 0
+                      ? { evalDurationNs: timings.predicted_ms * 1_000_000 }
+                      : {}),
+                    ...(typeof timings?.prompt_ms === "number" && timings.prompt_ms > 0
+                      ? { promptEvalDurationNs: timings.prompt_ms * 1_000_000 }
+                      : {}),
+                    ...(typeof timings?.predicted_per_second === "number" && timings.predicted_per_second > 0
+                      ? { tokensPerSecond: Math.round(timings.predicted_per_second * 100) / 100 }
                       : {}),
                   },
                 }

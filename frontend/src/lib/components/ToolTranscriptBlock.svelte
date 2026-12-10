@@ -15,10 +15,13 @@
     Pencil,
     CornerDownLeft,
     Minimize2,
+    Bot,
+    ExternalLink,
   } from "@lucide/svelte";
   import { slide } from "svelte/transition";
   import { submitToolApproval } from "../api";
   import { chatStore } from "../stores/chat.svelte";
+  import { subagentStore } from "../stores/subagents.svelte";
   import ScrollFadeBox from "./ui/ScrollFadeBox.svelte";
 
   type CommandOptionKey = "once" | "conversation" | "folder" | "global" | "reject";
@@ -142,6 +145,12 @@
     return parts.length > 1 ? parts.slice(1).join("__") : execution.toolName;
   });
 
+  let linkedSubagent = $derived(
+    displayName === "spawn_subagent"
+      ? subagentStore.findRun(execution?.subagentId || execution?.callId)
+      : null,
+  );
+
   function shortBasename(rawPath: string): string {
     const clean = rawPath.replace(/\\/g, "/").replace(/\/+$/, "");
     if (!clean || clean === ".") return ".";
@@ -157,6 +166,17 @@
       execution?.status === "polling" ||
       execution?.status === "awaiting_approval";
 
+    if (name === "spawn_subagent") {
+      const title =
+        (typeof args.title === "string" && args.title.trim()) ||
+        linkedSubagent?.title ||
+        "Subtask";
+      return {
+        verb: active ? "Subagent:" : "Subagent:",
+        detail: title,
+        isCode: false,
+      };
+    }
     if (name === "workspace_run") {
       const cmd = (execution?.commandPreview || (typeof args.command === "string" ? args.command : "")).trim();
       return {
@@ -555,6 +575,14 @@
                 ? 'animate-pulse text-accent'
                 : 'text-fg-subtle'}"
             />
+          {:else if displayName === "spawn_subagent"}
+            <Bot
+              size={13}
+              class="shrink-0 {execution.status === 'polling' ||
+              execution.status === 'executing'
+                ? 'animate-pulse text-accent'
+                : 'text-accent'}"
+            />
           {:else}
             <Wrench
               size={13}
@@ -568,11 +596,21 @@
           <span class="shrink-0 text-fg-muted">{actionSummary.verb}</span>
           {#if actionSummary.detail}
             <span
-              class="truncate {actionSummary.isCode ? 'font-mono text-[11px] text-fg' : 'text-fg-subtle'}"
+              class="truncate {actionSummary.isCode ? 'font-mono text-[11px] text-fg' : 'text-fg'}"
               title={actionSummary.detail}
             >
               {actionSummary.detail}
             </span>
+          {/if}
+          {#if displayName === "spawn_subagent"}
+            <span class="hidden sm:inline-flex shrink-0 items-center rounded border border-line bg-bg-inset px-1.5 py-0.2 text-[10px] text-fg-subtle">
+              {execution.args?.allow_writes || linkedSubagent?.allowWrites ? "Read-write" : "Read-only"}
+            </span>
+            {#if linkedSubagent && (linkedSubagent.stats?.toolCallCount ?? 0) > 0}
+              <span class="hidden sm:inline font-mono text-[10px] text-fg-subtle">
+                {linkedSubagent.stats?.toolCallCount} tool{linkedSubagent.stats?.toolCallCount === 1 ? "" : "s"}
+              </span>
+            {/if}
           {/if}
           {#if diffStats && execution.status !== "awaiting_approval"}
             <span class="shrink-0 inline-flex items-center gap-1 font-mono text-[10px]">
@@ -626,6 +664,18 @@
           {/if}
         </span>
       </button>
+
+      {#if displayName === "spawn_subagent" && (linkedSubagent || execution.subagentId)}
+        <button
+          type="button"
+          onclick={() => subagentStore.openPanel(linkedSubagent?.id || execution.subagentId)}
+          title="Inspect subagent progress and transcript in the side panel"
+          class="inline-flex shrink-0 items-center gap-1 rounded-md border border-line bg-bg-inset px-2 py-0.5 text-[11px] font-medium text-fg-muted hover:text-fg hover:border-line-strong transition-colors cursor-pointer"
+        >
+          <span>Inspect</span>
+          <ExternalLink size={10} aria-hidden="true" />
+        </button>
+      {/if}
     </div>
 
     {#if revertError && !isExpanded}

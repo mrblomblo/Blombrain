@@ -32,10 +32,43 @@ const VALID_STATUSES = new Set<ChecklistItemStatus>([
 
 export function normalizeChecklistStatus(raw: unknown): ChecklistItemStatus {
   const s = String(raw ?? "pending").trim().toLowerCase().replace(/[\s-]+/g, "_");
-  if (s === "done" || s === "complete" || s === "finished" || s === "checked") return "completed";
-  if (s === "active" || s === "working" || s === "running" || s === "started") return "in_progress";
-  if (s === "todo" || s === "open" || s === "not_started") return "pending";
-  if (s === "skip" || s === "cancelled" || s === "canceled" || s === "na" || s === "n/a") return "skipped";
+  if (
+    s === "done" ||
+    s === "complete" ||
+    s === "finished" ||
+    s === "checked" ||
+    s === "pass" ||
+    s === "passed" ||
+    s === "ok" ||
+    s === "resolved"
+  ) {
+    return "completed";
+  }
+  if (
+    s === "active" ||
+    s === "working" ||
+    s === "running" ||
+    s === "started" ||
+    s === "inprogress" ||
+    s === "doing" ||
+    s === "wip"
+  ) {
+    return "in_progress";
+  }
+  if (s === "todo" || s === "open" || s === "not_started" || s === "queued" || s === "waiting") {
+    return "pending";
+  }
+  if (
+    s === "skip" ||
+    s === "cancelled" ||
+    s === "canceled" ||
+    s === "na" ||
+    s === "n/a" ||
+    s === "omitted" ||
+    s === "ignored"
+  ) {
+    return "skipped";
+  }
   return VALID_STATUSES.has(s as ChecklistItemStatus) ? (s as ChecklistItemStatus) : "pending";
 }
 
@@ -87,11 +120,13 @@ export function normalizeIncomingItems(
     }
     if (!raw || typeof raw !== "object") continue;
     const obj = raw as Record<string, unknown>;
-    const text = String(obj.text ?? obj.label ?? obj.title ?? obj.description ?? "").trim();
+    const text = String(obj.text ?? obj.label ?? obj.title ?? obj.description ?? obj.content ?? "").trim();
     if (!text) continue;
-    const id = allocateNextId(existingIds, typeof obj.id === "string" || typeof obj.id === "number" ? String(obj.id) : undefined);
-    const status = normalizeChecklistStatus(obj.status);
-    const note = typeof obj.note === "string" && obj.note.trim() ? obj.note.trim() : undefined;
+    const rawId = obj.id ?? obj.item_id ?? obj.itemId ?? obj.step_id ?? obj.stepId;
+    const id = allocateNextId(existingIds, typeof rawId === "string" || typeof rawId === "number" ? String(rawId) : undefined);
+    const status = normalizeChecklistStatus(obj.status ?? obj.state);
+    const rawNote = obj.note ?? obj.notes ?? obj.comment ?? obj.details ?? obj.summary;
+    const note = typeof rawNote === "string" && rawNote.trim() ? rawNote.trim() : undefined;
     out.push({ id, text, status, ...(note ? { note } : {}) });
   }
   return out;
@@ -148,6 +183,26 @@ export function updateConversationChecklist(
 ): { checklist: ConversationChecklist; updatedIds: string[]; missingIds: string[] } | { error: string } {
   const existing = getConversationChecklist(conversationId);
   if (!existing) {
+    // Be lenient: if the model called checklist_update with full items (having text), create it automatically.
+    const seedItems: unknown[] = [];
+    if (Array.isArray(opts.updates)) {
+      for (const u of opts.updates) {
+        if (typeof u.text === "string" && u.text.trim()) {
+          seedItems.push(u);
+        }
+      }
+    }
+    if (Array.isArray(opts.add)) {
+      seedItems.push(...opts.add);
+    }
+    if (seedItems.length > 0) {
+      const created = setConversationChecklist(conversationId, opts.title || "Task Checklist", seedItems);
+      return {
+        checklist: created,
+        updatedIds: created.items.map((it) => it.id),
+        missingIds: [],
+      };
+    }
     return {
       error: "No checklist exists for this conversation yet. Create one first with checklist_set.",
     };
@@ -168,6 +223,16 @@ export function updateConversationChecklist(
       if (!targetId) continue;
       const item = items.find((it) => it.id === targetId);
       if (!item) {
+        // If the missing update includes text, append it as a new item rather than dropping it.
+        if (typeof u.text === "string" && u.text.trim()) {
+          const usedIds = new Set(items.map((it) => it.id));
+          const [added] = normalizeIncomingItems([u], usedIds);
+          if (added) {
+            items.push(added);
+            updatedIds.push(added.id);
+            continue;
+          }
+        }
         missingIds.push(targetId);
         continue;
       }

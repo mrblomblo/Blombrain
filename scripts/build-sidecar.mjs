@@ -66,7 +66,10 @@ async function main() {
     throw new Error(`Missing ${frontendDistDir}/index.html. Run 'npm run build:frontend' first.`);
   }
 
-  console.log("[sidecar] Bundling backend with esbuild -> CJS...");
+  const rootPkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf-8"));
+  const appVersion = String(rootPkg.version || "0.8.6");
+
+  console.log(`[sidecar] Bundling backend v${appVersion} with esbuild -> CJS...`);
   await build({
     entryPoints: [backendEntry],
     bundle: true,
@@ -78,6 +81,7 @@ async function main() {
     external: ["sqlite-vec"],
     define: {
       "import.meta.url": "undefined",
+      "__APP_VERSION__": JSON.stringify(appVersion),
     },
     logLevel: "warning",
   });

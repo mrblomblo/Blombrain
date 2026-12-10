@@ -26,6 +26,11 @@ import type {
   ConversationSamplingOverrides,
   ScratchpadEntryInfo,
   ConversationChecklistInfo,
+  SubagentStatus,
+  SubagentFileChange,
+  SubagentRunStats,
+  SubagentRunSummary,
+  SubagentRunDetail,
   MemoryInfo,
   MemoryWriteBody,
   ChatHistorySearchHit,
@@ -889,6 +894,9 @@ export interface StreamChatOptions {
   onArtifactUpdated?: (evt: { artifactId: string; conversationId: string; filename: string; title: string; language: string; openPanel?: boolean }) => void;
   onScratchpadUpdated?: (evt: { conversationId: string; entries: ScratchpadEntryInfo[] }) => void;
   onChecklistUpdated?: (evt: { conversationId: string; checklist: ConversationChecklistInfo | null }) => void;
+  onSubagentStarted?: (evt: SubagentStartedEvent) => void;
+  onSubagentEvent?: (evt: SubagentStreamEvent) => void;
+  onSubagentFinished?: (evt: SubagentFinishedEvent) => void;
   onDone: () => void;
   onError: (message: string) => void;
 }
@@ -1049,6 +1057,18 @@ export async function streamChatCompletion(opts: StreamChatOptions): Promise<voi
               opts.onChecklistUpdated?.(parsed);
               continue;
             }
+            if (parsed?.type === "subagent_started") {
+              opts.onSubagentStarted?.(parsed);
+              continue;
+            }
+            if (parsed?.type === "subagent_event") {
+              opts.onSubagentEvent?.(parsed);
+              continue;
+            }
+            if (parsed?.type === "subagent_finished") {
+              opts.onSubagentFinished?.(parsed);
+              continue;
+            }
 
             const delta: string | undefined = parsed?.choices?.[0]?.delta?.content;
             const reasoning: string | undefined =
@@ -1167,6 +1187,13 @@ export interface GlobalSettingsOut {
   sandboxProvider: SandboxProviderMode;
   sandboxDockerImage: string;
   sandboxAllowUnsandboxed: boolean;
+  subagentsEnabled: boolean;
+  subagentMaxConcurrent: number;
+  subagentMaxToolRounds: number;
+  subagentTimeoutSec: number;
+  subagentAllowedModels: string[];
+  subagentDefaultModel: string | null;
+  subagentAllowMcp: boolean;
 }
 
 export interface WebServerStatus {
@@ -1232,6 +1259,13 @@ export async function updateGlobalSettings(
     sandboxProvider: SandboxProviderMode;
     sandboxDockerImage: string;
     sandboxAllowUnsandboxed: boolean;
+    subagentsEnabled: boolean;
+    subagentMaxConcurrent: number;
+    subagentMaxToolRounds: number;
+    subagentTimeoutSec: number;
+    subagentAllowedModels: string[];
+    subagentDefaultModel: string | null;
+    subagentAllowMcp: boolean;
     password?: string;
   }>,
 ): Promise<GlobalSettingsOut> {
@@ -1486,4 +1520,131 @@ export async function synthesizeSpeechAudio(text: string): Promise<Blob> {
 export async function fetchMcpTools(): Promise<McpToolInfo[]> {
   const res = await apiFetch("/api/mcp/tools");
   return jsonOrThrow<McpToolInfo[]>(res);
+}
+
+export interface SubagentStartedEvent {
+  type?: "subagent_started";
+  runId: string;
+  conversationId: string;
+  parentCallId: string | null;
+  title: string;
+  instructions: string;
+  allowWrites: boolean;
+  model: string;
+  modelDisplayName?: string;
+  status: SubagentStatus;
+  startedAt: number;
+}
+
+export interface SubagentStreamEvent {
+  type?: "subagent_event";
+  runId: string;
+  conversationId: string;
+  event:
+    | { kind: "delta"; text: string }
+    | { kind: "tool_execution"; execution: ToolExecutionEvent }
+    | { kind: "tool_progress"; progress: Partial<ToolExecutionEvent> & { callId: string } }
+    | { kind: "status"; status: SubagentStatus };
+}
+
+export interface SubagentFinishedEvent {
+  type?: "subagent_finished";
+  runId: string;
+  conversationId: string;
+  status: SubagentStatus;
+  report: string | null;
+  filesChanged: SubagentFileChange[];
+  stats: SubagentRunStats | null;
+  error: string | null;
+  finishedAt: number;
+}
+
+export interface SubagentSnapshotEvent {
+  type: "subagent_snapshot";
+  run: SubagentRunSummary;
+  transcript: string;
+  activeToolExecutions: ToolExecutionEvent[];
+}
+
+export async function fetchConversationSubagents(
+  conversationId: string,
+): Promise<SubagentRunSummary[]> {
+  const res = await apiFetch(`/api/conversations/${encodeURIComponent(conversationId)}/subagents`);
+  const data = await jsonOrThrow<{ subagents: SubagentRunSummary[] }>(res);
+  return data.subagents ?? [];
+}
+
+export async function fetchSubagentDetail(runId: string): Promise<SubagentRunDetail> {
+  const res = await apiFetch(`/api/subagents/${encodeURIComponent(runId)}`);
+  return jsonOrThrow<SubagentRunDetail>(res);
+}
+
+export async function stopSubagent(runId: string): Promise<{ ok: boolean; stopped: boolean }> {
+  const res = await apiFetch(`/api/subagents/${encodeURIComponent(runId)}/stop`, {
+    method: "POST",
+  });
+  return jsonOrThrow<{ ok: boolean; stopped: boolean }>(res);
+}
+
+export async function streamSubagentRun(
+  runId: string,
+  opts: {
+    signal?: AbortSignal;
+    onSnapshot?: (evt: SubagentSnapshotEvent) => void;
+    onEvent?: (evt: SubagentStreamEvent) => void;
+    onFinished?: (evt: SubagentFinishedEvent) => void;
+    onDone?: () => void;
+  },
+): Promise<void> {
+  let res: Response;
+  try {
+    res = await apiFetch(`/api/subagents/${encodeURIComponent(runId)}/stream`, {
+      signal: opts.signal,
+    });
+  } catch {
+    opts.onDone?.();
+    return;
+  }
+
+  if (!res.ok || !res.body) {
+    opts.onDone?.();
+    return;
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      let sepIndex: number;
+      while ((sepIndex = buffer.indexOf("\n\n")) !== -1) {
+        const rawEvent = buffer.slice(0, sepIndex);
+        buffer = buffer.slice(sepIndex + 2);
+        for (const line of rawEvent.split("\n")) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith("data:")) continue;
+          const payload = trimmed.slice(5).trim();
+          if (payload === "[DONE]") continue;
+          try {
+            const parsed = JSON.parse(payload);
+            if (parsed?.type === "subagent_snapshot") {
+              opts.onSnapshot?.(parsed as SubagentSnapshotEvent);
+            } else if (parsed?.type === "subagent_event") {
+              opts.onEvent?.(parsed as SubagentStreamEvent);
+            } else if (parsed?.type === "subagent_finished") {
+              opts.onFinished?.(parsed as SubagentFinishedEvent);
+            }
+          } catch { }
+        }
+      }
+    }
+  } catch {
+  } finally {
+    opts.onDone?.();
+  }
 }

@@ -1,3 +1,25 @@
+import type { SubagentFileChange, SubagentRunStats, SubagentStatus } from "../../types.js";
+
+export interface SpawnSubagentArgs {
+  title: string;
+  instructions: string;
+  allowWrites: boolean;
+  model?: string;
+  parentCallId?: string;
+}
+
+export interface SpawnSubagentResult {
+  runId: string;
+  title: string;
+  allowWrites: boolean;
+  model: string;
+  status: SubagentStatus;
+  report: string;
+  filesChanged: SubagentFileChange[];
+  stats: SubagentRunStats;
+  error?: string | null;
+}
+
 export interface ToolVisibilityOptions {
   allowNetwork?: boolean;
   allowMemory?: boolean;
@@ -38,6 +60,12 @@ export interface BuiltInToolContext {
   networkToolsEnabled?: boolean;
   autoApproveCommands?: boolean;
   modelCapabilities?: ToolModelCapabilities;
+  isSubagent?: boolean;
+  subagentId?: string;
+  subagentTitle?: string;
+  subagentsEnabled?: boolean;
+  subagentAllowedModels?: string[];
+  spawnSubagent?: (args: SpawnSubagentArgs) => Promise<SpawnSubagentResult>;
   isTurnWriteApproved?: () => boolean;
   markTurnWriteApproved?: () => void;
   emitEvent?: (type: string, payload: Record<string, any>) => void;
@@ -57,6 +85,7 @@ export interface BuiltInToolResult {
   sandboxReadOnly?: boolean;
   allowNetwork?: boolean;
   cwd?: string;
+  subagentId?: string;
 }
 
 export interface BuiltInToolDefinition {

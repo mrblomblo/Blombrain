@@ -171,6 +171,10 @@
     if (s.totalTokens !== undefined) {
       lines.push(`Total: ${s.totalTokens.toLocaleString()} tok`);
     }
+    if (s.subagentCount && s.subagentCount > 0) {
+      const subTok = s.subagentTokens !== undefined ? ` (${s.subagentTokens.toLocaleString()} tok)` : "";
+      lines.push(`Subagents: ${s.subagentCount.toLocaleString()}${subTok}`);
+    }
     if (s.passes !== undefined) {
       lines.push(`Passes: ${s.passes.toLocaleString()}`);
     }

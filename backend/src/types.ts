@@ -222,6 +222,78 @@ export interface ConversationDetail extends ConversationSummary {
   excludedMcps?: string[];
   excludedSkills?: string[];
   scratchpad?: ScratchpadEntryOut[];
+  subagents?: SubagentRunSummary[];
+}
+
+export type SubagentStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "stopped_by_user"
+  | "timeout"
+  | "round_limit"
+  | "error"
+  | "cancelled";
+
+export interface SubagentFileChange {
+  path: string;
+  action: "write" | "edit" | "delete" | "rename" | "artifact";
+  diffStats?: { added: number; removed: number };
+  checkpointId?: string;
+}
+
+export interface SubagentRunStats {
+  contextTokens?: number;
+  promptTokens?: number;
+  completionTokens?: number;
+  totalTokens?: number;
+  toolCallCount: number;
+  passes: number;
+  durationMs: number;
+  generationMs?: number;
+  tokensPerSecond?: number;
+}
+
+export interface SubagentRunRow {
+  id: string;
+  conversation_id: string;
+  parent_message_id: string | null;
+  parent_call_id: string | null;
+  title: string;
+  instructions: string;
+  allow_writes: number;
+  model: string;
+  status: string;
+  report: string | null;
+  transcript: string;
+  files_changed: string;
+  stats: string | null;
+  error: string | null;
+  started_at: number;
+  finished_at: number | null;
+}
+
+export interface SubagentRunSummary {
+  id: string;
+  conversationId: string;
+  parentMessageId: string | null;
+  parentCallId: string | null;
+  title: string;
+  instructions: string;
+  allowWrites: boolean;
+  model: string;
+  modelDisplayName?: string;
+  status: SubagentStatus;
+  report: string | null;
+  filesChanged: SubagentFileChange[];
+  stats: SubagentRunStats | null;
+  error: string | null;
+  startedAt: number;
+  finishedAt: number | null;
+}
+
+export interface SubagentRunDetail extends SubagentRunSummary {
+  transcript: string;
 }
 
 export interface ScratchpadEntryRow {
@@ -659,6 +731,13 @@ export interface GlobalSettingsRow {
   sandbox_provider?: string;
   sandbox_docker_image?: string;
   sandbox_allow_unsandboxed?: number;
+  subagents_enabled?: number;
+  subagent_max_concurrent?: number;
+  subagent_max_tool_rounds?: number;
+  subagent_timeout_sec?: number;
+  subagent_allowed_models?: string;
+  subagent_default_model?: string | null;
+  subagent_allow_mcp?: number;
 }
 
 export interface GlobalSettingsOut {
@@ -695,6 +774,13 @@ export interface GlobalSettingsOut {
   sandboxProvider: SandboxProviderMode;
   sandboxDockerImage: string;
   sandboxAllowUnsandboxed: boolean;
+  subagentsEnabled: boolean;
+  subagentMaxConcurrent: number;
+  subagentMaxToolRounds: number;
+  subagentTimeoutSec: number;
+  subagentAllowedModels: string[];
+  subagentDefaultModel: string | null;
+  subagentAllowMcp: boolean;
 }
 
 export interface GlobalSettingsWriteBody {
@@ -730,5 +816,12 @@ export interface GlobalSettingsWriteBody {
   sandboxProvider?: SandboxProviderMode;
   sandboxDockerImage?: string;
   sandboxAllowUnsandboxed?: boolean;
+  subagentsEnabled?: boolean;
+  subagentMaxConcurrent?: number;
+  subagentMaxToolRounds?: number;
+  subagentTimeoutSec?: number;
+  subagentAllowedModels?: string[];
+  subagentDefaultModel?: string | null;
+  subagentAllowMcp?: boolean;
   password?: string;
 }

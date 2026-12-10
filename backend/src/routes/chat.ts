@@ -1,4 +1,3 @@
-import { Readable } from "node:stream";
 import fs from "node:fs";
 import path from "node:path";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
@@ -38,6 +37,17 @@ import {
   formatChecklistMarkdown,
   getConversationChecklist,
 } from "../services/checklist.js";
+import {
+  closeUnclosedTags,
+  extractTextToolCalls,
+  runGenerationPass,
+} from "../services/agent/generationPass.js";
+import {
+  buildParentSubagentGuidance,
+  buildToolUseGuidance,
+  buildWorkspacePromptBlock,
+} from "../services/agent/promptBuilders.js";
+import { subagentManager } from "../services/subagents/subagentManager.js";
 
 interface ChatCompletionBody {
   model: string;
@@ -56,49 +66,6 @@ interface ChatCompletionBody {
 
 function sendJsonError(reply: FastifyReply, status: number, message: string) {
   reply.code(status).send({ error: { message } });
-}
-
-const THINK_TAGS = ["think", "thought", "reason", "reasoning"];
-
-function closeUnclosedTags(content: string, tags: string[] = THINK_TAGS): string {
-  if (!content) return content;
-  // Ignore tags inside structured transcript blocks, fenced code blocks, and inline code spans
-  const stripped = content
-    .replace(/<router_execution>[\s\S]*?<\/router_execution>/gi, "")
-    .replace(/<tool_execution>[\s\S]*?<\/tool_execution>/gi, "")
-    .replace(/<context_notice>[\s\S]*?<\/context_notice>/gi, "")
-    .replace(/```[\s\S]*?```/g, "")
-    .replace(/`[^`\n]*`/g, "");
-
-  const tagPattern = new RegExp(`<(\\/?)(?:${tags.join("|")})>`, "gi");
-  let inThink = false;
-  let match: RegExpExecArray | null;
-  while ((match = tagPattern.exec(stripped)) !== null) {
-    inThink = match[1] !== "/";
-  }
-  return inThink ? `${content}\n</think>\n` : content;
-}
-
-function isCompleteJson(text: string): boolean {
-  if (!text) return false;
-  try {
-    JSON.parse(text);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function sanitizeMessagesForProvider(messages: any[]): any[] {
-  return messages.map((msg) => {
-    if (!msg || typeof msg !== "object") return msg;
-    const clean: Record<string, any> = {};
-    for (const [k, v] of Object.entries(msg)) {
-      if (k.startsWith("_") || k === "id" || k === "attachments") continue;
-      clean[k] = v;
-    }
-    return clean;
-  });
 }
 
 function reconstructToolCalls(messages: any[]): any[] {
@@ -163,148 +130,6 @@ function reconstructToolCalls(messages: any[]): any[] {
   return reconstructed;
 }
 
-function extractTextToolCalls(
-  text: string,
-  allowedToolNames?: Set<string>
-): { cleanContent: string; toolCalls: any[] } {
-  let cleanContent = text;
-  const toolCalls: any[] = [];
-
-  // Protect fenced code blocks and inline code so tool syntax discussed in prose/code is not executed
-  const codePlaceholders: string[] = [];
-  cleanContent = cleanContent.replace(/```[\s\S]*?```|`[^`\n]+`/g, (match) => {
-    const idx = codePlaceholders.length;
-    codePlaceholders.push(match);
-    return `__CODE_BLOCK_${idx}__`;
-  });
-
-  // Strip common internal junk tokens
-  cleanContent = cleanContent.replace(/<\|?channel\|?>/gi, "");
-
-  // 1. Match XML tags like <execute_skill_script ... />
-  const xmlRegex = /<execute_skill_script\s+([^>]*?)(?:\/>|>(?:[\s\S]*?<\/execute_skill_script>)?)/gi;
-  cleanContent = cleanContent.replace(xmlRegex, (match: string, attrString: string) => {
-    try {
-      const toolName = "execute_skill_script";
-      if (allowedToolNames && !allowedToolNames.has(toolName)) {
-        return match;
-      }
-      const args: any = {};
-      const attrRegex = /([a-zA-Z0-9_-]+)=("[^"]*"|'[^']*'|[[^\]]*])/g;
-      let attrMatch;
-      while ((attrMatch = attrRegex.exec(attrString)) !== null) {
-        const key = attrMatch[1];
-        const valStr = attrMatch[2];
-        if (valStr.startsWith('"') || valStr.startsWith("'")) {
-          args[key] = valStr.slice(1, -1);
-        } else if (valStr.startsWith("[")) {
-          args[key] = JSON.parse(valStr.replace(/'/g, '"'));
-        }
-      }
-      if (Object.keys(args).length > 0) {
-        toolCalls.push({
-          id: `fallback_xml_${Date.now()}_${toolCalls.length}`,
-          name: toolName,
-          arguments: args,
-        });
-        return "";
-      }
-    } catch (e) {
-      console.warn("[chat] Failed to parse XML execute_skill_script tag:", e);
-    }
-    return match;
-  });
-
-  // 2. Match raw tool call tags like <|tool_call>call:func{...}<tool_call|> or <|tool_call|>call:func{...}<|tool_call|>
-  const rawTagRegex = /<\|?tool_call\|?>\s*call:([a-zA-Z0-9_-]+)\s*(\{[\s\S]*?\})\s*<\|?\/?tool_call\|?>?(?:<\|?tool_response\|?>?)?/gi;
-  cleanContent = cleanContent.replace(rawTagRegex, (match: string, toolName: string, jsonArgs: string) => {
-    try {
-      if (allowedToolNames && !allowedToolNames.has(toolName)) {
-        return match;
-      }
-      let sanitizedJson = jsonArgs;
-      const strings: string[] = [];
-
-      // 1. Extract strings, escaping them safely and replacing with placeholders
-      sanitizedJson = sanitizedJson.replace(/<\|"\|>([\s\S]*?)<\|"\|>/g, (_m: string, innerText: string) => {
-        strings.push(innerText);
-        return `"__STR_${strings.length - 1}__"`;
-      });
-
-      // 2. Quote structural unquoted keys safely (now that string literals are hidden)
-      sanitizedJson = sanitizedJson.replace(/([{,]\s*)([a-zA-Z0-9_-]+)\s*:/g, '$1"$2":');
-
-      // 3. Put strings back with proper JSON escaping
-      sanitizedJson = sanitizedJson.replace(/"__STR_(\d+)__"/g, (_m: string, idxStr: string) => {
-        const text = strings[parseInt(idxStr, 10)];
-        let escaped = text.replace(/\\/g, "\\\\").replace(/"/g, "\\\"");
-        escaped = escaped.replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/\t/g, "\\t");
-        return '"' + escaped + '"';
-      });
-
-      const parsedArgs = JSON.parse(sanitizedJson);
-      toolCalls.push({
-        id: `fallback_raw_${Date.now()}_${toolCalls.length}`,
-        name: toolName,
-        arguments: parsedArgs,
-      });
-      return "";
-    } catch (e) {
-      console.warn("[chat] Failed to parse raw tool_call tag:", e);
-    }
-    return match;
-  });
-
-  // 3. Match Qwen-style XML tool calls: <tool_call><function=name><parameter=k>v</parameter></function></tool_call>
-  const qwenXmlToolRegex = /<tool_call>\s*<function=([a-zA-Z0-9_-]+)>([\s\S]*?)<\/function>\s*<\/tool_call>/gi;
-  cleanContent = cleanContent.replace(qwenXmlToolRegex, (match: string, toolName: string, body: string) => {
-    try {
-      if (allowedToolNames && !allowedToolNames.has(toolName)) {
-        return match;
-      }
-      const args: Record<string, any> = {};
-      const paramRegex = /<parameter=([a-zA-Z0-9_-]+)>([\s\S]*?)<\/parameter>/gi;
-      let pMatch: RegExpExecArray | null;
-      while ((pMatch = paramRegex.exec(body)) !== null) {
-        const key = pMatch[1].trim();
-        const rawVal = pMatch[2].replace(/^\r?\n/, "").replace(/\r?\n$/, "");
-        const trimmed = rawVal.trim();
-        if (trimmed === "true") args[key] = true;
-        else if (trimmed === "false") args[key] = false;
-        else if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) args[key] = Number(trimmed);
-        else if (
-          (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
-          (trimmed.startsWith("[") && trimmed.endsWith("]"))
-        ) {
-          try {
-            args[key] = JSON.parse(trimmed);
-          } catch {
-            args[key] = rawVal;
-          }
-        } else {
-          args[key] = rawVal;
-        }
-      }
-      toolCalls.push({
-        id: `fallback_qwen_xml_${Date.now()}_${toolCalls.length}`,
-        name: toolName,
-        arguments: args,
-      });
-      return "";
-    } catch (e) {
-      console.warn("[chat] Failed to parse Qwen XML tool_call tag:", e);
-    }
-    return match;
-  });
-
-  // Restore protected code blocks
-  codePlaceholders.forEach((block, idx) => {
-    cleanContent = cleanContent.replace(`__CODE_BLOCK_${idx}__`, block);
-  });
-
-  return { cleanContent: cleanContent.trim(), toolCalls };
-}
-
 export interface ActiveStream {
   conversationId: string;
   userMessageId: string;
@@ -316,6 +141,7 @@ export interface ActiveStream {
   assistantContent: string;
   activeToolEvent?: Record<string, any> | null;
   toolEvents: Map<string, Record<string, any>>;
+  activeSubagentIds: Set<string>;
   reasoningMode: "oob" | "inband" | null;
   thinkingStartMs: number;
   usageStats: any;
@@ -339,446 +165,6 @@ function mcpToolsToOpenAIFormat(mcpTools: import("../services/mcp.js").McpToolDe
       parameters: t.inputSchema ?? { type: "object", properties: {} },
     },
   }));
-}
-
-function hasRequiredApprovalToolArgs(name: string, args: Record<string, any>): boolean {
-  switch (name) {
-    case "workspace_write":
-      return typeof args.path === "string" && typeof args.content === "string";
-    case "workspace_edit":
-      return (
-        typeof args.path === "string" &&
-        (Array.isArray(args.edits) ||
-          (typeof args.old_text === "string" && typeof args.new_text === "string"))
-      );
-    case "workspace_delete":
-      return typeof args.path === "string";
-    case "workspace_rename":
-      return typeof args.from_path === "string" && typeof args.to_path === "string";
-    case "workspace_run":
-      return typeof args.command === "string";
-    default:
-      return false;
-  }
-}
-
-/** Run a single streaming generation pass, collecting all content + tool calls. */
-async function runGenerationPass(opts: {
-  adapter: import("../adapters/types.js").ApiAdapter;
-  buildParams: any;
-  abortController: AbortController;
-  onChunk: (sseChunk: string) => void;
-  stripPrefix?: string;
-  allocateCallId?: (rawId: string | undefined, idx: number) => string;
-  onToolCallStreaming?: (info: {
-    callId: string;
-    name: string;
-    argsBytes: number;
-    partialPath?: string;
-  }) => void;
-  onToolCallReady?: (info: {
-    id: string;
-    name: string;
-    arguments: Record<string, any>;
-  }) => void;
-}): Promise<{
-  content: string;
-  reasoning: string;
-  toolCalls: Array<{ id?: string; name: string; arguments: Record<string, any>; parseError?: string }>;
-  usageStats?: any;
-  streamError?: string;
-  httpStatus?: number;
-  doneReason?: string;
-  reasoningMode: "oob" | "inband" | null;
-}> {
-  const {
-    adapter,
-    buildParams,
-    abortController,
-    onChunk,
-    stripPrefix,
-    allocateCallId,
-    onToolCallStreaming,
-    onToolCallReady,
-  } = opts;
-
-  let reqConfig;
-  try {
-    reqConfig = await adapter.buildRequest({
-      ...buildParams,
-      messages: sanitizeMessagesForProvider(buildParams.messages),
-    });
-  } catch (err) {
-    return { content: "", reasoning: "", toolCalls: [], streamError: `Adapter failed: ${err instanceof Error ? err.message : err}`, reasoningMode: null };
-  }
-
-  let upstream: Response;
-  try {
-    upstream = await fetch(reqConfig.url, { ...reqConfig.init, signal: abortController.signal });
-  } catch (err) {
-    if ((err as any)?.name === "AbortError") return { content: "", reasoning: "", toolCalls: [], reasoningMode: null };
-    return { content: "", reasoning: "", toolCalls: [], streamError: `Couldn't reach backend: ${err instanceof Error ? err.message : err}`, reasoningMode: null };
-  }
-
-  if (!upstream.ok || !upstream.body) {
-    const text = await upstream.text().catch(() => "");
-    return { content: "", reasoning: "", toolCalls: [], streamError: text || upstream.statusText, httpStatus: upstream.status, reasoningMode: null };
-  }
-
-  const nodeStream = Readable.fromWeb(upstream.body as import("stream/web").ReadableStream);
-  const parser = adapter.createStreamParser(buildParams);
-
-  let content = "";
-  let reasoning = "";
-  let reasoningMode: "oob" | "inband" | null = null;
-  let streamError: string | undefined;
-  let doneReason: string | undefined;
-  let usageStats: any;
-  let streamedChars = 0;
-  let prefixBuffer = stripPrefix ? "" : undefined;
-  const prefixToStrip = stripPrefix || "";
-
-  const pendingToolCalls = new Map<
-    number,
-    {
-      id?: string;
-      assignedCallId?: string;
-      name?: string;
-      argsText: string;
-      lastProgressAt: number;
-      lastProgressBytes: number;
-      readyEmitted?: boolean;
-    }
-  >();
-  const completedToolCalls: Array<{ id?: string; name: string; arguments: Record<string, any>; parseError?: string }> = [];
-
-  const tryEmitReady = (entryIdx: number, requireKnownCompleteShape: boolean) => {
-    if (!onToolCallReady) return;
-    const entry = pendingToolCalls.get(entryIdx);
-    if (!entry || entry.readyEmitted || !entry.name) return;
-    const trimmed = entry.argsText.trim();
-    if (trimmed && !isCompleteJson(trimmed)) return;
-    let parsedArgs: Record<string, any> = {};
-    if (trimmed) {
-      try {
-        const parsed = JSON.parse(trimmed);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
-        parsedArgs = parsed;
-      } catch {
-        return;
-      }
-    }
-    if (requireKnownCompleteShape && !hasRequiredApprovalToolArgs(entry.name, parsedArgs)) {
-      return;
-    }
-    const finalId =
-      entry.assignedCallId ??
-      (allocateCallId ? allocateCallId(entry.id, entryIdx) : entry.id);
-    if (!finalId) return;
-    entry.assignedCallId = finalId;
-    entry.readyEmitted = true;
-    onToolCallReady({
-      id: finalId,
-      name: entry.name,
-      arguments: parsedArgs,
-    });
-  };
-
-  await new Promise<void>((resolve) => {
-    nodeStream.on("data", (chunk: Buffer) => {
-      const events = parser(chunk);
-      for (const ev of events) {
-        if (ev.error) streamError = ev.error;
-
-        if (ev.reasoning) {
-          if (!reasoningMode) {
-            reasoningMode = "oob";
-            content += "<think>\n";
-          }
-          reasoning += ev.reasoning;
-          content += ev.reasoning;
-        }
-
-        if (ev.delta) {
-          if (reasoningMode === "oob") {
-            reasoningMode = null;
-            content += "\n</think>\n";
-          }
-          if (ev.delta.includes("<think>")) {
-            reasoningMode = "inband";
-          }
-          if (reasoningMode === "inband" && ev.delta.includes("</think>")) {
-            reasoningMode = null;
-          }
-          content += ev.delta;
-          streamedChars += ev.delta.length;
-
-          let deltaToSend = ev.delta;
-
-          // Strip duplicated prefix if continuing
-          if (prefixBuffer !== undefined) {
-            prefixBuffer += ev.delta;
-            if (prefixBuffer.length >= prefixToStrip.length) {
-              if (prefixBuffer.startsWith(prefixToStrip)) {
-                deltaToSend = prefixBuffer.slice(prefixToStrip.length);
-              } else {
-                deltaToSend = prefixBuffer;
-              }
-              prefixBuffer = undefined;
-            } else {
-              if (prefixToStrip.startsWith(prefixBuffer)) {
-                deltaToSend = "";
-              } else {
-                deltaToSend = prefixBuffer;
-                prefixBuffer = undefined;
-              }
-            }
-          }
-
-          if (deltaToSend) {
-            onChunk(JSON.stringify({
-              id: `chatcmpl-internal`,
-              object: "chat.completion.chunk",
-              created: Math.floor(Date.now() / 1000),
-              choices: [{
-                index: 0,
-                delta: { content: deltaToSend },
-                finish_reason: ev.isDone ? "stop" : null,
-              }],
-            }));
-          }
-        }
-
-        // Accumulate tool calls (may stream in pieces)
-        if (ev.toolCalls) {
-          for (const tc of ev.toolCalls) {
-            if (tc.function?.name !== undefined || tc.function?.arguments !== undefined) {
-              let idx = tc.index;
-              if (idx === undefined && tc.id) {
-                const found = Array.from(pendingToolCalls.entries()).find(([, v]) => v.id === tc.id);
-                if (found) idx = found[0];
-              }
-              if (idx === undefined) {
-                // Routing tool calls to the last pending slot to prevent duplicate tool calls.
-                const lastIdx = pendingToolCalls.size > 0 ? pendingToolCalls.size - 1 : undefined;
-                const lastEntry = lastIdx !== undefined ? pendingToolCalls.get(lastIdx) : undefined;
-
-                if (tc.function?.name === undefined) {
-                  // Continuation of whatever call is currently being streamed.
-                  idx = lastIdx !== undefined ? lastIdx : 0;
-                } else if (
-                  lastEntry &&
-                  lastEntry.name === tc.function.name &&
-                  !isCompleteJson(lastEntry.argsText)
-                ) {
-                  // Re-emission/continuation of the same call, not a new one.
-                  idx = lastIdx;
-                } else {
-                  // Genuinely a new call.
-                  idx = pendingToolCalls.size;
-                }
-              }
-
-              const targetIdx = idx ?? 0;
-
-              // As soon as a later tool call begins streaming, seal any earlier completed calls
-              // so approval prompts and execution start immediately instead of waiting for the full chain.
-              for (const prevIdx of pendingToolCalls.keys()) {
-                if (prevIdx < targetIdx) {
-                  tryEmitReady(prevIdx, false);
-                }
-              }
-
-              const existing = pendingToolCalls.get(targetIdx) ?? {
-                argsText: "",
-                lastProgressAt: 0,
-                lastProgressBytes: 0,
-              };
-              if (tc.id) existing.id = tc.id;
-              if (tc.function?.name !== undefined) existing.name = tc.function.name;
-              if (tc.function?.arguments !== undefined) {
-                if (typeof tc.function.arguments === "string") {
-                  const incoming = tc.function.arguments;
-                  if (existing.argsText && incoming.length >= existing.argsText.length && incoming.startsWith(existing.argsText)) {
-                    existing.argsText = incoming;
-                  } else if (
-                    existing.argsText &&
-                    incoming.trimStart().startsWith("{") &&
-                    isCompleteJson(existing.argsText) &&
-                    isCompleteJson(incoming)
-                  ) {
-                    existing.argsText = incoming;
-                  } else {
-                    existing.argsText += incoming;
-                  }
-                } else {
-                  existing.argsText = JSON.stringify(tc.function.arguments);
-                }
-              }
-              if (existing.name && !existing.assignedCallId && allocateCallId) {
-                existing.assignedCallId = allocateCallId(existing.id, targetIdx);
-              }
-              pendingToolCalls.set(targetIdx, existing);
-
-              // Eagerly trigger approval/execution if a workspace approval tool's JSON is already complete
-              tryEmitReady(targetIdx, true);
-
-              if (!existing.readyEmitted && existing.name && existing.assignedCallId && onToolCallStreaming) {
-                const nowMs = Date.now();
-                const bytes = Buffer.byteLength(existing.argsText, "utf-8");
-                if (
-                  existing.lastProgressAt === 0 ||
-                  nowMs - existing.lastProgressAt >= 350 ||
-                  bytes - existing.lastProgressBytes >= 2048
-                ) {
-                  existing.lastProgressAt = nowMs;
-                  existing.lastProgressBytes = bytes;
-                  const pathMatch = existing.argsText.match(/"(?:path|filename|from_path|command)"\s*:\s*"([^"\n]{1,140})"/);
-                  onToolCallStreaming({
-                    callId: existing.assignedCallId,
-                    name: existing.name,
-                    argsBytes: bytes,
-                    partialPath: pathMatch?.[1],
-                  });
-                }
-              }
-            }
-          }
-        }
-
-        if (ev.doneReason) {
-          doneReason = ev.doneReason;
-        }
-
-        if (ev.usage) {
-          usageStats = {
-            promptTokens: ev.usage.promptTokens,
-            completionTokens: ev.usage.completionTokens,
-            totalTokens: ev.usage.totalTokens,
-          };
-        }
-
-        // Forward content and reasoning chunks to SSE subscribers
-        if (ev.reasoning || ev.error) {
-          onChunk(JSON.stringify({
-            id: `chatcmpl-internal`,
-            object: "chat.completion.chunk",
-            created: Math.floor(Date.now() / 1000),
-            choices: [{
-              index: 0,
-              delta: {
-                ...(ev.reasoning ? { reasoning_content: ev.reasoning } : {}),
-              },
-              finish_reason: ev.isDone ? "stop" : null,
-            }],
-          }));
-        }
-
-        if (ev.streamEnded) {
-          done();
-          setImmediate(() => {
-            if (!nodeStream.destroyed) nodeStream.destroy();
-          });
-          return;
-        }
-      }
-    });
-
-    // Guard: `end`, `close`, and `error` can all fire for the same stream.
-    // Without this flag we flush pendingToolCalls multiple times, duplicating every tool call.
-    let resolved = false;
-    const done = (err?: string) => {
-      if (resolved) return;
-      resolved = true;
-      if (err) streamError = err;
-
-      // Flush any partial tool calls
-      for (const [entryIdx, entry] of pendingToolCalls) {
-        if (entry.name) {
-          let args: Record<string, any> = {};
-          let parseError: string | undefined;
-          if (entry.argsText && entry.argsText.trim()) {
-            try {
-              const parsed = JSON.parse(entry.argsText);
-              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-                args = parsed;
-              } else {
-                parseError = `Tool arguments must be a JSON object, got ${typeof parsed}.`;
-              }
-            } catch (parseErr: any) {
-              parseError = `Malformed or truncated JSON arguments for '${entry.name}' (${Buffer.byteLength(entry.argsText, "utf-8")} bytes received): ${parseErr?.message || String(parseErr)}. If the output was truncated by max_tokens, write a shorter file or split edits into smaller chunks.`;
-            }
-          }
-          const finalId =
-            entry.assignedCallId ??
-            (allocateCallId ? allocateCallId(entry.id, entryIdx) : entry.id);
-          completedToolCalls.push({
-            id: finalId,
-            name: entry.name,
-            arguments: args,
-            ...(parseError ? { parseError } : {}),
-          });
-        }
-      }
-
-      // Deduplicate identical tool calls (same name + same arguments)
-      const seenCalls = new Set<string>();
-      const deduped: typeof completedToolCalls = [];
-      for (const call of completedToolCalls) {
-        const key = `${call.name}::${JSON.stringify(call.arguments)}`;
-        if (seenCalls.has(key)) continue;
-        seenCalls.add(key);
-        deduped.push(call);
-      }
-      completedToolCalls.length = 0;
-      completedToolCalls.push(...deduped);
-
-      resolve();
-    };
-
-    nodeStream.on("end", () => done());
-    nodeStream.on("error", (err) => done(String(err)));
-    nodeStream.on("close", () => done());
-  });
-
-  // If out-of-band reasoning was open when the pass ended (e.g. model transitioned straight
-  // into a tool call without emitting content), close it locally for DB persistence without
-  // broadcasting a duplicate delta `</think>` chunk (the frontend owns closing its OOB block).
-  if (reasoningMode === "oob") {
-    content += "\n</think>\n";
-    reasoningMode = null;
-  }
-
-  const closedContent = closeUnclosedTags(content);
-  if (closedContent !== content) {
-    const addedSuffix = closedContent.slice(content.length);
-    if (addedSuffix) {
-      onChunk(JSON.stringify({
-        id: `chatcmpl-internal`,
-        object: "chat.completion.chunk",
-        created: Math.floor(Date.now() / 1000),
-        choices: [{
-          index: 0,
-          delta: { content: addedSuffix },
-          finish_reason: null,
-        }],
-      }));
-    }
-    content = closedContent;
-  }
-
-  if (stripPrefix && content.startsWith(stripPrefix)) {
-    content = content.slice(stripPrefix.length);
-  }
-
-  if (!usageStats?.completionTokens && streamedChars > 0) {
-    usageStats = {
-      ...(usageStats ?? {}),
-      completionTokens: Math.ceil(streamedChars / 4)
-    };
-  }
-
-  return { content, reasoning, toolCalls: completedToolCalls, usageStats, streamError, doneReason, reasoningMode };
 }
 
 /** Helper to run a promise with a timeout, used for MCP tool calls. */
@@ -861,6 +247,7 @@ export async function chatRoutes(app: FastifyInstance) {
       stream.doSaveTurn();
       activeStreams.delete(conversationId);
     }
+    subagentManager.stopAllForConversation(conversationId);
     return reply.send({ success: true });
   });
 
@@ -1136,6 +523,7 @@ export async function chatRoutes(app: FastifyInstance) {
 
     function hasActiveToolInFlight(): boolean {
       if (!streamRef || streamRef.isDone) return false;
+      if (streamRef.activeSubagentIds.size > 0) return true;
       for (const ev of streamRef.toolEvents.values()) {
         if (ev.status === "awaiting_approval" || ev.status === "executing" || ev.status === "polling") {
           return true;
@@ -1166,33 +554,63 @@ export async function chatRoutes(app: FastifyInstance) {
 
     function broadcastChunk(sseChunk: string) {
       let needsImmediateFlush = false;
-      if (streamRef && (sseChunk.includes('"tool_execution"') || sseChunk.includes('"tool_progress"'))) {
+      if (
+        streamRef &&
+        (sseChunk.includes('"tool_execution"') ||
+          sseChunk.includes('"tool_progress"') ||
+          sseChunk.includes('"subagent_started"') ||
+          sseChunk.includes('"subagent_finished"') ||
+          sseChunk.includes('"subagent_event"'))
+      ) {
         try {
           const parsed = JSON.parse(sseChunk);
-          if (parsed?.type === "tool_execution" && parsed.callId) {
-            streamRef.toolEvents.set(parsed.callId, parsed);
+          if (parsed?.type === "subagent_started" && parsed.runId) {
+            streamRef.activeSubagentIds.add(parsed.runId);
             needsImmediateFlush = true;
-            if (parsed.status === "executing" || parsed.status === "awaiting_approval" || parsed.status === "polling") {
-              streamRef.activeToolEvent = parsed;
-              startApprovalKeepalive();
-            } else {
-              if (streamRef.activeToolEvent?.callId === parsed.callId) {
-                streamRef.activeToolEvent = null;
-              }
-              if (!hasActiveToolInFlight()) {
-                stopApprovalKeepalive();
+            startApprovalKeepalive();
+          } else if (parsed?.type === "subagent_finished" && parsed.runId) {
+            streamRef.activeSubagentIds.delete(parsed.runId);
+            needsImmediateFlush = true;
+            if (!hasActiveToolInFlight()) {
+              stopApprovalKeepalive();
+            }
+          } else if (parsed?.type === "subagent_event") {
+            const innerKind = parsed?.event?.kind;
+            if (innerKind === "tool_execution" || innerKind === "status") {
+              needsImmediateFlush = true;
+            }
+          } else if (parsed?.type === "tool_execution" && parsed.callId) {
+            // Parent spawn_subagent completion carries subagentId to link the UI card to its run,
+            // whereas child tool calls inside a subagent have subagentId with a non-spawn toolName.
+            const isChildSubagentTool = Boolean(parsed.subagentId && parsed.toolName !== "spawn_subagent");
+            if (!isChildSubagentTool) {
+              streamRef.toolEvents.set(parsed.callId, parsed);
+              if (parsed.status === "executing" || parsed.status === "awaiting_approval" || parsed.status === "polling") {
+                streamRef.activeToolEvent = parsed;
+                startApprovalKeepalive();
+              } else {
+                if (streamRef.activeToolEvent?.callId === parsed.callId) {
+                  streamRef.activeToolEvent = null;
+                }
+                if (!hasActiveToolInFlight()) {
+                  stopApprovalKeepalive();
+                }
               }
             }
+            needsImmediateFlush = true;
           } else if (parsed?.type === "tool_progress" && parsed.callId) {
-            const prev = streamRef.toolEvents.get(parsed.callId);
-            if (prev && (prev.status === "executing" || prev.status === "polling")) {
-              streamRef.toolEvents.set(parsed.callId, {
-                ...prev,
-                message: parsed.message ?? prev.message,
-                liveOutput: parsed.liveOutput ?? prev.liveOutput,
-                progress: parsed.progress ?? prev.progress,
-                total: parsed.total ?? prev.total,
-              });
+            const isChildSubagentTool = Boolean(parsed.subagentId && parsed.toolName !== "spawn_subagent");
+            if (!isChildSubagentTool) {
+              const prev = streamRef.toolEvents.get(parsed.callId);
+              if (prev && (prev.status === "executing" || prev.status === "polling")) {
+                streamRef.toolEvents.set(parsed.callId, {
+                  ...prev,
+                  message: parsed.message ?? prev.message,
+                  liveOutput: parsed.liveOutput ?? prev.liveOutput,
+                  progress: parsed.progress ?? prev.progress,
+                  total: parsed.total ?? prev.total,
+                });
+              }
             }
             needsImmediateFlush = true;
           }
@@ -1234,6 +652,9 @@ export async function chatRoutes(app: FastifyInstance) {
       generationMs?: number;
       tokensPerSecond?: number;
       thinkingTimeMs?: number;
+      subagentCount?: number;
+      subagentTokens?: number;
+      subagentPasses?: number;
     } | undefined;
 
     let totalGenerationMs = 0;
@@ -1242,6 +663,7 @@ export async function chatRoutes(app: FastifyInstance) {
     let lastPassPromptTokens: number | undefined;
     let passCount = 0;
     let lastRawUsage: any = null;
+    const turnSubagentStats = new Map<string, import("../types.js").SubagentRunStats>();
     const startTime = Date.now();
     let hasPersisted = false;
 
@@ -1293,18 +715,54 @@ export async function chatRoutes(app: FastifyInstance) {
           usageStats.durationMs = activeTurnDurationMs;
         }
 
-        usageStats.promptTokens = totalPromptTokens || lastRawUsage?.promptTokens;
-        usageStats.contextTokens = lastPassPromptTokens ?? lastRawUsage?.promptTokens;
-        usageStats.completionTokens = totalCompletionTokens || lastRawUsage?.completionTokens;
-        usageStats.totalTokens =
-          (usageStats.promptTokens ?? 0) + (usageStats.completionTokens ?? 0);
-        usageStats.passes = passCount > 0 ? passCount : undefined;
+        const mainPromptTokens = totalPromptTokens || lastRawUsage?.promptTokens || 0;
+        const mainCompletionTokens = totalCompletionTokens || lastRawUsage?.completionTokens || 0;
 
-        usageStats.generationMs = totalGenerationMs;
-        usageStats.tokensPerSecond =
-          totalGenerationMs > 0 && totalCompletionTokens > 0
-            ? Number((totalCompletionTokens / (totalGenerationMs / 1000)).toFixed(2))
+        let subagentPromptTokens = 0;
+        let subagentCompletionTokens = 0;
+        let subagentPasses = 0;
+        let subagentGenerationMs = 0;
+        for (const subStat of turnSubagentStats.values()) {
+          if (typeof subStat.promptTokens === "number") subagentPromptTokens += subStat.promptTokens;
+          if (typeof subStat.completionTokens === "number") subagentCompletionTokens += subStat.completionTokens;
+          if (typeof subStat.passes === "number") subagentPasses += subStat.passes;
+          if (typeof subStat.generationMs === "number" && subStat.generationMs > 0) {
+            subagentGenerationMs += subStat.generationMs;
+          } else if (
+            typeof subStat.tokensPerSecond === "number" &&
+            subStat.tokensPerSecond > 0 &&
+            typeof subStat.completionTokens === "number" &&
+            subStat.completionTokens > 0
+          ) {
+            subagentGenerationMs += (subStat.completionTokens / subStat.tokensPerSecond) * 1000;
+          }
+        }
+
+        const combinedPromptTokens = mainPromptTokens + subagentPromptTokens;
+        const combinedCompletionTokens = mainCompletionTokens + subagentCompletionTokens;
+        const combinedPasses = passCount + subagentPasses;
+        const combinedGenerationMs = totalGenerationMs + subagentGenerationMs;
+
+        usageStats.promptTokens = combinedPromptTokens > 0 ? combinedPromptTokens : undefined;
+        usageStats.contextTokens = lastPassPromptTokens ?? lastRawUsage?.promptTokens;
+        usageStats.completionTokens = combinedCompletionTokens > 0 ? combinedCompletionTokens : undefined;
+        usageStats.totalTokens =
+          combinedPromptTokens > 0 || combinedCompletionTokens > 0
+            ? combinedPromptTokens + combinedCompletionTokens
             : undefined;
+        usageStats.passes = combinedPasses > 0 ? combinedPasses : undefined;
+
+        usageStats.generationMs = combinedGenerationMs > 0 ? Math.round(combinedGenerationMs) : undefined;
+        usageStats.tokensPerSecond =
+          combinedGenerationMs > 0 && combinedCompletionTokens > 0
+            ? Number((combinedCompletionTokens / (combinedGenerationMs / 1000)).toFixed(2))
+            : undefined;
+
+        if (turnSubagentStats.size > 0) {
+          usageStats.subagentCount = turnSubagentStats.size;
+          usageStats.subagentTokens = subagentPromptTokens + subagentCompletionTokens;
+          usageStats.subagentPasses = subagentPasses;
+        }
 
         if (lastRawUsage && typeof lastRawUsage === "object") {
           for (const k of Object.keys(lastRawUsage)) {
@@ -1373,6 +831,7 @@ export async function chatRoutes(app: FastifyInstance) {
       assistantContent,
       activeToolEvent: null,
       toolEvents: new Map<string, Record<string, any>>(),
+      activeSubagentIds: new Set<string>(),
       reasoningMode: null,
       thinkingStartMs: 0,
       usageStats: undefined,
@@ -1469,7 +928,9 @@ export async function chatRoutes(app: FastifyInstance) {
       outgoingMessages[outgoingMessages.length - 1].content = initialAssistantContent;
     }
 
-    const globalSettingsRow = db.prepare("SELECT ctx_overflow_behavior, reasoning_injection_mode, network_tools_enabled, disabled_builtin_tools, memory_enabled, cross_chat_recall_enabled, cross_chat_include_archived FROM global_settings LIMIT 1").get() as any;
+    const globalSettingsRow = db.prepare(
+      "SELECT ctx_overflow_behavior, reasoning_injection_mode, network_tools_enabled, disabled_builtin_tools, memory_enabled, cross_chat_recall_enabled, cross_chat_include_archived, subagents_enabled, subagent_max_concurrent, subagent_max_tool_rounds, subagent_timeout_sec, subagent_allowed_models, subagent_default_model, subagent_allow_mcp FROM global_settings WHERE id = 'default'"
+    ).get() as any;
     const defaultReasoningMode = globalSettingsRow?.reasoning_injection_mode || "all";
     const effectiveReasoningMode = settingRow?.reasoning_injection_mode || defaultReasoningMode;
     const globalMemoryEnabled = globalSettingsRow?.memory_enabled !== undefined ? Boolean(globalSettingsRow.memory_enabled) : true;
@@ -1485,6 +946,27 @@ export async function chatRoutes(app: FastifyInstance) {
         }
       } catch { }
     }
+    let subagentAllowedModels: string[] = [];
+    if (globalSettingsRow?.subagent_allowed_models) {
+      try {
+        const parsed = JSON.parse(globalSettingsRow.subagent_allowed_models);
+        if (Array.isArray(parsed)) {
+          subagentAllowedModels = parsed.map((m: any) => String(m).trim()).filter(Boolean);
+        }
+      } catch { }
+    }
+    const subagentSettings = {
+      enabled: Boolean(globalSettingsRow?.subagents_enabled) && !disabledBuiltInSet.has("spawn_subagent"),
+      maxConcurrent: Math.max(1, Math.min(5, Number(globalSettingsRow?.subagent_max_concurrent ?? 2) || 2)),
+      maxToolRounds: Math.max(5, Math.min(300, Number(globalSettingsRow?.subagent_max_tool_rounds ?? 60) || 60)),
+      timeoutSec: Math.max(30, Math.min(3600, Number(globalSettingsRow?.subagent_timeout_sec ?? 900) || 900)),
+      allowedModels: subagentAllowedModels,
+      defaultModel:
+        typeof globalSettingsRow?.subagent_default_model === "string" && globalSettingsRow.subagent_default_model.trim()
+          ? globalSettingsRow.subagent_default_model.trim()
+          : null,
+      allowMcp: globalSettingsRow?.subagent_allow_mcp !== undefined ? Boolean(globalSettingsRow.subagent_allow_mcp) : true,
+    };
 
     const { filterReasoningContent } = await import("../services/contextWindow.js");
     outgoingMessages = filterReasoningContent(outgoingMessages, effectiveReasoningMode as any);
@@ -1516,18 +998,8 @@ export async function chatRoutes(app: FastifyInstance) {
     if (toolsEnabled || slashInjections.hasInjections) {
       const hasAttachedWorkspace = Boolean(effectiveWorkspace.path);
       const hasWritableWorkspace = Boolean(effectiveWorkspace.path && effectiveWorkspace.writeEnabled);
-      const inspectGuidance = hasAttachedWorkspace
-        ? `- Never assume project workspace filenames or file contents: inspect them first with \`workspace_list\`, \`workspace_search\`, or \`workspace_read\`.`
-        : `- Never assume artifact or attachment filenames or file contents: inspect them first with \`list_files\` or \`read_file\`.`;
-      const retryGuidance = hasWritableWorkspace
-        ? `- If a tool returns an error, read the error message, adjust your arguments or pick a better tool (for example \`workspace_write\` if \`workspace_edit\` fails), and retry.`
-        : `- If a tool returns an error, read the error message, adjust your arguments or pick a better tool (for example \`write_file\` if \`edit_file\` fails), and retry.`;
       appendSystemBlock(
-        `TOOL USE:\n` +
-        `- You have access to real tools via native function calling. Whenever a task benefits from exact computation (math, percentages, dates, timezones, unit conversions), file/workspace inspection, memory lookup, or live lookup, call the appropriate tool instead of guessing or doing mental arithmetic.\n` +
-        `- Always invoke tools using native tool calls with exact parameter names and types from each tool's schema. Never print pseudo-tool XML, JSON, or shell commands in place of calling a tool.\n` +
-        `${inspectGuidance}\n` +
-        `${retryGuidance}`
+        buildToolUseGuidance({ hasAttachedWorkspace, hasWritableWorkspace })
       );
     }
 
@@ -1676,23 +1148,23 @@ export async function chatRoutes(app: FastifyInstance) {
     }
 
     if (effectiveWorkspace.path && (toolsEnabled || builtInTools.some((t) => t.category === "workspace"))) {
-      const approvalDesc =
-        effectiveWorkspace.approvalMode === "ask"
-          ? "user approval required per write/edit and non-read-only command"
-          : effectiveWorkspace.approvalMode === "never"
-            ? "automatic write/edit and sandboxed commands without prompting"
-            : "automatic write/edit; user approval required for non-read-only commands";
-      const modeDesc = effectiveWorkspace.writeEnabled
-        ? `READ-WRITE (${approvalDesc}; you MUST use \`workspace_list\`, \`workspace_search\`, \`workspace_read\`, \`workspace_write\`, \`workspace_edit\`, \`workspace_delete\`, \`workspace_rename\`, and \`workspace_run\` for all project file operations)`
-        : "READ-ONLY (you may inspect files using `workspace_list`, `workspace_search`, and `workspace_read`; local workspace file edits and writes are disabled)";
-      const writeArtifactNote = effectiveWorkspace.writeEnabled
-        ? `\n- Files created or modified with \`workspace_write\` or \`workspace_edit\` are written directly to the local project directory and are NOT automatically registered as Artifacts. Call \`present_artifact\` when you want to display a specific workspace file as a View Artifact card and open it in the Artifact side panel.`
-        : "";
       appendSystemBlock(
-        `ATTACHED PROJECT WORKSPACE:\n` +
-        `- Active Workspace Root: ${effectiveWorkspace.path} (${effectiveWorkspace.source === "folder" ? "inherited from parent chat folder" : "attached to this conversation"})\n` +
-        `- Access Mode: ${modeDesc}\n` +
-        `- Always use relative file paths inside the workspace when calling \`workspace_*\` tools (subdirectories are created automatically by \`workspace_write\`). Never include \`N | \` line-number prefixes from \`workspace_read\` inside \`workspace_edit\` targets.${writeArtifactNote}`
+        buildWorkspacePromptBlock({
+          workspacePath: effectiveWorkspace.path,
+          writeEnabled: effectiveWorkspace.writeEnabled,
+          approvalMode: effectiveWorkspace.approvalMode,
+          source: effectiveWorkspace.source,
+        })
+      );
+    }
+
+    if (toolsEnabled && subagentSettings.enabled) {
+      appendSystemBlock(
+        buildParentSubagentGuidance({
+          allowedModels: subagentSettings.allowedModels,
+          maxConcurrent: subagentSettings.maxConcurrent,
+          hasWritableWorkspace,
+        })
       );
     }
 
@@ -2137,6 +1609,41 @@ export async function chatRoutes(app: FastifyInstance) {
       autoApproveCommands: effectiveWorkspace.approvalMode === "never",
       networkToolsEnabled: Boolean(globalSettingsRow?.network_tools_enabled),
       modelCapabilities,
+      subagentsEnabled: subagentSettings.enabled,
+      subagentAllowedModels: subagentSettings.allowedModels,
+      spawnSubagent: (spawnArgs: import("../services/builtinTools/types.js").SpawnSubagentArgs) =>
+        subagentManager.spawn(spawnArgs, {
+          conversationId,
+          parentMessageId: assistantMessageId,
+          parentModel: body.model,
+          folderId: convFolderRow?.id ?? null,
+          folderName: convFolderRow?.name ?? null,
+          uploadsDir: path.join(DATA_DIR, "uploads"),
+          memoryEnabled: effectiveMemoryEnabled,
+          crossChatRecallEnabled,
+          crossChatIncludeArchived,
+          networkToolsEnabled: Boolean(globalSettingsRow?.network_tools_enabled),
+          disabledBuiltInTools: Array.from(disabledBuiltInSet),
+          workspacePath: effectiveWorkspace.path,
+          workspaceWriteEnabled: effectiveWorkspace.writeEnabled,
+          workspaceApprovalMode: effectiveWorkspace.approvalMode,
+          workspaceSource: effectiveWorkspace.source,
+          mcpTools,
+          overflowBehavior: settingRow?.ctx_overflow_behavior || globalSettingsRow?.ctx_overflow_behavior || "truncate_middle",
+          parentAbortSignal: abortController.signal,
+          settings: subagentSettings,
+          onParentEvent: (type: string, payload: Record<string, any>) => {
+            if (type === "subagent_finished" && payload?.runId && payload?.stats) {
+              turnSubagentStats.set(String(payload.runId), payload.stats);
+            }
+            broadcastChunk(JSON.stringify({ type, ...payload }));
+          },
+        }).then((subRes) => {
+          if (subRes?.runId && subRes?.stats) {
+            turnSubagentStats.set(subRes.runId, subRes.stats);
+          }
+          return subRes;
+        }),
       isTurnWriteApproved: () => turnWriteApproved,
       markTurnWriteApproved: () => {
         turnWriteApproved = true;
@@ -2190,6 +1697,18 @@ export async function chatRoutes(app: FastifyInstance) {
           }
         }
       }
+
+      // When subagents are enabled, ensure spawn_subagent is always exposed even if tool router omitted it
+      if (subagentSettings.enabled) {
+        const spawnTool = builtInToolRegistry.getTool("spawn_subagent");
+        if (
+          spawnTool &&
+          (!spawnTool.isAvailable || spawnTool.isAvailable(builtInCtx)) &&
+          !availableBuiltInTools.some((t) => t.name.trim() === spawnTool.name.trim())
+        ) {
+          availableBuiltInTools.push(spawnTool);
+        }
+      }
     }
 
     for (const bTool of availableBuiltInTools) {
@@ -2210,12 +1729,13 @@ export async function chatRoutes(app: FastifyInstance) {
 
     if (toolDefinitions.length > 0) {
       const seen = new Set<string>();
-      extraParams.tools = toolDefinitions.filter((t) => {
+      toolDefinitions = toolDefinitions.filter((t) => {
         const name = t?.function?.name;
         if (!name || seen.has(name)) return false;
         seen.add(name);
         return true;
       });
+      extraParams.tools = toolDefinitions;
     }
 
     const adapter = getAdapter(backend.apiType);
@@ -2489,13 +2009,18 @@ export async function chatRoutes(app: FastifyInstance) {
           }
         }
 
+        const effectiveForcedToolNames =
+          subagentSettings.enabled && !forcedTools.includes("spawn_subagent")
+            ? [...forcedTools, "spawn_subagent"]
+            : forcedTools;
+
         const trimResult = applyContextOverflowPolicy({
           messages: currentMessages,
           toolDefinitions,
           contextLimit,
           completionReserve,
           behavior: effectiveOverflowBehavior as any,
-          forcedToolNames: forcedTools,
+          forcedToolNames: effectiveForcedToolNames,
           allowHardTruncate: effectiveOverflowBehavior !== "stop",
         });
 
@@ -2657,15 +2182,16 @@ export async function chatRoutes(app: FastifyInstance) {
             const effectiveTimeoutMs = mayAwaitApproval ? 10 * 60_000 : TOOL_TIMEOUT_MS;
 
             try {
-              result = await withTimeout(
-                builtInToolRegistry.executeTool(tc.name, tc.arguments, {
-                  ...builtInCtx,
-                  callId,
-                  abortSignal: abortController.signal,
-                }),
-                effectiveTimeoutMs,
-                `${tc.name}`,
-              );
+              const execCall = builtInToolRegistry.executeTool(tc.name, tc.arguments, {
+                ...builtInCtx,
+                callId,
+                abortSignal: abortController.signal,
+              });
+              // SubagentManager enforces its own approval-wait-aware timeout and abort signal
+              result =
+                tc.name === "spawn_subagent"
+                  ? await execCall
+                  : await withTimeout(execCall, effectiveTimeoutMs, `${tc.name}`);
             } catch (err) {
               result = { content: err instanceof Error ? err.message : String(err), isError: true };
             }
@@ -2729,6 +2255,7 @@ export async function chatRoutes(app: FastifyInstance) {
             ...(result.sandboxReadOnly !== undefined ? { sandboxReadOnly: result.sandboxReadOnly } : {}),
             ...(result.allowNetwork !== undefined ? { allowNetwork: result.allowNetwork } : {}),
             ...(result.cwd ? { cwd: result.cwd } : {}),
+            ...(result.subagentId ? { subagentId: result.subagentId } : {}),
             durationMs: Math.max(0, Date.now() - toolExecStartedAt - getCallApprovalWaitMs(callId)),
             status,
           };
@@ -2804,8 +2331,20 @@ export async function chatRoutes(app: FastifyInstance) {
             const dedupKey = `${name}::${JSON.stringify(readyArgs)}`;
             if (earlySeenCallKeys.has(dedupKey)) return;
             earlySeenCallKeys.add(dedupKey);
-            const queuedBehindEarlier = earlyExecutedMap.size > 0;
             streamedCallMeta.set(id, { toolName: name, args: readyArgs });
+
+            // Run spawn_subagent calls concurrently (bounded by SubagentManager's semaphore)
+            if (name === "spawn_subagent") {
+              const execPromise = executeSingleToolCall({
+                callId: id,
+                name,
+                arguments: readyArgs,
+              });
+              earlyExecutedMap.set(id, execPromise);
+              return;
+            }
+
+            const queuedBehindEarlier = earlyExecutedMap.size > 0;
             if (queuedBehindEarlier) {
               const queuedSummary =
                 typeof readyArgs?.command === "string" && readyArgs.command.trim()
@@ -2839,7 +2378,7 @@ export async function chatRoutes(app: FastifyInstance) {
         });
 
         if (!pass.streamError || (pass.content || pass.reasoning || pass.toolCalls.length)) {
-          totalGenerationMs += Date.now() - passStart;
+          totalGenerationMs += pass.generationMs ?? Math.max(0, Date.now() - passStart);
         }
 
         // Layer 3 upstream recovery: if the provider rejected the prompt for exceeding context length
@@ -2958,6 +2497,7 @@ export async function chatRoutes(app: FastifyInstance) {
         // No tool calls -- either auto-continue on finish_reason === "length", or finish
         if (pass.toolCalls.length === 0) {
           await earlyExecChain;
+          await Promise.allSettled(earlyExecutedMap.values());
           settleOrphanedStreamedCalls("cancelled");
           if (
             !pass.streamError &&
@@ -2984,6 +2524,7 @@ export async function chatRoutes(app: FastifyInstance) {
 
         if (toolRound >= MAX_TOOL_ROUNDS) {
           await earlyExecChain;
+          await Promise.allSettled(earlyExecutedMap.values());
           settleOrphanedStreamedCalls("cancelled");
           const limitNotice = `\n\n> [!WARNING]\n> Reached the maximum limit of ${MAX_TOOL_ROUNDS} tool execution rounds for this turn.\n`;
           assistantContent += limitNotice;
@@ -3027,6 +2568,16 @@ export async function chatRoutes(app: FastifyInstance) {
             function: { name: tc.name, arguments: JSON.stringify(tc.arguments) },
           })),
         } as any);
+
+        // Kick off any remaining spawn_subagent calls concurrently (e.g., from text fallback or final chunk)
+        // before collecting results in deterministic call order.
+        if (!abortController.signal.aborted) {
+          for (const tc of resolvedRoundToolCalls) {
+            if (tc.name === "spawn_subagent" && !earlyExecutedMap.has(tc.callId)) {
+              earlyExecutedMap.set(tc.callId, executeSingleToolCall(tc));
+            }
+          }
+        }
 
         // Collect (or execute) each tool call in exact deterministic order
         const roundMediaAttachments: import("../services/builtinTools/types.js").ToolMediaAttachment[] = [];
@@ -3116,6 +2667,7 @@ export async function chatRoutes(app: FastifyInstance) {
         }
 
         await earlyExecChain;
+        await Promise.allSettled(earlyExecutedMap.values());
         settleOrphanedStreamedCalls(abortController.signal.aborted ? "cancelled" : "completed");
         lastRoundToolCallKeys = currentRoundToolCallKeys;
         // Reset content accumulator for the next pass
@@ -3140,6 +2692,7 @@ export async function chatRoutes(app: FastifyInstance) {
     currentActiveStream.usageStats = usageStats;
 
     doSaveTurn();
+    subagentManager.flushPendingForConversation(conversationId);
     setTimeout(() => { activeStreams.delete(conversationId); }, 5000);
   });
 }

@@ -494,8 +494,11 @@ export function renderMarkdown(
     // Step 2: normal markdown pass.
     const rawHtml = (marked.parse(mathProcessed, { isArtifactPreview, isStreaming } as any) as unknown) as string;
 
-    // Step 3: swap tokens for the real card markup and rendered KaTeX HTML.
-    let finalHtml = rawHtml;
+    // Step 2.5: wrap rendered HTML tables in a horizontally scrollable container so narrow viewports
+    // never squash columns down to 1-character widths.
+    let finalHtml = rawHtml
+      .replace(/<table(\s[^>]*)?>/gi, '<div class="table-scroll-wrapper"><table$1>')
+      .replace(/<\/table>/gi, "</table></div>");
     for (let i = 0; i < extractedCards.length; i++) {
       const card = extractedCards[i];
       const cardHtml = generateArtifactCardHtml(card.id, card.filename, card.title, card.lang);

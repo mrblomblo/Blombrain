@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { existsSync } from "node:fs";
+import { APP_VERSION } from "./version.js";
 
-const APP_VERSION = "0.1.0";
 const VALID_LOG_LEVELS = new Set(["trace", "debug", "info", "warn", "error", "fatal", "silent"]);
 
 interface BackendCliOptions {
@@ -174,6 +174,7 @@ async function main() {
     { webServerManager },
     { terminalManager },
     { pruneOrphanedSandboxTmpDirs },
+    { subagentManager },
   ] = await Promise.all([
     import("./paths.js"),
     import("./db.js"),
@@ -186,6 +187,7 @@ async function main() {
     import("./services/webServer.js"),
     import("./services/terminalManager.js"),
     import("./services/sandbox/index.js"),
+    import("./services/subagents/subagentManager.js"),
   ]);
 
   let host: string;
@@ -240,6 +242,7 @@ async function main() {
   await tryLoadSqliteVec();
   initModelSync();
   pruneOrphanedSandboxTmpDirs();
+  subagentManager.markInterruptedRunsOnStartup();
 
   if (existsSync(FRONTEND_DIST)) {
     app.log.info(`Serving built frontend from ${FRONTEND_DIST}`);

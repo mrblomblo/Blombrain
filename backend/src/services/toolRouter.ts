@@ -612,9 +612,10 @@ export async function routeToolsAndSkills(
   workspaceWriteEnabled?: boolean,
   onRoutingStart?: () => void
 ): Promise<ToolRoutingResult> {
-  // Check global settings for tool_routing_mode, tool_routing_model, network_tools_enabled, disabled_builtin_tools, memory_enabled, cross_chat_recall_enabled
-  const settingsRow = db.prepare("SELECT tool_routing_mode, tool_routing_model, network_tools_enabled, disabled_builtin_tools, memory_enabled, cross_chat_recall_enabled, cross_chat_include_archived FROM global_settings LIMIT 1").get() as any;
+  // Check global settings for tool_routing_mode, tool_routing_model, network_tools_enabled, disabled_builtin_tools, memory_enabled, cross_chat_recall_enabled, subagents_enabled
+  const settingsRow = db.prepare("SELECT tool_routing_mode, tool_routing_model, network_tools_enabled, disabled_builtin_tools, memory_enabled, cross_chat_recall_enabled, cross_chat_include_archived, subagents_enabled FROM global_settings WHERE id = 'default'").get() as any;
   const allowNetwork = !!settingsRow?.network_tools_enabled;
+  const subagentsEnabled = !!settingsRow?.subagents_enabled;
   const globalMemoryEnabled = settingsRow?.memory_enabled !== undefined ? !!settingsRow.memory_enabled : true;
   const effectiveMemoryEnabled =
     conversationMemoryEnabled !== undefined && conversationMemoryEnabled !== null
@@ -644,6 +645,7 @@ export async function routeToolsAndSkills(
       crossChatIncludeArchived,
       workspacePath,
       workspaceWriteEnabled,
+      subagentsEnabled,
     },
     { allowNetwork, disabledTools }
   );

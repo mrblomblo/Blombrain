@@ -241,3 +241,83 @@ test("extractLiveThinkingPreview returns the latest streaming portion rather tha
   assert.ok(preview.startsWith("… "));
   assert.equal(extractLiveThinkingPreview(""), "");
 });
+
+test("summarizeWorkItems counts unique read and edited files rather than raw tool call counts", () => {
+  const execs: ToolExecutionEvent[] = [
+    { callId: "1", toolName: "workspace_list", args: { path: "." }, status: "completed" },
+    { callId: "2", toolName: "workspace_read", args: { path: "src/app.ts", start_line: 1, end_line: 100 }, status: "completed" },
+    { callId: "3", toolName: "workspace_read", args: { path: "./src/app.ts", start_line: 101, end_line: 200 }, status: "completed" },
+    { callId: "4", toolName: "workspace_read", args: { path: "src/utils.ts" }, status: "completed" },
+    { callId: "5", toolName: "workspace_read", args: { path: "src/missing.ts" }, status: "error" },
+    { callId: "6", toolName: "workspace_edit", args: { path: "src/app.ts" }, status: "completed" },
+    { callId: "7", toolName: "workspace_edit", args: { path: "./src/app.ts" }, status: "completed" },
+    { callId: "8", toolName: "workspace_write", args: { path: "src/new.ts" }, status: "completed" },
+    { callId: "9", toolName: "workspace_rename", args: { from_path: "src/new.ts", to_path: "src/renamed.ts" }, status: "completed" },
+    { callId: "10", toolName: "workspace_edit", args: { path: "src/failed.ts" }, status: "error" },
+    { callId: "11", toolName: "workspace_edit", args: { path: "src/pending.ts" }, status: "awaiting_approval" },
+    { callId: "12", toolName: "spawn_subagent", args: { title: "Audit routes" }, status: "completed" },
+  ];
+
+  const items = execs.map((execution, idx) => ({
+    id: `t_${idx}`,
+    type: "tool" as const,
+    execution,
+  }));
+
+  const info = summarizeWorkItems(items);
+  assert.equal(info.summary, "Ran 1 subagent, read 2 files, edited 2 files");
+  assert.equal(info.errorCount, 2);
+  assert.equal(info.toolCount, 12);
+});
+
+test("settled spawn_subagent calls with subagentId stay above subsequent work and summary prose", () => {
+  const sub1: ToolExecutionEvent = {
+    callId: "call_sub_1",
+    toolName: "spawn_subagent",
+    args: { title: "Audit logic" },
+    subagentId: "run_1",
+    status: "completed",
+    result: "Logic looks clean.",
+  };
+  const sub2: ToolExecutionEvent = {
+    callId: "call_sub_2",
+    toolName: "spawn_subagent",
+    args: { title: "Audit UI" },
+    subagentId: "run_2",
+    status: "completed",
+    result: "UI looks clean.",
+  };
+  const followUp: ToolExecutionEvent = {
+    callId: "call_check",
+    toolName: "workspace_run",
+    args: { command: "node --check app.js" },
+    status: "completed",
+    result: "ok",
+  };
+
+  const raw =
+    `<think>Spawning parallel audits.</think>\n` +
+    `<tool_execution>${JSON.stringify(sub1)}</tool_execution>\n` +
+    `<tool_execution>${JSON.stringify(sub2)}</tool_execution>\n` +
+    `<think>Audits done, running final syntax check.</think>\n` +
+    `<tool_execution>${JSON.stringify(followUp)}</tool_execution>\n` +
+    `## Summary\n\nEverything passed.`;
+
+  const segments = parseMessageSegments(raw, [sub1, sub2, followUp]);
+  const grouped = groupMessageSegments(segments, { streaming: false });
+  assert.equal(grouped.length, 2);
+  assert.equal(grouped[0].kind, "work_group");
+  if (grouped[0].kind === "work_group") {
+    assert.equal(grouped[0].items.length, 5);
+    assert.equal(grouped[0].items[1].type, "tool");
+    assert.equal(grouped[0].items[1].execution?.toolName, "spawn_subagent");
+    assert.equal(grouped[0].items[1].execution?.status, "completed");
+    assert.equal(grouped[0].items[2].execution?.toolName, "spawn_subagent");
+    assert.equal(grouped[0].items[4].execution?.toolName, "workspace_run");
+  }
+  assert.equal(grouped[1].kind, "segment");
+  if (grouped[1].kind === "segment") {
+    assert.equal(grouped[1].segment.type, "text");
+    assert.match(grouped[1].segment.content, /## Summary/);
+  }
+});

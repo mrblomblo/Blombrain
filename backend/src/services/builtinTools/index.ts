@@ -53,6 +53,7 @@ import {
   workspaceRenameToolDef,
   workspaceRunToolDef,
 } from "./tools/workspaceTools.js";
+import { spawnSubagentToolDef } from "./tools/subagentTools.js";
 
 export * from "./types.js";
 
@@ -106,6 +107,7 @@ class BuiltInToolRegistry {
     this.register(workspaceDeleteToolDef);
     this.register(workspaceRenameToolDef);
     this.register(workspaceRunToolDef);
+    this.register(spawnSubagentToolDef);
   }
 
   public register(tool: BuiltInToolDefinition) {

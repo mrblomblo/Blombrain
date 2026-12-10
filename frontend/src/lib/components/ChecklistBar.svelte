@@ -191,7 +191,10 @@
                         {item.text}
                       </span>
                       {#if item.note}
-                        <p class="mt-0.5 text-[11px] text-fg-subtle">
+                        <p
+                          class="mt-0.5 pl-2 border-l border-line text-[11px] text-fg-muted/90 whitespace-pre-wrap break-words"
+                          data-checklist-note={item.id}
+                        >
                           {item.note}
                         </p>
                       {/if}

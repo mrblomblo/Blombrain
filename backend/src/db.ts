@@ -867,7 +867,49 @@ const migration15: Migration = {
   },
 };
 
-const migrations: Migration[] = [migration1, migration2, migration3, migration4, migration5, migration6, migration7, migration8, migration9, migration10, migration11, migration12, migration13, migration14, migration15];
+const migration16: Migration = {
+  version: 16,
+  description: "Add subagent_runs table and global subagent settings",
+  run: () => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS subagent_runs (
+        id                TEXT PRIMARY KEY,
+        conversation_id   TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        parent_message_id TEXT,
+        parent_call_id    TEXT,
+        title             TEXT NOT NULL,
+        instructions      TEXT NOT NULL,
+        allow_writes      INTEGER NOT NULL DEFAULT 0,
+        model             TEXT NOT NULL,
+        status            TEXT NOT NULL,
+        report            TEXT,
+        transcript        TEXT NOT NULL DEFAULT '',
+        files_changed     TEXT NOT NULL DEFAULT '[]',
+        stats             TEXT,
+        error             TEXT,
+        started_at        INTEGER NOT NULL,
+        finished_at       INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_subagent_runs_conv ON subagent_runs(conversation_id, started_at);
+    `);
+    const subagentCols = [
+      { name: "subagents_enabled", type: "INTEGER NOT NULL DEFAULT 0" },
+      { name: "subagent_max_concurrent", type: "INTEGER NOT NULL DEFAULT 2" },
+      { name: "subagent_max_tool_rounds", type: "INTEGER NOT NULL DEFAULT 60" },
+      { name: "subagent_timeout_sec", type: "INTEGER NOT NULL DEFAULT 900" },
+      { name: "subagent_allowed_models", type: "TEXT NOT NULL DEFAULT '[]'" },
+      { name: "subagent_default_model", type: "TEXT" },
+      { name: "subagent_allow_mcp", type: "INTEGER NOT NULL DEFAULT 1" },
+    ];
+    for (const col of subagentCols) {
+      try {
+        db.exec(`ALTER TABLE global_settings ADD COLUMN ${col.name} ${col.type}`);
+      } catch { }
+    }
+  },
+};
+
+const migrations: Migration[] = [migration1, migration2, migration3, migration4, migration5, migration6, migration7, migration8, migration9, migration10, migration11, migration12, migration13, migration14, migration15, migration16];
 
 const currentVersion = db.pragma("user_version", { simple: true }) as number;
 

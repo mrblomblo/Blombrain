@@ -1,4 +1,5 @@
 import { settingsStore } from "./settings.svelte";
+import { sidePanelStore } from "./sidePanel.svelte";
 import { artifactRawUrl, fetchArtifactContent, fetchArtifacts, deleteArtifact } from "../api";
 import type { ArtifactInfo, ArtifactMediaKind } from "../types";
 import { detectClientMediaFile } from "../utils/mediaTypes";
@@ -16,10 +17,31 @@ export interface ArtifactData {
 }
 
 class ArtifactStore {
-  isOpen = $state(false);
-  isExpanded = $state(false);
-  forceExpanded = $state(false);
-  effectiveExpanded = $derived(this.isExpanded || this.forceExpanded);
+  get isOpen() {
+    return sidePanelStore.isOpen && sidePanelStore.activeView === "artifact";
+  }
+  set isOpen(value: boolean) {
+    if (value) {
+      sidePanelStore.openArtifactView();
+    } else if (sidePanelStore.activeView === "artifact") {
+      sidePanelStore.close();
+    }
+  }
+  get isExpanded() {
+    return sidePanelStore.isExpanded;
+  }
+  set isExpanded(value: boolean) {
+    sidePanelStore.isExpanded = value;
+  }
+  get forceExpanded() {
+    return sidePanelStore.forceExpanded;
+  }
+  set forceExpanded(value: boolean) {
+    sidePanelStore.forceExpanded = value;
+  }
+  get effectiveExpanded() {
+    return sidePanelStore.effectiveExpanded;
+  }
   activeId = $state<string | null>(null);
   artifactId = $state<string | null>(null);
   filename = $state<string | null>(null);
@@ -37,6 +59,17 @@ class ArtifactStore {
   conversationArtifacts = $state<ArtifactInfo[]>([]);
 
   async loadConversationArtifacts(conversationId: string | null) {
+    if (conversationId !== this.conversationId) {
+      this.activeId = null;
+      this.artifactId = null;
+      this.filename = null;
+      this.conversationId = conversationId;
+      this.code = "";
+      this.mediaKind = null;
+      this.mimeType = null;
+      this.rawUrl = null;
+      this.generatingArtifactId = null;
+    }
     if (!conversationId) {
       this.conversationArtifacts = [];
       return;
@@ -164,15 +197,14 @@ class ArtifactStore {
   }
 
   toggleExpand() {
-    this.isExpanded = !this.isExpanded;
+    sidePanelStore.toggleExpand();
   }
 
   close() {
     if (this.activeId) {
       this.userClosedIds.add(this.activeId);
     }
-    this.isOpen = false;
-    this.isExpanded = false;
+    sidePanelStore.close();
   }
 
   resetUserClosed() {
