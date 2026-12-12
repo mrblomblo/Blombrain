@@ -738,7 +738,13 @@ export interface GlobalSettingsRow {
   subagent_allowed_models?: string;
   subagent_default_model?: string | null;
   subagent_allow_mcp?: number;
+  loop_detection_enabled?: number;
+  loop_detection_sensitivity?: string;
 }
+
+export type LoopDetectionSensitivity = "relaxed" | "balanced" | "strict";
+
+export const MAIN_MODEL_MAX_TOOL_ROUNDS = 1000;
 
 export interface GlobalSettingsOut {
   id: string;
@@ -777,10 +783,13 @@ export interface GlobalSettingsOut {
   subagentsEnabled: boolean;
   subagentMaxConcurrent: number;
   subagentMaxToolRounds: number;
+  mainModelMaxToolRounds: number;
   subagentTimeoutSec: number;
   subagentAllowedModels: string[];
   subagentDefaultModel: string | null;
   subagentAllowMcp: boolean;
+  loopDetectionEnabled: boolean;
+  loopDetectionSensitivity: LoopDetectionSensitivity;
 }
 
 export interface GlobalSettingsWriteBody {
@@ -823,5 +832,7 @@ export interface GlobalSettingsWriteBody {
   subagentAllowedModels?: string[];
   subagentDefaultModel?: string | null;
   subagentAllowMcp?: boolean;
+  loopDetectionEnabled?: boolean;
+  loopDetectionSensitivity?: LoopDetectionSensitivity;
   password?: string;
 }

@@ -10,6 +10,7 @@ import {
   branchMessage as apiBranchMessage,
   autoNameConversation,
   stopChatCompletion,
+  interruptChatCompletion,
   patchConversationTools,
   updateConversation,
   fetchConversationWorkspaceFiles,
@@ -2060,7 +2061,7 @@ class ChatStore {
         }
         msg.toolExecutions = existing;
       },
-      onContentReplace: (content) => {
+      onContentReplace: (content, clearCallIds) => {
         const msg = this.messages.find((m) => m.id === currentAsstId);
         if (!msg) return;
         rawBuffer = content;
@@ -2068,6 +2069,10 @@ class ChatStore {
         msg.thinkingContent = parsed.thinkingContent;
         msg.thinkingDone = parsed.thinkingDone;
         msg.content = rawBuffer;
+        if (clearCallIds && clearCallIds.length > 0 && msg.toolExecutions) {
+          const dropSet = new Set(clearCallIds);
+          msg.toolExecutions = msg.toolExecutions.filter((t) => !dropSet.has(t.callId));
+        }
         reconcileToolExecutionsFromContent(msg);
       },
       onContextTrimmed: (evt) => {
@@ -2429,7 +2434,7 @@ class ChatStore {
           });
         }
       },
-      onContentReplace: (content) => {
+      onContentReplace: (content, clearCallIds) => {
         const msg = this.messages.find((m) => m.id === asstMsg.id);
         if (!msg) return;
         rawBuffer = content;
@@ -2437,6 +2442,10 @@ class ChatStore {
         msg.thinkingContent = parsed.thinkingContent;
         msg.thinkingDone = parsed.thinkingDone;
         msg.content = rawBuffer;
+        if (clearCallIds && clearCallIds.length > 0 && msg.toolExecutions) {
+          const dropSet = new Set(clearCallIds);
+          msg.toolExecutions = msg.toolExecutions.filter((t) => !dropSet.has(t.callId));
+        }
         reconcileToolExecutionsFromContent(msg);
       },
       onContextTrimmed: (evt) => {
@@ -2573,6 +2582,16 @@ class ChatStore {
     });
     } finally {
       clearInterval(reconnectApprovalPollTimer);
+    }
+  }
+
+  async interruptLoop() {
+    const convId = this.streamingConvId ?? this.activeConversationId;
+    if (!convId || !this.isStreaming) return;
+    try {
+      await interruptChatCompletion(convId);
+    } catch (err) {
+      console.error("[chatStore] Failed to interrupt loop:", err);
     }
   }
 

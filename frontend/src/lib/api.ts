@@ -885,7 +885,7 @@ export interface StreamChatOptions {
   onRouterToken?: (text: string) => void;
   onToolExecution?: (evt: ToolExecutionEvent) => void;
   onToolProgress?: (evt: Partial<ToolExecutionEvent> & { callId: string }) => void;
-  onContentReplace?: (content: string) => void;
+  onContentReplace?: (content: string, clearCallIds?: string[]) => void;
   onContextTrimmed?: (evt: { droppedMessageCount: number; behavior: string }) => void;
   onContextCompacted?: (evt: { estimatedTokensBefore: number; estimatedTokensAfter: number }) => void;
   onContextOverflow?: (evt: { behavior: string; reason: string }) => void;
@@ -1022,7 +1022,8 @@ export async function streamChatCompletion(opts: StreamChatOptions): Promise<voi
               continue;
             }
             if (parsed?.type === "content_replace") {
-              opts.onContentReplace?.(parsed.content);
+              reasoningMode = null;
+              opts.onContentReplace?.(parsed.content, Array.isArray(parsed.clearCallIds) ? parsed.clearCallIds : undefined);
               continue;
             }
             if (parsed?.type === "context_trimmed") {
@@ -1135,6 +1136,17 @@ export async function stopChatCompletion(conversationId: string): Promise<void> 
   });
 }
 
+export async function interruptChatCompletion(
+  conversationId: string,
+): Promise<{ success: boolean; mainInterrupted: boolean; subagentsInterrupted: number }> {
+  const res = await apiFetch("/api/chat/interrupt", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ conversationId }),
+  });
+  return jsonOrThrow<{ success: boolean; mainInterrupted: boolean; subagentsInterrupted: number }>(res);
+}
+
 export async function autoNameConversation(
   conversationId: string,
   userContent: string,
@@ -1190,10 +1202,13 @@ export interface GlobalSettingsOut {
   subagentsEnabled: boolean;
   subagentMaxConcurrent: number;
   subagentMaxToolRounds: number;
+  mainModelMaxToolRounds?: number;
   subagentTimeoutSec: number;
   subagentAllowedModels: string[];
   subagentDefaultModel: string | null;
   subagentAllowMcp: boolean;
+  loopDetectionEnabled?: boolean;
+  loopDetectionSensitivity?: "relaxed" | "balanced" | "strict";
 }
 
 export interface WebServerStatus {
@@ -1266,6 +1281,8 @@ export async function updateGlobalSettings(
     subagentAllowedModels: string[];
     subagentDefaultModel: string | null;
     subagentAllowMcp: boolean;
+    loopDetectionEnabled: boolean;
+    loopDetectionSensitivity: "relaxed" | "balanced" | "strict";
     password?: string;
   }>,
 ): Promise<GlobalSettingsOut> {
@@ -1542,9 +1559,10 @@ export interface SubagentStreamEvent {
   conversationId: string;
   event:
     | { kind: "delta"; text: string }
+    | { kind: "transcript_replace"; transcript: string; clearCallIds?: string[] }
     | { kind: "tool_execution"; execution: ToolExecutionEvent }
     | { kind: "tool_progress"; progress: Partial<ToolExecutionEvent> & { callId: string } }
-    | { kind: "status"; status: SubagentStatus };
+    | { kind: "status"; status: SubagentStatus; startedAt?: number };
 }
 
 export interface SubagentFinishedEvent {
@@ -1584,6 +1602,13 @@ export async function stopSubagent(runId: string): Promise<{ ok: boolean; stoppe
     method: "POST",
   });
   return jsonOrThrow<{ ok: boolean; stopped: boolean }>(res);
+}
+
+export async function interruptSubagent(runId: string): Promise<{ ok: boolean; interrupted: boolean }> {
+  const res = await apiFetch(`/api/subagents/${encodeURIComponent(runId)}/interrupt`, {
+    method: "POST",
+  });
+  return jsonOrThrow<{ ok: boolean; interrupted: boolean }>(res);
 }
 
 export async function streamSubagentRun(

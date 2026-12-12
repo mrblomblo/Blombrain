@@ -657,16 +657,16 @@ import { createQuery, useQueryClient } from "@tanstack/svelte-query";
               id="subagent-max-rounds"
               type="number"
               min="5"
-              max="300"
+              max={settingsStore.mainModelMaxToolRounds}
               value={settingsStore.subagentMaxToolRounds}
               onchange={(e) => {
-                const v = Math.max(5, Math.min(300, Math.round(Number((e.currentTarget as HTMLInputElement).value) || 60)));
+                const v = Math.max(5, Math.min(settingsStore.mainModelMaxToolRounds, Math.round(Number((e.currentTarget as HTMLInputElement).value) || 60)));
                 void settingsStore.update({ subagentMaxToolRounds: v });
               }}
               class="h-9 rounded-lg border border-line bg-bg px-2.5 text-xs text-fg focus:border-accent focus:outline-none"
             />
             <span class="text-[10px] text-fg-subtle">
-              Per subagent (5 to 300).
+              Per subagent (5 to {settingsStore.mainModelMaxToolRounds}).
             </span>
           </div>
 
@@ -680,17 +680,18 @@ import { createQuery, useQueryClient } from "@tanstack/svelte-query";
             <input
               id="subagent-timeout-min"
               type="number"
-              min="1"
-              max="60"
-              value={Math.max(1, Math.round(settingsStore.subagentTimeoutSec / 60))}
+              min="0"
+              max="1440"
+              value={Math.max(0, Math.round(settingsStore.subagentTimeoutSec / 60))}
               onchange={(e) => {
-                const mins = Math.max(1, Math.min(60, Math.round(Number((e.currentTarget as HTMLInputElement).value) || 15)));
+                const raw = Number((e.currentTarget as HTMLInputElement).value);
+                const mins = Number.isFinite(raw) ? Math.max(0, Math.min(1440, Math.round(raw))) : 0;
                 void settingsStore.update({ subagentTimeoutSec: mins * 60 });
               }}
               class="h-9 rounded-lg border border-line bg-bg px-2.5 text-xs text-fg focus:border-accent focus:outline-none"
             />
             <span class="text-[10px] text-fg-subtle">
-              Excludes time waiting for user approval.
+              0 = no timeout. Excludes approval wait time.
             </span>
           </div>
         </div>
@@ -809,6 +810,58 @@ import { createQuery, useQueryClient } from "@tanstack/svelte-query";
             label="Allow MCP tools in subagents"
           />
         </div>
+      </div>
+    {/if}
+  </div>
+
+  <!-- Loop Detection Section -->
+  <div
+    class="rounded-lg border border-line bg-bg-elevated p-4 flex flex-col gap-4"
+  >
+    <div class="flex items-center justify-between gap-4 border-b border-line pb-3">
+      <div class="flex items-center gap-2 min-w-0">
+        <RefreshCw size={16} class="text-accent shrink-0" />
+        <div class="min-w-0">
+          <h3 class="text-sm font-semibold text-fg">Loop Detection</h3>
+          <p class="text-xs text-fg-subtle mt-0.5">
+            Automatically catch repetition loops (reasoning, output, tool arguments, and repeated tool cycles), clear the looped pass, and restart cleanly across main chats and subagents.
+          </p>
+        </div>
+      </div>
+      <ToggleSwitch
+        id="loop-detection-enabled-toggle"
+        checked={settingsStore.loopDetectionEnabled}
+        onchange={(checked) =>
+          settingsStore.update({ loopDetectionEnabled: checked })}
+        label="Enable loop detection"
+      />
+    </div>
+
+    {#if settingsStore.loopDetectionEnabled}
+      <div class="flex flex-col gap-1">
+        <label
+          for="loop-detection-sensitivity"
+          class="text-xs font-medium text-fg-muted"
+        >
+          Sensitivity
+        </label>
+        <Dropdown
+          id="loop-detection-sensitivity"
+          value={settingsStore.loopDetectionSensitivity}
+          options={[
+            { value: "relaxed", label: "Relaxed (fewer interruptions, longer loops before tripping)" },
+            { value: "balanced", label: "Balanced (Recommended)" },
+            { value: "strict", label: "Strict (catches repetition faster)" },
+          ]}
+          onchange={(val) =>
+            void settingsStore.update({
+              loopDetectionSensitivity:
+                val === "strict" || val === "relaxed" ? val : "balanced",
+            })}
+        />
+        <p class="text-[11px] text-fg-subtle">
+          Retries up to 3 times per pass (8 per turn) before stopping gracefully.
+        </p>
       </div>
     {/if}
   </div>

@@ -20,6 +20,7 @@
     ShieldOff,
     Plus,
     SlidersHorizontal,
+    SkipForward,
   } from "@lucide/svelte";
   import { fade, fly } from "svelte/transition";
   import { chatStore } from "../stores/chat.svelte";
@@ -150,6 +151,26 @@
   }
 
   let { floating = false }: Props = $props();
+
+  let showStopMenu = $state(false);
+  let stopMenuEl = $state<HTMLDivElement | null>(null);
+
+  $effect(() => {
+    if (!chatStore.isStreaming) {
+      showStopMenu = false;
+    }
+  });
+
+  $effect(() => {
+    if (!showStopMenu) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (stopMenuEl && !stopMenuEl.contains(e.target as Node)) {
+        showStopMenu = false;
+      }
+    };
+    document.addEventListener("click", onDocClick);
+    return () => document.removeEventListener("click", onDocClick);
+  });
 
   const modelsQuery = createQuery(() => ({
     queryKey: ["models"],
@@ -1777,15 +1798,55 @@
                 Save #{editingItem.index + 1}
               </Button>
               {#if chatStore.isStreaming}
-                <Button
-                  variant="danger"
-                  onclick={() => chatStore.stop()}
-                  aria-label="Stop generating"
-                  class="px-3! py-1.5! h-8 text-xs font-semibold"
-                >
-                  <Square size={13} />
-                  Stop
-                </Button>
+                <div class="relative inline-flex shrink-0" bind:this={stopMenuEl}>
+                  <div class="inline-flex h-8 items-stretch rounded-lg overflow-hidden bg-danger text-bg">
+                    <button
+                      type="button"
+                      onclick={() => {
+                        showStopMenu = false;
+                        chatStore.stop();
+                      }}
+                      aria-label="Stop generating"
+                      class="inline-flex items-center gap-1.5 px-3 text-xs font-semibold hover:bg-danger/90 transition-colors cursor-pointer"
+                    >
+                      <Square size={13} />
+                      <span>Stop</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-stop-menu-toggle
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        showStopMenu = !showStopMenu;
+                      }}
+                      aria-label="More stop options"
+                      aria-expanded={showStopMenu}
+                      class="inline-flex items-center justify-center border-l border-bg/20 px-1.5 hover:bg-danger/90 transition-colors cursor-pointer"
+                    >
+                      <ChevronUp size={13} />
+                    </button>
+                  </div>
+                  {#if showStopMenu}
+                    <div
+                      transition:fly={{ y: 4, duration: 120 }}
+                      class="absolute bottom-full right-0 mb-1.5 z-50 min-w-[150px] rounded-lg border border-line bg-bg-elevated p-1 shadow-xl"
+                    >
+                      <button
+                        type="button"
+                        data-interrupt-loop-btn
+                        onclick={() => {
+                          showStopMenu = false;
+                          void chatStore.interruptLoop();
+                        }}
+                        title="Clear the current stuck pass and restart it cleanly"
+                        class="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-fg hover:bg-bg-hover transition-colors cursor-pointer"
+                      >
+                        <SkipForward size={13} class="text-fg-muted shrink-0" />
+                        <span>Break loop</span>
+                      </button>
+                    </div>
+                  {/if}
+                </div>
               {/if}
             {:else if chatStore.isStreaming}
               {#if chatStore.draftText.trim() || chatStore.pendingAttachments.length > 0}
@@ -1802,15 +1863,55 @@
                   Queue
                 </Button>
               {/if}
-              <Button
-                variant="danger"
-                onclick={() => chatStore.stop()}
-                aria-label="Stop generating"
-                class="px-3! py-1.5! h-8 text-xs font-semibold"
-              >
-                <Square size={13} />
-                Stop
-              </Button>
+              <div class="relative inline-flex shrink-0" bind:this={stopMenuEl}>
+                <div class="inline-flex h-8 items-stretch rounded-lg overflow-hidden bg-danger text-bg">
+                  <button
+                    type="button"
+                    onclick={() => {
+                      showStopMenu = false;
+                      chatStore.stop();
+                    }}
+                    aria-label="Stop generating"
+                    class="inline-flex items-center gap-1.5 px-3 text-xs font-semibold hover:bg-danger/90 transition-colors cursor-pointer"
+                  >
+                    <Square size={13} />
+                    <span>Stop</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-stop-menu-toggle
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      showStopMenu = !showStopMenu;
+                    }}
+                    aria-label="More stop options"
+                    aria-expanded={showStopMenu}
+                    class="inline-flex items-center justify-center border-l border-bg/20 px-1.5 hover:bg-danger/90 transition-colors cursor-pointer"
+                  >
+                    <ChevronUp size={13} />
+                  </button>
+                </div>
+                {#if showStopMenu}
+                  <div
+                    transition:fly={{ y: 4, duration: 120 }}
+                    class="absolute bottom-full right-0 mb-1.5 z-50 min-w-[150px] rounded-lg border border-line bg-bg-elevated p-1 shadow-xl"
+                  >
+                    <button
+                      type="button"
+                      data-interrupt-loop-btn
+                      onclick={() => {
+                        showStopMenu = false;
+                        void chatStore.interruptLoop();
+                      }}
+                      title="Clear the current stuck pass and restart it cleanly"
+                      class="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-fg hover:bg-bg-hover transition-colors cursor-pointer"
+                    >
+                      <SkipForward size={13} class="text-fg-muted shrink-0" />
+                      <span>Break loop</span>
+                    </button>
+                  </div>
+                {/if}
+              </div>
             {:else}
               <Button
                 variant="accent"

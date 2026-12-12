@@ -242,6 +242,7 @@ export const spawnSubagentToolDef: BuiltInToolDefinition = {
         content: formatted,
         isError,
         subagentId: result.runId,
+        ...(typeof result.stats?.durationMs === "number" ? { durationMs: result.stats.durationMs } : {}),
       };
     } catch (err) {
       return {

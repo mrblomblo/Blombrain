@@ -1,6 +1,7 @@
 <script lang="ts">
   import { createQuery } from "@tanstack/svelte-query";
   import {
+    AlertTriangle,
     ArrowLeft,
     Bot,
     Check,
@@ -13,7 +14,10 @@
     Loader2,
     Maximize2,
     Minimize2,
+    RotateCcw,
+    Scissors,
     ShieldAlert,
+    SkipForward,
     Square,
     Wrench,
     X,
@@ -51,6 +55,17 @@
   let nowMs = $state(Date.now());
   let showInstructions = $state(false);
   let stoppingIds = $state(new Set<string>());
+  let interruptingIds = $state(new Set<string>());
+  let openStopMenuId = $state<string | null>(null);
+
+  $effect(() => {
+    if (!openStopMenuId) return;
+    const onDocClick = () => {
+      openStopMenuId = null;
+    };
+    document.addEventListener("click", onDocClick);
+    return () => document.removeEventListener("click", onDocClick);
+  });
   let fileOpenError = $state<string | null>(null);
   let showRunStats = $state(false);
   let runStatsCopied = $state(false);
@@ -133,9 +148,26 @@
     return groupMessageSegments(segments, { streaming: isSelectedRunning });
   });
 
+  let soleWorkGroupId = $derived.by(() => {
+    const groups = detailDisplayItems.filter((it) => it.kind === "work_group");
+    return groups.length === 1 ? groups[0].id : null;
+  });
+
+  let selectedRunFallbackDurationMs = $derived.by(() => {
+    if (!selectedRun || selectedRun.status === "queued") return null;
+    if (selectedRun.status === "running") {
+      return Math.max(0, nowMs - selectedRun.startedAt);
+    }
+    return (
+      selectedRun.stats?.durationMs ??
+      (selectedRun.finishedAt ? Math.max(0, selectedRun.finishedAt - selectedRun.startedAt) : null)
+    );
+  });
+
   function formatDuration(run: SubagentRunView): string {
+    if (run.status === "queued") return "";
     const ms =
-      run.status === "running" || run.status === "queued"
+      run.status === "running"
         ? Math.max(0, nowMs - run.startedAt)
         : (run.stats?.durationMs ??
             (run.finishedAt ? Math.max(0, run.finishedAt - run.startedAt) : 0));
@@ -247,6 +279,19 @@
       runStatsCopyTimer = setTimeout(() => {
         runStatsCopied = false;
       }, 1600);
+    }
+  }
+
+  async function handleInterrupt(runId: string) {
+    const next = new Set(interruptingIds);
+    next.add(runId);
+    interruptingIds = next;
+    try {
+      await subagentStore.interruptRun(runId);
+    } finally {
+      const after = new Set(interruptingIds);
+      after.delete(runId);
+      interruptingIds = after;
     }
   }
 
@@ -393,17 +438,60 @@
       data-tauri-drag-region={desktopWindow.isTauri ? "false" : undefined}
     >
       {#if selectedRun && isSelectedRunning}
-        <button
-          type="button"
-          disabled={stoppingIds.has(selectedRun.id)}
-          onclick={() => void handleStop(selectedRun.id)}
-          aria-label="Stop subagent"
-          title="Stop this subagent"
-          class="hidden @[560px]:inline-flex h-8 items-center gap-1 rounded-lg border border-danger/40 bg-danger/10 px-2.5 text-xs font-medium text-danger hover:bg-danger/20 transition-colors cursor-pointer disabled:opacity-50"
-        >
-          <Square size={11} class="fill-current" aria-hidden="true" />
-          <span>Stop</span>
-        </button>
+        <div class="relative hidden @[560px]:inline-flex shrink-0">
+          <div class="inline-flex h-8 items-stretch rounded-lg overflow-hidden border border-danger/40 bg-danger/10 text-danger">
+            <button
+              type="button"
+              disabled={stoppingIds.has(selectedRun.id)}
+              onclick={() => {
+                openStopMenuId = null;
+                void handleStop(selectedRun.id);
+              }}
+              aria-label="Stop subagent"
+              title="Stop this subagent"
+              class="inline-flex items-center gap-1 px-2.5 text-xs font-medium hover:bg-danger/20 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <Square size={11} class="fill-current" aria-hidden="true" />
+              <span>Stop</span>
+            </button>
+            {#if selectedRun.status === "running"}
+              <button
+                type="button"
+                data-subagent-stop-menu-toggle
+                onclick={(e) => {
+                  e.stopPropagation();
+                  openStopMenuId = openStopMenuId === selectedRun.id ? null : selectedRun.id;
+                }}
+                aria-label="More stop options"
+                aria-expanded={openStopMenuId === selectedRun.id}
+                class="inline-flex items-center justify-center border-l border-danger/30 px-1.5 hover:bg-danger/20 transition-colors cursor-pointer"
+              >
+                <ChevronDown size={12} aria-hidden="true" />
+              </button>
+            {/if}
+          </div>
+          {#if openStopMenuId === selectedRun.id && selectedRun.status === "running"}
+            <div
+              transition:fly={{ y: -4, duration: 120 }}
+              class="absolute top-full right-0 mt-1.5 z-50 min-w-[150px] rounded-lg border border-line bg-bg-elevated p-1 shadow-xl"
+            >
+              <button
+                type="button"
+                data-subagent-interrupt
+                disabled={interruptingIds.has(selectedRun.id)}
+                onclick={() => {
+                  openStopMenuId = null;
+                  void handleInterrupt(selectedRun.id);
+                }}
+                title="Clear the current stuck pass and restart it cleanly"
+                class="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-fg hover:bg-bg-hover transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <SkipForward size={12} class="text-fg-muted shrink-0" aria-hidden="true" />
+                <span>Break loop</span>
+              </button>
+            </div>
+          {/if}
+        </div>
       {/if}
 
       {#if !sidePanelStore.forceExpanded}
@@ -460,17 +548,60 @@
       </div>
 
       {#if isSelectedRunning}
-        <button
-          type="button"
-          disabled={stoppingIds.has(selectedRun.id)}
-          onclick={() => void handleStop(selectedRun.id)}
-          aria-label="Stop subagent"
-          title="Stop this subagent"
-          class="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-danger/40 bg-danger/10 px-2 text-xs font-medium text-danger hover:bg-danger/20 transition-colors cursor-pointer disabled:opacity-50"
-        >
-          <Square size={10} class="fill-current" aria-hidden="true" />
-          <span>Stop</span>
-        </button>
+        <div class="relative inline-flex shrink-0">
+          <div class="inline-flex h-7 items-stretch rounded-lg overflow-hidden border border-danger/40 bg-danger/10 text-danger">
+            <button
+              type="button"
+              disabled={stoppingIds.has(selectedRun.id)}
+              onclick={() => {
+                openStopMenuId = null;
+                void handleStop(selectedRun.id);
+              }}
+              aria-label="Stop subagent"
+              title="Stop this subagent"
+              class="inline-flex items-center gap-1 px-2 text-xs font-medium hover:bg-danger/20 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <Square size={10} class="fill-current" aria-hidden="true" />
+              <span>Stop</span>
+            </button>
+            {#if selectedRun.status === "running"}
+              <button
+                type="button"
+                data-subagent-stop-menu-toggle-mobile
+                onclick={(e) => {
+                  e.stopPropagation();
+                  openStopMenuId = openStopMenuId === `${selectedRun.id}-m` ? null : `${selectedRun.id}-m`;
+                }}
+                aria-label="More stop options"
+                aria-expanded={openStopMenuId === `${selectedRun.id}-m`}
+                class="inline-flex items-center justify-center border-l border-danger/30 px-1 hover:bg-danger/20 transition-colors cursor-pointer"
+              >
+                <ChevronDown size={11} aria-hidden="true" />
+              </button>
+            {/if}
+          </div>
+          {#if openStopMenuId === `${selectedRun.id}-m` && selectedRun.status === "running"}
+            <div
+              transition:fly={{ y: -4, duration: 120 }}
+              class="absolute top-full right-0 mt-1.5 z-50 min-w-[150px] rounded-lg border border-line bg-bg-elevated p-1 shadow-xl"
+            >
+              <button
+                type="button"
+                data-subagent-interrupt-mobile
+                disabled={interruptingIds.has(selectedRun.id)}
+                onclick={() => {
+                  openStopMenuId = null;
+                  void handleInterrupt(selectedRun.id);
+                }}
+                title="Clear the current stuck pass and restart it cleanly"
+                class="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-fg hover:bg-bg-hover transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <SkipForward size={12} class="text-fg-muted shrink-0" aria-hidden="true" />
+                <span>Break loop</span>
+              </button>
+            </div>
+          {/if}
+        </div>
       {/if}
     </div>
   {/if}
@@ -551,10 +682,12 @@
                     <span class="truncate max-w-[220px] text-fg-muted" title={run.model} data-subagent-model-name>
                       {displayModelName(run)}
                     </span>
-                    <span class="inline-flex items-center gap-1">
-                      <Clock size={11} aria-hidden="true" />
-                      <span class="tabular-nums">{formatDuration(run)}</span>
-                    </span>
+                    {#if run.status !== "queued"}
+                      <span class="inline-flex items-center gap-1" data-subagent-duration>
+                        <Clock size={11} aria-hidden="true" />
+                        <span class="tabular-nums">{formatDuration(run)}</span>
+                      </span>
+                    {/if}
                     <span class="inline-flex items-center gap-1">
                       <Wrench size={11} aria-hidden="true" />
                       <span>{run.stats?.toolCallCount ?? 0} tool{(run.stats?.toolCallCount ?? 0) === 1 ? "" : "s"}</span>
@@ -583,16 +716,31 @@
                 </button>
 
                 {#if isLive}
-                  <button
-                    type="button"
-                    disabled={stoppingIds.has(run.id)}
-                    onclick={() => void handleStop(run.id)}
-                    aria-label="Stop subagent {run.title}"
-                    title="Stop subagent"
-                    class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-danger/30 bg-danger/10 text-danger hover:bg-danger/20 transition-colors cursor-pointer disabled:opacity-50"
-                  >
-                    <Square size={11} class="fill-current" aria-hidden="true" />
-                  </button>
+                  <div class="flex items-center gap-1 shrink-0">
+                    {#if run.status === "running"}
+                      <button
+                        type="button"
+                        data-subagent-card-interrupt
+                        disabled={interruptingIds.has(run.id)}
+                        onclick={() => void handleInterrupt(run.id)}
+                        aria-label="Break loop on subagent {run.title}"
+                        title="Break loop: clear the current stuck pass and restart it cleanly"
+                        class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-line bg-bg-inset text-fg-muted hover:text-fg hover:bg-bg-hover transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <SkipForward size={12} aria-hidden="true" />
+                      </button>
+                    {/if}
+                    <button
+                      type="button"
+                      disabled={stoppingIds.has(run.id)}
+                      onclick={() => void handleStop(run.id)}
+                      aria-label="Stop subagent {run.title}"
+                      title="Stop subagent"
+                      class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-danger/30 bg-danger/10 text-danger hover:bg-danger/20 transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <Square size={11} class="fill-current" aria-hidden="true" />
+                    </button>
+                  </div>
                 {/if}
               </div>
             </li>
@@ -629,7 +777,9 @@
           <span class="text-[11px] text-fg-muted truncate max-w-[240px]" title={selectedRun.model} data-subagent-detail-model>
             {displayModelName(selectedRun)}
           </span>
-          <span class="text-fg-subtle tabular-nums">{formatDuration(selectedRun)}</span>
+          {#if selectedRun.status !== "queued"}
+            <span class="text-fg-subtle tabular-nums" data-subagent-detail-duration>{formatDuration(selectedRun)}</span>
+          {/if}
           <span class="text-fg-subtle">
             {selectedRun.stats?.toolCallCount ?? 0} tool call{(selectedRun.stats?.toolCallCount ?? 0) === 1 ? "" : "s"}
           </span>
@@ -787,8 +937,8 @@
                   <WorkActivityGroup
                     items={item.items}
                     streaming={isSelectedRunning}
-                    fallbackDurationMs={selectedRun.stats?.durationMs ?? null}
-                    isPrimaryGroup={false}
+                    fallbackDurationMs={selectedRunFallbackDurationMs}
+                    isPrimaryGroup={item.id === soleWorkGroupId}
                     isTrailing={itemIdx === detailDisplayItems.length - 1}
                   />
                 {:else if item.segment.type === "think"}
@@ -800,6 +950,22 @@
                   />
                 {:else if item.segment.type === "tool" && item.segment.execution}
                   <ToolTranscriptBlock execution={item.segment.execution} />
+                {:else if item.segment.type === "notice" && item.segment.content}
+                  <div
+                    data-context-notice={item.segment.noticeKind || "trimmed"}
+                    class="my-1 flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs select-none {item.segment.noticeKind === 'tools_pruned' || item.segment.noticeKind === 'loop_stopped'
+                      ? 'border-warning/35 bg-warning/10 text-warning'
+                      : 'border-line/70 bg-bg-inset/70 text-fg-muted'}"
+                  >
+                    {#if item.segment.noticeKind === "tools_pruned" || item.segment.noticeKind === "loop_stopped"}
+                      <AlertTriangle size={12} class="shrink-0" />
+                    {:else if item.segment.noticeKind === "loop_recovered"}
+                      <RotateCcw size={12} class="shrink-0" />
+                    {:else}
+                      <Scissors size={12} class="shrink-0" />
+                    {/if}
+                    <span>{item.segment.content}</span>
+                  </div>
                 {:else if item.segment.type === "text" && item.segment.content}
                   <Markdown content={item.segment.content} streaming={isSelectedRunning} />
                 {/if}

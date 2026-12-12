@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import type { ApiAdapter } from "../../adapters/types.js";
 import type {
+  LoopDetectionSensitivity,
   SubagentFileChange,
   SubagentRunStats,
   SubagentStatus,
@@ -20,12 +21,28 @@ import {
   extractTextToolCalls,
   runGenerationPass,
 } from "./generationPass.js";
+import {
+  applyLoopRecoveryToBuildParams,
+  appendTransientNote,
+  buildWrapUpNote,
+  hasCompactedToolOutputs,
+  MAX_LOOP_RECOVERIES_PER_TURN,
+  MAX_LOOP_RETRIES_PER_PASS,
+  SKIPPED_TOOL_CALL_MESSAGE,
+  StreamLoopDetector,
+  ToolLedger,
+  ToolLoopTracker,
+  type RunInterruptHandle,
+  type StreamLoopDetection,
+  type WrapUpCause,
+} from "./loopDetector.js";
 
 export type SubagentLoopEvent =
   | { kind: "delta"; text: string }
+  | { kind: "transcript_replace"; transcript: string; clearCallIds?: string[] }
   | { kind: "tool_execution"; execution: Record<string, any> }
   | { kind: "tool_progress"; progress: Record<string, any> }
-  | { kind: "status"; status: SubagentStatus }
+  | { kind: "status"; status: SubagentStatus; startedAt?: number }
   | { kind: "passthrough"; eventType: string; payload: Record<string, any> };
 
 export interface RunAgentLoopOptions {
@@ -49,7 +66,14 @@ export interface RunAgentLoopOptions {
   completionReserve?: number;
   overflowBehavior?: string;
   maxToolRounds: number;
+  /** Wall-clock timeout in ms; <= 0 disables the timeout completely. */
   timeoutMs: number;
+  loopDetection?: {
+    enabled: boolean;
+    sensitivity: LoopDetectionSensitivity;
+  };
+  /** Manual "break the loop" handle; requesting it aborts the current pass and forces a final report. */
+  interrupt?: RunInterruptHandle;
   abortController: AbortController;
   getAbortReason?: () => "stopped_by_user" | "timeout" | "cancelled" | null;
   onTimeout?: () => void;
@@ -98,6 +122,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
 function stripThinkingBlocks(text: string): string {
   if (!text) return "";
   return text
+    .replace(/<context_notice>[\s\S]*?<\/context_notice>/gi, "")
     .replace(/<(?:think|thought|reason|reasoning)>[\s\S]*?<\/(?:think|thought|reason|reasoning)>/gi, "")
     .replace(/<(?:think|thought|reason|reasoning)>[\s\S]*$/gi, "")
     .trim();
@@ -170,6 +195,8 @@ export async function runAgentLoop(opts: RunAgentLoopOptions): Promise<RunAgentL
     overflowBehavior = "truncate_middle",
     maxToolRounds,
     timeoutMs,
+    loopDetection,
+    interrupt,
     abortController,
     getAbortReason,
     onTimeout,
@@ -179,6 +206,7 @@ export async function runAgentLoop(opts: RunAgentLoopOptions): Promise<RunAgentL
   } = opts;
 
   let toolDefinitions = [...opts.toolDefinitions];
+  let effectiveContextLimit = contextLimit;
   let currentMessages = [...initialMessages];
   let transcriptContent = "";
   let lastNonEmptyReport = "";
@@ -203,8 +231,9 @@ export async function runAgentLoop(opts: RunAgentLoopOptions): Promise<RunAgentL
   // Isolated per-subagent "approve all writes" state
   let subagentTurnWriteApproved = false;
 
-  // Pauseable wall-clock timeout that excludes user approval wait time
-  let remainingTimeoutMs = Math.max(1000, timeoutMs);
+  // Pauseable wall-clock timeout that excludes user approval wait time (disabled when timeoutMs <= 0)
+  const timeoutEnabled = typeof timeoutMs === "number" && timeoutMs > 0;
+  let remainingTimeoutMs = timeoutEnabled ? Math.max(1000, timeoutMs) : 0;
   let timerStartedAt: number | null = null;
   let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
   const activeApprovalStarts = new Map<string, number>();
@@ -224,7 +253,7 @@ export async function runAgentLoop(opts: RunAgentLoopOptions): Promise<RunAgentL
   };
 
   const startTimeoutTimer = () => {
-    if (timeoutHandle || abortController.signal.aborted || activeApprovalStarts.size > 0) return;
+    if (!timeoutEnabled || timeoutHandle || abortController.signal.aborted || activeApprovalStarts.size > 0) return;
     if (remainingTimeoutMs <= 0) {
       timedOut = true;
       onTimeout?.();
@@ -332,17 +361,38 @@ export async function runAgentLoop(opts: RunAgentLoopOptions): Promise<RunAgentL
   };
 
   let hitRoundLimit = false;
+  const loopEnabled = loopDetection?.enabled ?? true;
+  const loopSensitivity = loopDetection?.sensitivity ?? "balanced";
+  const toolLoopTracker = new ToolLoopTracker(loopSensitivity);
+  const toolLedger = new ToolLedger();
+  let passLoopRetries = 0;
+  let totalLoopRecoveries = 0;
+  let pendingLoopRecovery: { detection: StreamLoopDetection; attempt: number } | null = null;
+  let disableSamplingNudgeForPass = false;
+  /** When set, the next pass runs with tools disabled and must produce the final report. */
+  let wrapUp: { cause: WrapUpCause; detail?: string } | null = null;
+  /** Soft "you have used a lot of rounds" reminders at every multiple of this many rounds. */
+  const BUDGET_NUDGE_EVERY_ROUNDS = 40;
+  let nextBudgetNudgeRound = BUDGET_NUDGE_EVERY_ROUNDS;
+
+  const appendSubagentNotice = (kind: "loop_recovered" | "loop_stopped", message: string) => {
+    const noticeTag = `<context_notice>${JSON.stringify({ kind, message })}</context_notice>\n\n`;
+    transcriptContent += noticeTag;
+    return noticeTag;
+  };
 
   try {
     while (!abortController.signal.aborted) {
       // Compact stale tool outputs when nearing context budget
-      if (contextLimit && contextLimit > 0 && overflowBehavior !== "stop") {
-        const safetyReserve = Math.max(256, Math.ceil(contextLimit * 0.1));
-        const promptBudget = Math.max(256, contextLimit - completionReserve - safetyReserve);
+      if (effectiveContextLimit && effectiveContextLimit > 0 && overflowBehavior !== "stop") {
+        const safetyReserve = Math.max(256, Math.ceil(effectiveContextLimit * 0.1));
+        const promptBudget = Math.max(256, effectiveContextLimit - completionReserve - safetyReserve);
         const estTokens =
           estimateMessagesTokens(currentMessages) + estimateToolDefinitionsTokens(toolDefinitions);
         if (estTokens >= Math.floor(promptBudget * 0.75)) {
-          const stale = compactStaleToolOutputs(currentMessages);
+          // Keep more recent rounds verbatim than the main chat: subagents have no LLM summary
+          // checkpoint, so aggressive stubbing makes them forget what they just read and re-search.
+          const stale = compactStaleToolOutputs(currentMessages, { keepRecentToolRounds: 6 });
           if (stale.compactedCount > 0) {
             currentMessages = stale.messages;
           }
@@ -352,7 +402,7 @@ export async function runAgentLoop(opts: RunAgentLoopOptions): Promise<RunAgentL
       const trimResult = applyContextOverflowPolicy({
         messages: currentMessages,
         toolDefinitions,
-        contextLimit,
+        contextLimit: effectiveContextLimit,
         completionReserve,
         behavior: overflowBehavior as any,
         allowHardTruncate: overflowBehavior !== "stop",
@@ -368,23 +418,60 @@ export async function runAgentLoop(opts: RunAgentLoopOptions): Promise<RunAgentL
         toolDefinitions = trimResult.toolDefinitions;
       }
 
-      const passParams = {
+      // Transient (never persisted) guidance appended to the last tool/user message of this pass only.
+      const transientNotes: string[] = [];
+      if (toolLedger.size > 0 && hasCompactedToolOutputs(currentMessages)) {
+        transientNotes.push(toolLedger.render());
+      }
+      if (!wrapUp && toolRound >= nextBudgetNudgeRound) {
+        nextBudgetNudgeRound = (Math.floor(toolRound / BUDGET_NUDGE_EVERY_ROUNDS) + 1) * BUDGET_NUDGE_EVERY_ROUNDS;
+        transientNotes.push(
+          `[Budget reminder: you have used ${toolRound} tool rounds on this task. Unless you are making clear, concrete progress, stop exploring now and write your final report from what you already know.]`
+        );
+      }
+      if (wrapUp) {
+        transientNotes.push(buildWrapUpNote(wrapUp.cause, wrapUp.detail));
+      }
+      const passMessages =
+        transientNotes.length > 0 ? appendTransientNote(currentMessages, transientNotes.join("\n\n")) : currentMessages;
+
+      const passToolDefinitions = wrapUp ? [] : toolDefinitions;
+      const basePassParams = {
         ...buildParams,
-        messages: currentMessages,
+        messages: passMessages,
         extraParams: {
           ...(buildParams.extraParams ?? {}),
-          ...(toolDefinitions.length > 0 ? { tools: toolDefinitions } : {}),
+          ...(passToolDefinitions.length > 0 ? { tools: passToolDefinitions } : {}),
+        },
+        onConfigFix: (fixes: Record<string, any>) => {
+          if (typeof fixes.ctx_length === "number" && fixes.ctx_length > 0) {
+            effectiveContextLimit = fixes.ctx_length;
+          }
+          buildParams.onConfigFix?.(fixes);
         },
       };
+      const passParams = pendingLoopRecovery
+        ? applyLoopRecoveryToBuildParams({
+            buildParams: basePassParams,
+            adapterId: adapter.id,
+            detection: pendingLoopRecovery.detection,
+            attempt: pendingLoopRecovery.attempt,
+            maxAttempts: MAX_LOOP_RETRIES_PER_PASS,
+            disableSamplingNudge: disableSamplingNudgeForPass,
+          })
+        : basePassParams;
 
       const nextRoundNum = toolRound + 1;
       liveOobThinkOpen = false;
+      const streamLoopDetector = loopEnabled ? new StreamLoopDetector(loopSensitivity) : undefined;
 
       const passStart = Date.now();
       const pass = await runGenerationPass({
         adapter,
         buildParams: passParams,
         abortController,
+        loopDetector: streamLoopDetector,
+        interruptSignal: interrupt?.signal,
         allocateCallId: (_rawId, idx) => `${callPrefix}r${nextRoundNum}_${idx}`,
         onChunk: (sseChunk) => {
           try {
@@ -408,6 +495,121 @@ export async function runAgentLoop(opts: RunAgentLoopOptions): Promise<RunAgentL
           } catch { }
         },
       });
+
+      // Manual "break the loop": act just like automatic loop detection — discard ONLY the
+      // interrupted pass, clear UI, and retry the pass with tools still enabled and a recovery nudge.
+      if (pass.interrupted && !abortController.signal.aborted) {
+        if (deltaFlushTimer) {
+          clearTimeout(deltaFlushTimer);
+          deltaFlushTimer = null;
+        }
+        pendingDelta = "";
+        liveOobThinkOpen = false;
+        passCount++;
+        if (pass.usageStats) {
+          if (typeof pass.usageStats.promptTokens === "number") {
+            totalPromptTokens += pass.usageStats.promptTokens;
+            lastPassPromptTokens = pass.usageStats.promptTokens;
+          }
+          if (typeof pass.usageStats.completionTokens === "number") {
+            totalCompletionTokens += pass.usageStats.completionTokens;
+          }
+        }
+        totalGenerationMs += pass.generationMs ?? Math.max(0, Date.now() - passStart);
+        interrupt?.consume();
+        passLoopRetries++;
+        totalLoopRecoveries++;
+        const manualDetection: StreamLoopDetection = {
+          channel: "content",
+          reason: "exact_repeat",
+          summary: "manual loop break requested",
+          sample: "",
+          repeatCount: 1,
+          unitLength: 0,
+        };
+        console.warn(`[subagent:${runId}] Manual loop break requested; clearing pass and restarting (${passLoopRetries}/${MAX_LOOP_RETRIES_PER_PASS}).`);
+        appendSubagentNotice(
+          "loop_recovered",
+          `Loop break requested: cleared pass and restarted (attempt ${passLoopRetries}/${MAX_LOOP_RETRIES_PER_PASS}).`
+        );
+        onEvent?.({ kind: "transcript_replace", transcript: transcriptContent });
+        pendingLoopRecovery = { detection: manualDetection, attempt: passLoopRetries };
+        continue;
+      }
+
+      // Handle mid-pass streaming repetition loop: discard ONLY this looped pass, clear UI, and retry.
+      if (pass.loopDetected && !abortController.signal.aborted) {
+        if (deltaFlushTimer) {
+          clearTimeout(deltaFlushTimer);
+          deltaFlushTimer = null;
+        }
+        pendingDelta = "";
+        liveOobThinkOpen = false;
+        passCount++;
+        if (pass.usageStats) {
+          if (typeof pass.usageStats.promptTokens === "number") {
+            totalPromptTokens += pass.usageStats.promptTokens;
+            lastPassPromptTokens = pass.usageStats.promptTokens;
+          }
+          if (typeof pass.usageStats.completionTokens === "number") {
+            totalCompletionTokens += pass.usageStats.completionTokens;
+          }
+        }
+        totalGenerationMs += pass.generationMs ?? Math.max(0, Date.now() - passStart);
+        passLoopRetries++;
+        totalLoopRecoveries++;
+
+        if (
+          passLoopRetries <= MAX_LOOP_RETRIES_PER_PASS &&
+          totalLoopRecoveries <= MAX_LOOP_RECOVERIES_PER_TURN
+        ) {
+          console.warn(
+            `[subagent:${runId}] Stream loop detected (${pass.loopDetected.summary}); clearing pass and restarting (${passLoopRetries}/${MAX_LOOP_RETRIES_PER_PASS}).`
+          );
+          appendSubagentNotice(
+            "loop_recovered",
+            `Loop detected (${pass.loopDetected.summary}): cleared and restarted (attempt ${passLoopRetries}/${MAX_LOOP_RETRIES_PER_PASS}).`
+          );
+          onEvent?.({ kind: "transcript_replace", transcript: transcriptContent });
+          pendingLoopRecovery = { detection: pass.loopDetected, attempt: passLoopRetries };
+          continue;
+        } else {
+          console.warn(
+            `[subagent:${runId}] Stream loop persisted after retries (${pass.loopDetected.summary}); stopping gracefully.`
+          );
+          appendSubagentNotice(
+            "loop_stopped",
+            `Stopped after repeated loops (${pass.loopDetected.summary}).`
+          );
+          onEvent?.({ kind: "transcript_replace", transcript: transcriptContent });
+          break;
+        }
+      }
+
+      // If a loop-retry pass was rejected with HTTP 400 (e.g. provider rejected penalty params),
+      // immediately retry once without sampling nudges.
+      if (
+        pendingLoopRecovery &&
+        !disableSamplingNudgeForPass &&
+        pass.streamError &&
+        pass.httpStatus === 400 &&
+        !pass.content &&
+        pass.toolCalls.length === 0 &&
+        !abortController.signal.aborted
+      ) {
+        if (deltaFlushTimer) {
+          clearTimeout(deltaFlushTimer);
+          deltaFlushTimer = null;
+        }
+        pendingDelta = "";
+        liveOobThinkOpen = false;
+        disableSamplingNudgeForPass = true;
+        continue;
+      }
+
+      passLoopRetries = 0;
+      pendingLoopRecovery = null;
+      disableSamplingNudgeForPass = false;
 
       if (liveOobThinkOpen) {
         liveOobThinkOpen = false;
@@ -469,6 +671,11 @@ export async function runAgentLoop(opts: RunAgentLoopOptions): Promise<RunAgentL
         lastNonEmptyReport = strippedPass;
       }
 
+      // Wrap-up pass: tools are disabled, so ignore any tool call the model still tries to emit.
+      if (wrapUp) {
+        pass.toolCalls = [];
+      }
+
       if (pass.toolCalls.length === 0) {
         if (
           !pass.streamError &&
@@ -491,6 +698,11 @@ export async function runAgentLoop(opts: RunAgentLoopOptions): Promise<RunAgentL
 
       if (toolRound >= maxToolRounds) {
         hitRoundLimit = true;
+        if (!wrapUp && !abortController.signal.aborted) {
+          // Out of budget: force a tools-disabled pass so the run still returns a useful report.
+          wrapUp = { cause: "round_budget" };
+          continue;
+        }
         break;
       }
 
@@ -512,9 +724,14 @@ export async function runAgentLoop(opts: RunAgentLoopOptions): Promise<RunAgentL
       });
 
       const roundMediaAttachments: ToolMediaAttachment[] = [];
+      let haltedByToolLoop = false;
+      let haltDetail = "";
+      const answeredCallIds = new Set<string>();
 
       for (const tc of resolvedRoundToolCalls) {
         if (abortController.signal.aborted) break;
+        // Manual "break loop": stop executing the rest of this round; the next pass handles the interrupt.
+        if (interrupt?.requested) break;
 
         const toolExecStartedAt = Date.now();
         const callId = tc.callId;
@@ -533,6 +750,7 @@ export async function runAgentLoop(opts: RunAgentLoopOptions): Promise<RunAgentL
           (isBuiltIn || lastRoundToolCallKeys.has(toolCallKey));
 
         let result: BuiltInToolResult;
+        let blockedByToolLoop = false;
 
         if (abortController.signal.aborted) {
           result = { content: "Cancelled.", isError: true };
@@ -544,6 +762,40 @@ export async function runAgentLoop(opts: RunAgentLoopOptions): Promise<RunAgentL
             content: `[Notice: Tool '${tc.name}' with identical arguments was already executed. Result was: ${prevResult}. Use the existing result.]`,
             isError: false,
           };
+        } else if (loopEnabled) {
+          const loopCheck = toolLoopTracker.checkBeforeExecute(tc.name, tc.arguments);
+          if (loopCheck.detected) {
+            blockedByToolLoop = true;
+            result = {
+              content: loopCheck.feedbackMessage || "[Loop Detected] Tool call blocked to break repetition cycle.",
+              isError: true,
+            };
+            if (loopCheck.action === "halt") {
+              haltedByToolLoop = true;
+              haltDetail = loopCheck.summary ?? "";
+              const notice = appendSubagentNotice(
+                "loop_stopped",
+                `Tool use stopped after persistent tool loop (${loopCheck.summary}); asking for a final report.`
+              );
+              pushLiveDelta(notice);
+              flushPendingDelta();
+            } else {
+              const notice = appendSubagentNotice(
+                "loop_recovered",
+                `Tool loop detected (${loopCheck.summary}): blocked call and prompted a different approach.`
+              );
+              pushLiveDelta(notice);
+              flushPendingDelta();
+            }
+          } else {
+            result = undefined as any;
+          }
+        } else {
+          result = undefined as any;
+        }
+
+        if (result !== undefined) {
+          // Already resolved (aborted, parseError, duplicate, or loop-blocked)
         } else if (isBuiltIn) {
           totalToolCalls++;
           const approvalMode = effectiveCtxBase.workspaceApprovalMode ?? "auto";
@@ -674,6 +926,13 @@ export async function runAgentLoop(opts: RunAgentLoopOptions): Promise<RunAgentL
           recordFileChange(filesChangedMap, tc.name, tc.arguments, result);
         }
 
+        if (loopEnabled && !isCancelled && !isDuplicateCall && !blockedByToolLoop) {
+          toolLoopTracker.recordResult(tc.name, tc.arguments, Boolean(result.isError), result.content);
+        }
+        if (!isCancelled && !isDuplicateCall && !blockedByToolLoop) {
+          toolLedger.add(toolRound, tc.name, tc.arguments, Boolean(result.isError), result.content);
+        }
+
         currentRoundToolCallKeys.add(toolCallKey);
 
         if (!isDuplicateCall) {
@@ -705,6 +964,50 @@ export async function runAgentLoop(opts: RunAgentLoopOptions): Promise<RunAgentL
           tool_call_id: callId,
           name: tc.name,
         });
+        answeredCallIds.add(callId);
+
+        if (haltedByToolLoop) break;
+      }
+
+      // Every assistant tool_call needs a tool reply or strict chat templates reject the next pass.
+      for (const tc of resolvedRoundToolCalls) {
+        if (answeredCallIds.has(tc.callId) || abortController.signal.aborted) continue;
+        currentMessages.push({
+          role: "tool",
+          content: SKIPPED_TOOL_CALL_MESSAGE,
+          tool_call_id: tc.callId,
+          name: tc.name,
+        });
+        answeredCallIds.add(tc.callId);
+      }
+
+      if (interrupt?.requested && !abortController.signal.aborted) {
+        interrupt.consume();
+        passLoopRetries++;
+        totalLoopRecoveries++;
+        appendSubagentNotice(
+          "loop_recovered",
+          `Loop break requested: cleared round and restarted (attempt ${passLoopRetries}/${MAX_LOOP_RETRIES_PER_PASS}).`
+        );
+        onEvent?.({ kind: "transcript_replace", transcript: transcriptContent });
+        pendingLoopRecovery = {
+          detection: {
+            channel: "content",
+            reason: "exact_repeat",
+            summary: "manual loop break requested",
+            sample: "",
+            repeatCount: 1,
+            unitLength: 0,
+          },
+          attempt: passLoopRetries,
+        };
+        continue;
+      }
+
+      if (haltedByToolLoop && !abortController.signal.aborted) {
+        // Instead of dying with no report, force one tools-disabled pass that summarizes progress.
+        wrapUp = { cause: "tool_loop", detail: haltDetail };
+        continue;
       }
 
       if (roundMediaAttachments.length > 0 && !abortController.signal.aborted) {

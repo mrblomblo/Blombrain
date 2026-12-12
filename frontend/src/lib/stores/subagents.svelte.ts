@@ -1,5 +1,6 @@
 import {
   fetchSubagentDetail,
+  interruptSubagent,
   stopSubagent,
   streamSubagentRun,
   type SubagentFinishedEvent,
@@ -224,8 +225,11 @@ class SubagentStore {
     const inner = evt.event;
     if (inner.kind === "status") {
       run.status = inner.status;
-      if (inner.status === "running" && run.lastActivity === "Queued...") {
-        run.lastActivity = "Thinking...";
+      if (inner.status === "running") {
+        run.startedAt = typeof inner.startedAt === "number" ? inner.startedAt : Date.now();
+        if (run.lastActivity === "Queued...") {
+          run.lastActivity = "Thinking...";
+        }
       }
       return;
     }
@@ -237,6 +241,18 @@ class SubagentStore {
       if (preview) {
         run.lastActivity = preview;
       }
+      return;
+    }
+
+    if (inner.kind === "transcript_replace") {
+      run.transcriptLoaded = true;
+      run.transcript = inner.transcript;
+      if (Array.isArray(inner.clearCallIds) && inner.clearCallIds.length > 0) {
+        const dropSet = new Set(inner.clearCallIds);
+        run.activeToolExecutions = run.activeToolExecutions.filter((t) => !dropSet.has(t.callId));
+      }
+      const preview = extractLiveThinkingPreview(run.transcript, 140);
+      run.lastActivity = preview || "Restarting pass...";
       return;
     }
 
@@ -494,6 +510,14 @@ class SubagentStore {
           }
         },
       });
+    }
+  }
+
+  async interruptRun(runId: string) {
+    try {
+      await interruptSubagent(runId);
+    } catch (err) {
+      console.error("[subagentStore] Failed to interrupt subagent:", err);
     }
   }
 

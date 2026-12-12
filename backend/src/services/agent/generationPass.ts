@@ -1,5 +1,6 @@
 import { Readable } from "node:stream";
 import type { ApiAdapter } from "../../adapters/types.js";
+import type { StreamLoopDetection, StreamLoopDetector } from "./loopDetector.js";
 
 export const THINK_TAGS = ["think", "thought", "reason", "reasoning"];
 
@@ -232,6 +233,9 @@ export interface GenerationPassResult {
   httpStatus?: number;
   doneReason?: string;
   reasoningMode: "oob" | "inband" | null;
+  loopDetected?: StreamLoopDetection;
+  /** True when the pass was cut short by a manual "break the loop" request. */
+  interrupted?: boolean;
 }
 
 export interface RunGenerationPassOptions {
@@ -241,6 +245,9 @@ export interface RunGenerationPassOptions {
   onChunk: (sseChunk: string) => void;
   stripPrefix?: string;
   allocateCallId?: (rawId: string | undefined, idx: number) => string;
+  loopDetector?: StreamLoopDetector;
+  /** Aborting this signal ends only the current pass and flags `interrupted` on the result. */
+  interruptSignal?: AbortSignal;
   onToolCallStreaming?: (info: {
     callId: string;
     name: string;
@@ -263,6 +270,8 @@ export async function runGenerationPass(opts: RunGenerationPassOptions): Promise
     onChunk,
     stripPrefix,
     allocateCallId,
+    loopDetector,
+    interruptSignal,
     onToolCallStreaming,
     onToolCallReady,
   } = opts;
@@ -277,15 +286,48 @@ export async function runGenerationPass(opts: RunGenerationPassOptions): Promise
     return { content: "", reasoning: "", toolCalls: [], streamError: `Adapter failed: ${err instanceof Error ? err.message : err}`, reasoningMode: null };
   }
 
+  // Per-pass child AbortController so a loop abort terminates only this HTTP stream
+  // without aborting the parent turn or subagent AbortController.
+  const passAbortController = new AbortController();
+  let interrupted = false;
+  const forwardParentAbort = () => {
+    if (!passAbortController.signal.aborted) passAbortController.abort();
+  };
+  // Manual "break the loop" request: aborts only this pass, never the parent turn/subagent.
+  const onInterrupt = () => {
+    interrupted = true;
+    if (!passAbortController.signal.aborted) passAbortController.abort();
+  };
+  const detachSignals = () => {
+    abortController.signal.removeEventListener("abort", forwardParentAbort);
+    interruptSignal?.removeEventListener("abort", onInterrupt);
+  };
+  if (abortController.signal.aborted) {
+    passAbortController.abort();
+  } else {
+    abortController.signal.addEventListener("abort", forwardParentAbort, { once: true });
+  }
+  if (interruptSignal) {
+    if (interruptSignal.aborted) {
+      onInterrupt();
+    } else {
+      interruptSignal.addEventListener("abort", onInterrupt, { once: true });
+    }
+  }
+
   let upstream: Response;
   try {
-    upstream = await fetch(reqConfig.url, { ...reqConfig.init, signal: abortController.signal });
+    upstream = await fetch(reqConfig.url, { ...reqConfig.init, signal: passAbortController.signal });
   } catch (err) {
-    if ((err as any)?.name === "AbortError") return { content: "", reasoning: "", toolCalls: [], reasoningMode: null };
+    detachSignals();
+    if ((err as any)?.name === "AbortError") {
+      return { content: "", reasoning: "", toolCalls: [], reasoningMode: null, ...(interrupted ? { interrupted: true } : {}) };
+    }
     return { content: "", reasoning: "", toolCalls: [], streamError: `Couldn't reach backend: ${err instanceof Error ? err.message : err}`, reasoningMode: null };
   }
 
   if (!upstream.ok || !upstream.body) {
+    detachSignals();
     const text = await upstream.text().catch(() => "");
     return { content: "", reasoning: "", toolCalls: [], streamError: text || upstream.statusText, httpStatus: upstream.status, reasoningMode: null };
   }
@@ -303,6 +345,7 @@ export async function runGenerationPass(opts: RunGenerationPassOptions): Promise
   let doneReason: string | undefined;
   let usageStats: any;
   let streamedChars = 0;
+  let loopDetected: StreamLoopDetection | undefined;
   let prefixBuffer = stripPrefix ? "" : undefined;
   const prefixToStrip = stripPrefix || "";
 
@@ -352,40 +395,73 @@ export async function runGenerationPass(opts: RunGenerationPassOptions): Promise
     });
   };
 
-  await new Promise<void>((resolve) => {
-    nodeStream.on("data", (chunk: Buffer) => {
-      const events = parser(chunk);
-      for (const ev of events) {
-        if (ev.error) streamError = ev.error;
-
-        if (ev.reasoning || ev.delta || (ev.toolCalls && ev.toolCalls.length > 0)) {
-          const nowTok = Date.now();
-          if (firstTokenAt === null) firstTokenAt = nowTok;
-          lastTokenAt = nowTok;
+  try {
+    await new Promise<void>((resolve) => {
+      const triggerLoopAbort = (hit: StreamLoopDetection) => {
+        if (loopDetected) return;
+        loopDetected = hit;
+        doneReason = "loop_detected";
+        if (!passAbortController.signal.aborted) {
+          passAbortController.abort();
         }
+        done();
+        setImmediate(() => {
+          if (!nodeStream.destroyed) nodeStream.destroy();
+        });
+      };
 
-        if (ev.reasoning) {
-          if (!reasoningMode) {
-            reasoningMode = "oob";
-            content += "<think>\n";
-          }
-          reasoning += ev.reasoning;
-          content += ev.reasoning;
-        }
+      nodeStream.on("data", (chunk: Buffer) => {
+        if (loopDetected) return;
+        const events = parser(chunk);
+        for (const ev of events) {
+          if (loopDetected) return;
+          if (ev.error) streamError = ev.error;
 
-        if (ev.delta) {
-          if (reasoningMode === "oob") {
-            reasoningMode = null;
-            content += "\n</think>\n";
+          if (ev.reasoning || ev.delta || (ev.toolCalls && ev.toolCalls.length > 0)) {
+            const nowTok = Date.now();
+            if (firstTokenAt === null) firstTokenAt = nowTok;
+            lastTokenAt = nowTok;
           }
-          if (ev.delta.includes("<think>")) {
-            reasoningMode = "inband";
+
+          if (ev.reasoning) {
+            if (!reasoningMode) {
+              reasoningMode = "oob";
+              content += "<think>\n";
+            }
+            reasoning += ev.reasoning;
+            content += ev.reasoning;
+            if (loopDetector) {
+              const hit = loopDetector.ingest("reasoning", ev.reasoning);
+              if (hit) {
+                triggerLoopAbort(hit);
+                return;
+              }
+            }
           }
-          if (reasoningMode === "inband" && ev.delta.includes("</think>")) {
-            reasoningMode = null;
-          }
-          content += ev.delta;
-          streamedChars += ev.delta.length;
+
+          if (ev.delta) {
+            if (reasoningMode === "oob") {
+              reasoningMode = null;
+              content += "\n</think>\n";
+            }
+            const wasInband = reasoningMode === "inband";
+            if (ev.delta.includes("<think>")) {
+              reasoningMode = "inband";
+            }
+            if (reasoningMode === "inband" && ev.delta.includes("</think>")) {
+              reasoningMode = null;
+            }
+            content += ev.delta;
+            streamedChars += ev.delta.length;
+
+            if (loopDetector) {
+              const deltaChannel = wasInband || reasoningMode === "inband" ? "reasoning" : "content";
+              const hit = loopDetector.ingest(deltaChannel, ev.delta);
+              if (hit) {
+                triggerLoopAbort(hit);
+                return;
+              }
+            }
 
           let deltaToSend = ev.delta;
 
@@ -473,7 +549,9 @@ export async function runGenerationPass(opts: RunGenerationPassOptions): Promise
               if (tc.function?.arguments !== undefined) {
                 if (typeof tc.function.arguments === "string") {
                   const incoming = tc.function.arguments;
+                  let loopChunk = incoming;
                   if (existing.argsText && incoming.length >= existing.argsText.length && incoming.startsWith(existing.argsText)) {
+                    loopChunk = incoming.slice(existing.argsText.length);
                     existing.argsText = incoming;
                   } else if (
                     existing.argsText &&
@@ -485,6 +563,13 @@ export async function runGenerationPass(opts: RunGenerationPassOptions): Promise
                   } else {
                     existing.argsText += incoming;
                   }
+                  if (loopDetector && loopChunk) {
+                    const hit = loopDetector.ingest("tool_args", loopChunk, String(targetIdx));
+                    if (hit) {
+                      triggerLoopAbort(hit);
+                      return;
+                    }
+                  }
                 } else {
                   existing.argsText = JSON.stringify(tc.function.arguments);
                 }
@@ -493,6 +578,33 @@ export async function runGenerationPass(opts: RunGenerationPassOptions): Promise
                 existing.assignedCallId = allocateCallId(existing.id, targetIdx);
               }
               pendingToolCalls.set(targetIdx, existing);
+
+              // Per-pass tool-call burst guard: abort mid-stream if a single pass tries to spam
+              // dozens of calls to the exact same tool (e.g. 50 workspace_search calls in one pass).
+              if (loopDetector && pendingToolCalls.size >= 16) {
+                const nameCounts = new Map<string, number>();
+                for (const pEntry of pendingToolCalls.values()) {
+                  if (pEntry.name) {
+                    nameCounts.set(pEntry.name, (nameCounts.get(pEntry.name) ?? 0) + 1);
+                  }
+                }
+                const curName = existing.name || "";
+                const curCount = curName ? (nameCounts.get(curName) ?? 0) : 0;
+                if (curCount >= 16 || pendingToolCalls.size >= 36) {
+                  triggerLoopAbort({
+                    channel: "tool_args",
+                    reason: "exact_repeat",
+                    summary:
+                      curCount >= 16
+                        ? `excessive tool call burst (${curCount}x ${curName} in one pass)`
+                        : `excessive tool call burst (${pendingToolCalls.size} calls in one pass)`,
+                    sample: curName || "tool_call",
+                    repeatCount: Math.max(curCount, pendingToolCalls.size),
+                    unitLength: Math.max(1, curName.length),
+                  });
+                  return;
+                }
+              }
 
               // Eagerly trigger approval/execution if a workspace approval or subagent tool's JSON is already complete
               tryEmitReady(targetIdx, true);
@@ -564,13 +676,18 @@ export async function runGenerationPass(opts: RunGenerationPassOptions): Promise
 
     // Guard: `end`, `close`, and `error` can all fire for the same stream.
     // Without this flag we flush pendingToolCalls multiple times, duplicating every tool call.
-    let resolved = false;
-    const done = (err?: string) => {
-      if (resolved) return;
-      resolved = true;
-      if (err) streamError = err;
+      let resolved = false;
+      const done = (err?: string) => {
+        if (resolved) return;
+        resolved = true;
+        if (err && !loopDetected && !interrupted) streamError = err;
 
-      // Flush any partial tool calls
+        if (loopDetected || interrupted) {
+          resolve();
+          return;
+        }
+
+        // Flush any partial tool calls
       for (const [entryIdx, entry] of pendingToolCalls) {
         if (entry.name) {
           let args: Record<string, any> = {};
@@ -614,10 +731,46 @@ export async function runGenerationPass(opts: RunGenerationPassOptions): Promise
       resolve();
     };
 
-    nodeStream.on("end", () => done());
-    nodeStream.on("error", (err) => done(String(err)));
-    nodeStream.on("close", () => done());
-  });
+      nodeStream.on("end", () => done());
+      nodeStream.on("error", (err) => done(String(err)));
+      nodeStream.on("close", () => done());
+    });
+  } finally {
+    detachSignals();
+  }
+
+  if (interrupted && !loopDetected && !abortController.signal.aborted) {
+    return {
+      content,
+      reasoning,
+      toolCalls: [],
+      usageStats,
+      generationMs: Math.max(1, Date.now() - passStartAt),
+      streamError: undefined,
+      doneReason: "interrupted",
+      reasoningMode,
+      interrupted: true,
+    };
+  }
+
+  if (loopDetected) {
+    const passEndAt = Date.now();
+    const generationMs =
+      firstTokenAt !== null && lastTokenAt !== null && lastTokenAt > firstTokenAt
+        ? lastTokenAt - firstTokenAt
+        : Math.max(1, passEndAt - passStartAt);
+    return {
+      content,
+      reasoning,
+      toolCalls: [],
+      usageStats,
+      generationMs,
+      streamError: undefined,
+      doneReason: "loop_detected",
+      reasoningMode,
+      loopDetected,
+    };
+  }
 
   // If out-of-band reasoning was open when the pass ended (e.g. model transitioned straight
   // into a tool call without emitting content), close it locally for DB persistence without

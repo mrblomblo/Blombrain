@@ -909,7 +909,26 @@ const migration16: Migration = {
   },
 };
 
-const migrations: Migration[] = [migration1, migration2, migration3, migration4, migration5, migration6, migration7, migration8, migration9, migration10, migration11, migration12, migration13, migration14, migration15, migration16];
+const migration17: Migration = {
+  version: 17,
+  description: "Add global LLM loop detection settings and default subagent timeout to disabled (0)",
+  run: () => {
+    const loopCols = [
+      { name: "loop_detection_enabled", type: "INTEGER NOT NULL DEFAULT 1" },
+      { name: "loop_detection_sensitivity", type: "TEXT NOT NULL DEFAULT 'balanced'" },
+    ];
+    for (const col of loopCols) {
+      try {
+        db.exec(`ALTER TABLE global_settings ADD COLUMN ${col.name} ${col.type}`);
+      } catch { }
+    }
+    try {
+      db.exec(`UPDATE global_settings SET subagent_timeout_sec = 0 WHERE subagent_timeout_sec = 900`);
+    } catch { }
+  },
+};
+
+const migrations: Migration[] = [migration1, migration2, migration3, migration4, migration5, migration6, migration7, migration8, migration9, migration10, migration11, migration12, migration13, migration14, migration15, migration16, migration17];
 
 const currentVersion = db.pragma("user_version", { simple: true }) as number;
 

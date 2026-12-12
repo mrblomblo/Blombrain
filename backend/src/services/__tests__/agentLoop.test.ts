@@ -197,6 +197,9 @@ describe("runAgentLoop", () => {
           streamEnded: true,
         },
       ],
+      [
+        { delta: "Partial summary after round limit.", streamEnded: true },
+      ],
     ]);
 
     try {
@@ -219,7 +222,7 @@ describe("runAgentLoop", () => {
       });
 
       assert.equal(result.status, "round_limit");
-      assert.equal(result.finalContent, "Step 2 still working.");
+      assert.equal(result.finalContent, "Partial summary after round limit.");
     } finally {
       harness.restore();
     }

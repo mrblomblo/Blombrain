@@ -5,7 +5,7 @@
   import { encodeToWav } from "../audio";
   import { chatStore } from "../stores/chat.svelte";
   import { settingsStore } from "../stores/settings.svelte";
-  import { Paperclip, Check, Send as SendIcon, X, Info, Scissors, AlertTriangle } from "@lucide/svelte";
+  import { Paperclip, Check, Send as SendIcon, X, Info, Scissors, AlertTriangle, RotateCcw } from "@lucide/svelte";
   import ThinkingBlock from "./ThinkingBlock.svelte";
   import ToolTranscriptBlock from "./ToolTranscriptBlock.svelte";
   import WorkActivityGroup from "./WorkActivityGroup.svelte";
@@ -672,12 +672,15 @@
               />
             {:else if item.segment.type === "notice" && item.segment.content}
               <div
-                class="mb-2 flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs select-none {item.segment.noticeKind === 'tools_pruned'
+                data-context-notice={item.segment.noticeKind || "trimmed"}
+                class="mb-2 flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs select-none {item.segment.noticeKind === 'tools_pruned' || item.segment.noticeKind === 'loop_stopped'
                   ? 'border-warning/35 bg-warning/10 text-warning'
                   : 'border-line/70 bg-bg-inset/70 text-fg-muted'}"
               >
-                {#if item.segment.noticeKind === "tools_pruned"}
+                {#if item.segment.noticeKind === "tools_pruned" || item.segment.noticeKind === "loop_stopped"}
                   <AlertTriangle size={12} class="shrink-0" />
+                {:else if item.segment.noticeKind === "loop_recovered"}
+                  <RotateCcw size={12} class="shrink-0" />
                 {:else}
                   <Scissors size={12} class="shrink-0" />
                 {/if}

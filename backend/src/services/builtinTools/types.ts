@@ -86,6 +86,7 @@ export interface BuiltInToolResult {
   allowNetwork?: boolean;
   cwd?: string;
   subagentId?: string;
+  durationMs?: number;
 }
 
 export interface BuiltInToolDefinition {

@@ -12,6 +12,7 @@
   import LiveThinkingLine from "./LiveThinkingLine.svelte";
   import Markdown from "./Markdown.svelte";
   import ScrollFadeBox from "./ui/ScrollFadeBox.svelte";
+  import { subagentStore } from "../stores/subagents.svelte";
 
   interface Props {
     items: MessageSegment[];
@@ -45,6 +46,7 @@
 
   let activeItem = $derived.by(() => {
     if (!streaming) return null;
+    let queuedFallback: MessageSegment | null = null;
     for (let i = items.length - 1; i >= 0; i--) {
       const it = items[i];
       if (it.type === "tool" && it.execution) {
@@ -53,6 +55,15 @@
           it.execution.status === "executing" ||
           it.execution.status === "polling"
         ) {
+          const rawName = it.execution.toolName || "";
+          const name = rawName.includes("__") ? rawName.split("__").slice(1).join("__") : rawName;
+          if (name === "spawn_subagent" && it.execution.status !== "awaiting_approval") {
+            const linked = subagentStore.findRun(it.execution.subagentId || it.execution.callId);
+            if (linked?.status === "queued") {
+              if (!queuedFallback) queuedFallback = it;
+              continue;
+            }
+          }
           return it;
         }
       } else if (it.type === "think" && !it.isDone) {
@@ -61,7 +72,7 @@
         return it;
       }
     }
-    return null;
+    return queuedFallback;
   });
 
   let isWorking = $derived(Boolean(activeItem) || (streaming && isTrailing));
@@ -127,6 +138,10 @@
       }
       if (name === "spawn_subagent") {
         const title = typeof ex.args?.title === "string" ? ex.args.title.trim() : "";
+        const linked = subagentStore.findRun(ex.subagentId || ex.callId);
+        if (linked?.status === "queued") {
+          return title ? `Queued subagent "${title}"...` : "Queued subagent...";
+        }
         return title ? `Running subagent "${title}"...` : "Running subagent...";
       }
       if (name === "workspace_run") {
@@ -162,16 +177,17 @@
         : 0);
 
     if (isWorking) {
-      const bestActiveMs = Math.max(liveWallMs, toolMsSum);
+      const fallbackActive =
+        isPrimaryGroup && typeof fallbackDurationMs === "number" ? fallbackDurationMs : 0;
+      const bestActiveMs = Math.max(liveWallMs, toolMsSum, fallbackActive);
       return bestActiveMs >= 1000 ? formatWorkDuration(bestActiveMs) : "";
     }
 
     // Never under-report below the sum of tool executions inside this group
     const bestMeasuredMs = Math.max(liveWallMs, toolMsSum);
     if (bestMeasuredMs > 0) {
-      // On reloaded single-group messages where liveWallMs === 0, include thinking overhead from turn stats
+      // For a single-group turn/subagent (or late-mounted/reloaded view), include LLM thinking overhead from run/turn stats
       if (
-        liveWallMs === 0 &&
         isPrimaryGroup &&
         typeof fallbackDurationMs === "number" &&
         fallbackDurationMs > bestMeasuredMs

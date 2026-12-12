@@ -237,6 +237,81 @@ describe("SubagentManager", () => {
     assert.equal(r2.status, "cancelled");
   });
 
+  it("resets startedAt when a queued subagent transitions to running so timer excludes queue wait", async () => {
+    const convId = "conv-mgr-queue-timer";
+    seedConversation(convId);
+
+    let callIdx = 0;
+    const manager = new SubagentManager({
+      resolveModel: (modelId) => ({
+        displayModelId: modelId,
+        rawModelId: modelId,
+        backend: {},
+        adapter: dummyAdapter,
+      }),
+      runLoop: async () => {
+        const idx = callIdx++;
+        const workMs = idx === 0 ? 180 : 30;
+        const t0 = Date.now();
+        await new Promise((r) => setTimeout(r, workMs));
+        return {
+          finalContent: `Done ${idx}`,
+          transcriptContent: "",
+          filesChanged: [],
+          stats: { toolCallCount: 0, passes: 1, durationMs: Date.now() - t0 },
+          status: "completed",
+          error: null,
+        };
+      },
+    });
+
+    const { ctx, events } = makeParentCtx(convId, {
+      settings: {
+        enabled: true,
+        maxConcurrent: 1,
+        maxToolRounds: 10,
+        timeoutSec: 60,
+        allowedModels: [],
+        defaultModel: null,
+        allowMcp: true,
+      },
+    });
+
+    const p1 = manager.spawn({ title: "First", instructions: "Work 1", allowWrites: false }, ctx);
+    const p2 = manager.spawn({ title: "Second", instructions: "Work 2", allowWrites: false }, ctx);
+    const [r1, r2] = await Promise.all([p1, p2]);
+
+    assert.equal(r1.status, "completed");
+    assert.equal(r2.status, "completed");
+
+    const startedEv2 = events.find(
+      (e) => e.type === "subagent_started" && e.payload.runId === r2.runId
+    );
+    const runningEv2 = events.find(
+      (e) =>
+        e.type === "subagent_event" &&
+        e.payload.runId === r2.runId &&
+        e.payload.event?.kind === "status" &&
+        e.payload.event?.status === "running"
+    );
+    assert.ok(startedEv2, "Expected subagent_started for second run");
+    assert.ok(runningEv2, "Expected status=running event for second run");
+    assert.equal(startedEv2!.payload.status, "queued");
+    assert.equal(typeof runningEv2!.payload.event.startedAt, "number");
+    assert.ok(
+      runningEv2!.payload.event.startedAt - startedEv2!.payload.startedAt >= 140,
+      `Expected active startedAt (${runningEv2!.payload.event.startedAt}) to be at least 140ms after queue time (${startedEv2!.payload.startedAt})`
+    );
+    assert.ok(
+      r2.stats.durationMs < 140,
+      `Expected second run durationMs (${r2.stats.durationMs}) to exclude queue wait`
+    );
+
+    const persisted2 = manager.getById(r2.runId);
+    assert.ok(persisted2);
+    assert.equal(persisted2!.startedAt, runningEv2!.payload.event.startedAt);
+  });
+
   it("marks leftover running/queued rows as interrupted on startup", () => {
     const convId = "conv-mgr-4";
     seedConversation(convId);
@@ -292,6 +367,32 @@ describe("SubagentManager", () => {
       assert.deepEqual(patched.subagentAllowedModels, ["lm:a", "lm:b"]);
       assert.equal(patched.subagentDefaultModel, "lm:a");
       assert.equal(patched.subagentAllowMcp, false);
+      assert.equal(patched.mainModelMaxToolRounds, 1000);
+
+      // Verify subagentMaxToolRounds pins its ceiling to mainModelMaxToolRounds (1000)
+      const capRes = await app.inject({
+        method: "PATCH",
+        url: "/api/settings",
+        payload: { subagentMaxToolRounds: 1500 },
+      });
+      assert.equal(capRes.statusCode, 200);
+      assert.equal(capRes.json().subagentMaxToolRounds, 1000);
+
+      const midRes = await app.inject({
+        method: "PATCH",
+        url: "/api/settings",
+        payload: {
+          subagentMaxToolRounds: 750,
+          subagentTimeoutSec: 0,
+          loopDetectionEnabled: true,
+          loopDetectionSensitivity: "strict",
+        },
+      });
+      assert.equal(midRes.statusCode, 200);
+      assert.equal(midRes.json().subagentMaxToolRounds, 750);
+      assert.equal(midRes.json().subagentTimeoutSec, 0);
+      assert.equal(midRes.json().loopDetectionEnabled, true);
+      assert.equal(midRes.json().loopDetectionSensitivity, "strict");
 
       // 2. Conversation without subagents returns empty subagents array
       const convEmpty = "conv-http-empty";

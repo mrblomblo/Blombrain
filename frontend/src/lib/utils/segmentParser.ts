@@ -6,7 +6,7 @@ export interface MessageSegment {
   content?: string;
   isDone?: boolean;
   execution?: ToolExecutionEvent;
-  noticeKind?: "trimmed" | "tools_pruned" | "compacted";
+  noticeKind?: "trimmed" | "tools_pruned" | "compacted" | "loop_recovered" | "loop_stopped";
 }
 
 /**
@@ -316,7 +316,7 @@ export function parseMessageSegments(
         const jsonStr = fullRaw.slice(firstTagPos + NOTICE_OPEN.length, endTag).trim();
         try {
           const parsedNotice = JSON.parse(jsonStr) as {
-            kind?: "trimmed" | "tools_pruned" | "compacted";
+            kind?: "trimmed" | "tools_pruned" | "compacted" | "loop_recovered" | "loop_stopped";
             message?: string;
           };
           if (parsedNotice.message) {

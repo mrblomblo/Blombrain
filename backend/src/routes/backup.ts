@@ -278,7 +278,9 @@ export async function backupRoutes(app: FastifyInstance) {
                   subagent_timeout_sec = COALESCE(?, subagent_timeout_sec),
                   subagent_allowed_models = COALESCE(?, subagent_allowed_models),
                   subagent_default_model = ?,
-                  subagent_allow_mcp = COALESCE(?, subagent_allow_mcp)
+                  subagent_allow_mcp = COALESCE(?, subagent_allow_mcp),
+                  loop_detection_enabled = COALESCE(?, loop_detection_enabled),
+                  loop_detection_sensitivity = COALESCE(?, loop_detection_sensitivity)
                 WHERE id = 'default'`
               ).run(
                 gs.user_name ?? null,
@@ -316,7 +318,9 @@ export async function backupRoutes(app: FastifyInstance) {
                 gs.subagent_timeout_sec ?? null,
                 gs.subagent_allowed_models ?? null,
                 gs.subagent_default_model ?? null,
-                gs.subagent_allow_mcp ?? null
+                gs.subagent_allow_mcp ?? null,
+                gs.loop_detection_enabled ?? null,
+                gs.loop_detection_sensitivity ?? null
               );
             }
           }

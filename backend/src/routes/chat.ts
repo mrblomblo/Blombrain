@@ -5,7 +5,14 @@ import { backendRegistry } from "../registry.js";
 import { persistChatTurn } from "./conversations.js";
 import { assignAttachmentsToConversation } from "./uploads.js";
 import db, { DATA_DIR } from "../db.js";
-import type { ArtifactRow, AttachmentRow, MessageRow, ModelSettingRow, SlashToolSelection } from "../types.js";
+import {
+  MAIN_MODEL_MAX_TOOL_ROUNDS,
+  type ArtifactRow,
+  type AttachmentRow,
+  type MessageRow,
+  type ModelSettingRow,
+  type SlashToolSelection,
+} from "../types.js";
 import { getAdapter } from "../adapters/index.js";
 import { mcpManager } from "../services/mcp.js";
 import { extractDocumentTextAsync } from "../services/documentExtractor.js";
@@ -42,6 +49,19 @@ import {
   extractTextToolCalls,
   runGenerationPass,
 } from "../services/agent/generationPass.js";
+import {
+  applyLoopRecoveryToBuildParams,
+  appendTransientNote,
+  buildWrapUpNote,
+  MAX_LOOP_RECOVERIES_PER_TURN,
+  MAX_LOOP_RETRIES_PER_PASS,
+  RunInterruptHandle,
+  SKIPPED_TOOL_CALL_MESSAGE,
+  StreamLoopDetector,
+  ToolLoopTracker,
+  type StreamLoopDetection,
+  type WrapUpCause,
+} from "../services/agent/loopDetector.js";
 import {
   buildParentSubagentGuidance,
   buildToolUseGuidance,
@@ -149,6 +169,8 @@ export interface ActiveStream {
   startTime: number;
   isDone: boolean;
   abortController: AbortController;
+  /** Manual "break the loop" handle: stops tool use and forces a final answer without killing the turn. */
+  interrupt: RunInterruptHandle;
   subscribers: Set<FastifyReply>;
   doSaveTurn: () => void;
 }
@@ -249,6 +271,24 @@ export async function chatRoutes(app: FastifyInstance) {
     }
     subagentManager.stopAllForConversation(conversationId);
     return reply.send({ success: true });
+  });
+
+  /**
+   * Manual "break the loop": keeps the turn alive but stops tool use (including running subagents) and
+   * forces a final answer from what has been gathered so far.
+   */
+  app.post("/api/chat/interrupt", async (req: FastifyRequest, reply: FastifyReply) => {
+    const { conversationId } = req.body as { conversationId: string };
+    if (!conversationId) return sendJsonError(reply, 400, "conversationId is required");
+
+    const stream = activeStreams.get(conversationId);
+    let mainInterrupted = false;
+    if (stream && !stream.isDone) {
+      stream.interrupt.request();
+      mainInterrupted = true;
+    }
+    const subagentsInterrupted = subagentManager.interruptAllForConversation(conversationId);
+    return reply.send({ success: true, mainInterrupted, subagentsInterrupted });
   });
 
   app.get("/api/chat/pending-approvals", async (req: FastifyRequest, reply: FastifyReply) => {
@@ -839,6 +879,7 @@ export async function chatRoutes(app: FastifyInstance) {
       startTime,
       isDone: false,
       abortController,
+      interrupt: new RunInterruptHandle(),
       subscribers,
       doSaveTurn,
     };
@@ -929,7 +970,7 @@ export async function chatRoutes(app: FastifyInstance) {
     }
 
     const globalSettingsRow = db.prepare(
-      "SELECT ctx_overflow_behavior, reasoning_injection_mode, network_tools_enabled, disabled_builtin_tools, memory_enabled, cross_chat_recall_enabled, cross_chat_include_archived, subagents_enabled, subagent_max_concurrent, subagent_max_tool_rounds, subagent_timeout_sec, subagent_allowed_models, subagent_default_model, subagent_allow_mcp FROM global_settings WHERE id = 'default'"
+      "SELECT ctx_overflow_behavior, reasoning_injection_mode, network_tools_enabled, disabled_builtin_tools, memory_enabled, cross_chat_recall_enabled, cross_chat_include_archived, subagents_enabled, subagent_max_concurrent, subagent_max_tool_rounds, subagent_timeout_sec, subagent_allowed_models, subagent_default_model, subagent_allow_mcp, loop_detection_enabled, loop_detection_sensitivity FROM global_settings WHERE id = 'default'"
     ).get() as any;
     const defaultReasoningMode = globalSettingsRow?.reasoning_injection_mode || "all";
     const effectiveReasoningMode = settingRow?.reasoning_injection_mode || defaultReasoningMode;
@@ -955,17 +996,29 @@ export async function chatRoutes(app: FastifyInstance) {
         }
       } catch { }
     }
+    const loopDetectionEnabled =
+      globalSettingsRow?.loop_detection_enabled !== undefined
+        ? Boolean(globalSettingsRow.loop_detection_enabled)
+        : true;
+    const loopDetectionSensitivity: "relaxed" | "balanced" | "strict" =
+      globalSettingsRow?.loop_detection_sensitivity === "strict" ||
+      globalSettingsRow?.loop_detection_sensitivity === "relaxed"
+        ? globalSettingsRow.loop_detection_sensitivity
+        : "balanced";
+
     const subagentSettings = {
       enabled: Boolean(globalSettingsRow?.subagents_enabled) && !disabledBuiltInSet.has("spawn_subagent"),
       maxConcurrent: Math.max(1, Math.min(5, Number(globalSettingsRow?.subagent_max_concurrent ?? 2) || 2)),
-      maxToolRounds: Math.max(5, Math.min(300, Number(globalSettingsRow?.subagent_max_tool_rounds ?? 60) || 60)),
-      timeoutSec: Math.max(30, Math.min(3600, Number(globalSettingsRow?.subagent_timeout_sec ?? 900) || 900)),
+      maxToolRounds: Math.max(5, Math.min(MAIN_MODEL_MAX_TOOL_ROUNDS, Number(globalSettingsRow?.subagent_max_tool_rounds ?? 60) || 60)),
+      timeoutSec: Math.max(0, Math.min(86400, Number(globalSettingsRow?.subagent_timeout_sec ?? 0) || 0)),
       allowedModels: subagentAllowedModels,
       defaultModel:
         typeof globalSettingsRow?.subagent_default_model === "string" && globalSettingsRow.subagent_default_model.trim()
           ? globalSettingsRow.subagent_default_model.trim()
           : null,
       allowMcp: globalSettingsRow?.subagent_allow_mcp !== undefined ? Boolean(globalSettingsRow.subagent_allow_mcp) : true,
+      loopDetectionEnabled,
+      loopDetectionSensitivity,
     };
 
     const { filterReasoningContent } = await import("../services/contextWindow.js");
@@ -1630,6 +1683,7 @@ export async function chatRoutes(app: FastifyInstance) {
           workspaceSource: effectiveWorkspace.source,
           mcpTools,
           overflowBehavior: settingRow?.ctx_overflow_behavior || globalSettingsRow?.ctx_overflow_behavior || "truncate_middle",
+          samplingOverrides: convSamplingOverrides,
           parentAbortSignal: abortController.signal,
           settings: subagentSettings,
           onParentEvent: (type: string, payload: Record<string, any>) => {
@@ -1772,7 +1826,7 @@ export async function chatRoutes(app: FastifyInstance) {
     // -----------------------------------------------------------------------
     // 7. Agentic tool-call loop
     // -----------------------------------------------------------------------
-    const MAX_TOOL_ROUNDS = 1000;
+    const MAX_TOOL_ROUNDS = MAIN_MODEL_MAX_TOOL_ROUNDS;
     const MAX_LENGTH_CONTINUATIONS = 8;
     const MAX_LLM_COMPACTIONS_PER_TURN = 50;
     const TOOL_TIMEOUT_MS = 120_000; // 2 minute cap per individual tool call
@@ -1796,6 +1850,13 @@ export async function chatRoutes(app: FastifyInstance) {
     let lengthContinuations = 0;
     let upstreamContextRetries = 0;
     let llmCompactionsThisTurn = 0;
+    let passLoopRetries = 0;
+    let totalLoopRecoveries = 0;
+    let pendingLoopRecovery: { detection: StreamLoopDetection; attempt: number } | null = null;
+    let disableSamplingNudgeForPass = false;
+    /** When set, the next pass runs with tools disabled and must produce the final answer. */
+    let wrapUp: { cause: WrapUpCause; detail?: string } | null = null;
+    const toolLoopTracker = new ToolLoopTracker(loopDetectionSensitivity);
     const executedToolCallsInTurn = new Map<string, string>();
     const usedCallIds = new Set<string>();
     let lastRoundToolCallKeys = new Set<string>();
@@ -1818,9 +1879,16 @@ export async function chatRoutes(app: FastifyInstance) {
 
     const { applyContextOverflowPolicy } = await import("../services/contextWindow.js");
 
-    const appendContextNotice = (kind: "trimmed" | "tools_pruned" | "compacted", message: string) => {
+    const appendContextNotice = (
+      kind: "trimmed" | "tools_pruned" | "compacted" | "loop_recovered" | "loop_stopped",
+      message: string,
+      appendAtEnd = false
+    ) => {
       const noticeTag = `<context_notice>${JSON.stringify({ kind, message })}</context_notice>\n\n`;
-      if (!assistantContent.includes(noticeTag)) {
+      if (appendAtEnd) {
+        assistantContent += (assistantContent && !assistantContent.endsWith("\n") ? "\n" : "") + noticeTag;
+        currentActiveStream.assistantContent = assistantContent;
+      } else if (!assistantContent.includes(noticeTag)) {
         assistantContent = noticeTag + assistantContent;
         currentActiveStream.assistantContent = assistantContent;
       }
@@ -2078,14 +2146,31 @@ export async function chatRoutes(app: FastifyInstance) {
 
         currentMessages = trimResult.messages;
 
-        const passParams = {
+        const wrapUpNote = wrapUp ? buildWrapUpNote(wrapUp.cause, wrapUp.detail) : null;
+        const basePassParams = {
           ...buildParams,
-          messages: currentMessages,
-          extraParams: { ...extraParams, ...(toolDefinitions.length > 0 ? { tools: toolDefinitions } : {}) },
+          messages: wrapUpNote ? appendTransientNote(currentMessages, wrapUpNote) : currentMessages,
+          extraParams: {
+            ...extraParams,
+            ...(!wrapUp && toolDefinitions.length > 0 ? { tools: toolDefinitions } : {}),
+          },
         };
+        const passParams = pendingLoopRecovery
+          ? applyLoopRecoveryToBuildParams({
+              buildParams: basePassParams,
+              adapterId: adapter.id,
+              detection: pendingLoopRecovery.detection,
+              attempt: pendingLoopRecovery.attempt,
+              maxAttempts: MAX_LOOP_RETRIES_PER_PASS,
+              disableSamplingNudge: disableSamplingNudgeForPass,
+            })
+          : basePassParams;
 
         const passStart = Date.now();
         const nextRoundNum = toolRound + 1;
+        const streamLoopDetector = loopDetectionEnabled ? new StreamLoopDetector(loopDetectionSensitivity) : undefined;
+        let haltedByToolLoop = false;
+        let haltDetail = "";
         const streamedCallMeta = new Map<string, { toolName: string; args: Record<string, any> }>();
         const settledStreamedCallIds = new Set<string>();
         const settleOrphanedStreamedCalls = (fallbackStatus: "cancelled" | "completed" = "cancelled") => {
@@ -2110,6 +2195,8 @@ export async function chatRoutes(app: FastifyInstance) {
           toolExecPayload: Record<string, any>;
           isDuplicateCall: boolean;
           isCancelled: boolean;
+          blockedByToolLoop?: boolean;
+          haltedByToolLoop?: boolean;
         };
 
         const executeSingleToolCall = async (tc: {
@@ -2141,6 +2228,9 @@ export async function chatRoutes(app: FastifyInstance) {
             currentToolExecution = { callId, toolName: tc.name, args: tc.arguments };
           }
 
+          let blockedByToolLoop = false;
+          let callHaltedByToolLoop = false;
+
           if (abortController.signal.aborted) {
             result = { content: "Cancelled by user.", isError: true };
           } else if (tc.parseError) {
@@ -2155,6 +2245,40 @@ export async function chatRoutes(app: FastifyInstance) {
               content: `[Notice: Tool '${tc.name}' with identical arguments was already executed in a previous round of this turn. Result was: ${prevResult}. Do not invoke this tool again with identical arguments. Synthesize your final response using the existing result.]`,
               isError: false,
             };
+          } else if (loopDetectionEnabled) {
+            const loopCheck = toolLoopTracker.checkBeforeExecute(tc.name, tc.arguments);
+            if (loopCheck.detected) {
+              blockedByToolLoop = true;
+              result = {
+                content: loopCheck.feedbackMessage || "[Loop Detected] Tool call blocked to break repetition cycle.",
+                isError: true,
+              };
+              if (loopCheck.action === "halt") {
+                callHaltedByToolLoop = true;
+                haltedByToolLoop = true;
+                haltDetail = loopCheck.summary ?? "";
+                appendContextNotice(
+                  "loop_stopped",
+                  `Tool use stopped after persistent tool loop (${loopCheck.summary}); asking for a final answer.`,
+                  true
+                );
+              } else {
+                appendContextNotice(
+                  "loop_recovered",
+                  `Tool loop detected (${loopCheck.summary}): blocked call and prompted a different approach.`,
+                  true
+                );
+              }
+              broadcastChunk(JSON.stringify({ type: "content_replace", content: assistantContent }));
+            } else {
+              result = undefined as any;
+            }
+          } else {
+            result = undefined as any;
+          }
+
+          if (result !== undefined) {
+            // Already resolved (aborted, parseError, duplicate, or loop-blocked)
           } else if (isBuiltInTool) {
             const isWorkspaceApprovalTool =
               (tc.name === "workspace_run" && effectiveWorkspace.approvalMode !== "never") ||
@@ -2256,12 +2380,19 @@ export async function chatRoutes(app: FastifyInstance) {
             ...(result.allowNetwork !== undefined ? { allowNetwork: result.allowNetwork } : {}),
             ...(result.cwd ? { cwd: result.cwd } : {}),
             ...(result.subagentId ? { subagentId: result.subagentId } : {}),
-            durationMs: Math.max(0, Date.now() - toolExecStartedAt - getCallApprovalWaitMs(callId)),
+            durationMs:
+              typeof result.durationMs === "number"
+                ? result.durationMs
+                : Math.max(0, Date.now() - toolExecStartedAt - getCallApprovalWaitMs(callId)),
             status,
           };
 
           if (!result.isError && !isCancelled && !isDuplicateCall) {
             executedToolCallsInTurn.set(toolCallKey, result.content);
+          }
+
+          if (loopDetectionEnabled && !isCancelled && !isDuplicateCall && !blockedByToolLoop) {
+            toolLoopTracker.recordResult(tc.name, tc.arguments, Boolean(result.isError), result.content);
           }
 
           if (!isDuplicateCall) {
@@ -2289,6 +2420,8 @@ export async function chatRoutes(app: FastifyInstance) {
             toolExecPayload,
             isDuplicateCall,
             isCancelled,
+            blockedByToolLoop,
+            haltedByToolLoop: callHaltedByToolLoop,
           };
         };
 
@@ -2303,6 +2436,8 @@ export async function chatRoutes(app: FastifyInstance) {
           adapter,
           buildParams: passParams,
           abortController,
+          loopDetector: streamLoopDetector,
+          interruptSignal: currentActiveStream.interrupt.signal,
           onChunk: broadcastChunk,
           stripPrefix: isContinue && toolRound === 0 ? initialAssistantContent : undefined,
           allocateCallId: (rawId, idx) => allocateUniqueCallId(rawId, nextRoundNum, idx),
@@ -2327,7 +2462,7 @@ export async function chatRoutes(app: FastifyInstance) {
             }));
           },
           onToolCallReady: ({ id, name, arguments: readyArgs }) => {
-            if (toolRound >= MAX_TOOL_ROUNDS || abortController.signal.aborted) return;
+            if (toolRound >= MAX_TOOL_ROUNDS || abortController.signal.aborted || wrapUp) return;
             const dedupKey = `${name}::${JSON.stringify(readyArgs)}`;
             if (earlySeenCallKeys.has(dedupKey)) return;
             earlySeenCallKeys.add(dedupKey);
@@ -2376,6 +2511,139 @@ export async function chatRoutes(app: FastifyInstance) {
             );
           },
         });
+
+        // Manual "break the loop": act just like automatic loop detection — discard ONLY the
+        // interrupted pass, clear UI, and retry the pass with tools still enabled and a recovery nudge.
+        if (pass.interrupted && !abortController.signal.aborted) {
+          await earlyExecChain;
+          const settledEarly = await Promise.allSettled(earlyExecutedMap.values());
+          const clearCallIds = Array.from(streamedCallMeta.keys()).filter(
+            (cid) => !earlyExecutedMap.has(cid)
+          );
+          for (const settled of settledEarly) {
+            if (settled.status === "fulfilled" && !settled.value.isDuplicateCall) {
+              assistantContent += `\n<tool_execution>${JSON.stringify(settled.value.toolExecPayload)}</tool_execution>\n`;
+            }
+          }
+          passCount++;
+          if (pass.usageStats) {
+            lastRawUsage = pass.usageStats;
+            if (typeof pass.usageStats.completionTokens === "number") {
+              totalCompletionTokens += pass.usageStats.completionTokens;
+            }
+            if (typeof pass.usageStats.promptTokens === "number") {
+              totalPromptTokens += pass.usageStats.promptTokens;
+              lastPassPromptTokens = pass.usageStats.promptTokens;
+            }
+          }
+          totalGenerationMs += pass.generationMs ?? Math.max(0, Date.now() - passStart);
+          currentActiveStream.interrupt.consume();
+          passLoopRetries++;
+          totalLoopRecoveries++;
+          const manualDetection: StreamLoopDetection = {
+            channel: "content",
+            reason: "exact_repeat",
+            summary: "manual loop break requested",
+            sample: "",
+            repeatCount: 1,
+            unitLength: 0,
+          };
+
+          console.warn(`[chat] Manual loop break requested; clearing pass and restarting (${passLoopRetries}/${MAX_LOOP_RETRIES_PER_PASS}).`);
+          appendContextNotice(
+            "loop_recovered",
+            `Loop break requested: cleared pass and restarted (attempt ${passLoopRetries}/${MAX_LOOP_RETRIES_PER_PASS}).`,
+            true
+          );
+          broadcastChunk(JSON.stringify({
+            type: "content_replace",
+            content: assistantContent,
+            ...(clearCallIds.length > 0 ? { clearCallIds } : {}),
+          }));
+          pendingLoopRecovery = { detection: manualDetection, attempt: passLoopRetries };
+          continue;
+        }
+
+        // Handle mid-pass streaming repetition loop: discard ONLY this looped pass,
+        // clear the looped output from the UI via content_replace, and restart this pass.
+        if (pass.loopDetected && !abortController.signal.aborted) {
+          await earlyExecChain;
+          const settledEarly = await Promise.allSettled(earlyExecutedMap.values());
+          const clearCallIds = Array.from(streamedCallMeta.keys()).filter(
+            (cid) => !earlyExecutedMap.has(cid)
+          );
+          for (const settled of settledEarly) {
+            if (settled.status === "fulfilled" && !settled.value.isDuplicateCall) {
+              assistantContent += `\n<tool_execution>${JSON.stringify(settled.value.toolExecPayload)}</tool_execution>\n`;
+            }
+          }
+          passCount++;
+          if (pass.usageStats) {
+            lastRawUsage = pass.usageStats;
+            if (typeof pass.usageStats.completionTokens === "number") {
+              totalCompletionTokens += pass.usageStats.completionTokens;
+            }
+            if (typeof pass.usageStats.promptTokens === "number") {
+              totalPromptTokens += pass.usageStats.promptTokens;
+              lastPassPromptTokens = pass.usageStats.promptTokens;
+            }
+          }
+          totalGenerationMs += pass.generationMs ?? Math.max(0, Date.now() - passStart);
+          passLoopRetries++;
+          totalLoopRecoveries++;
+
+          if (
+            passLoopRetries <= MAX_LOOP_RETRIES_PER_PASS &&
+            totalLoopRecoveries <= MAX_LOOP_RECOVERIES_PER_TURN
+          ) {
+            console.warn(
+              `[chat] Stream loop detected (${pass.loopDetected.summary}); clearing pass and restarting (${passLoopRetries}/${MAX_LOOP_RETRIES_PER_PASS}).`
+            );
+            appendContextNotice(
+              "loop_recovered",
+              `Loop detected (${pass.loopDetected.summary}): cleared and restarted (attempt ${passLoopRetries}/${MAX_LOOP_RETRIES_PER_PASS}).`,
+              true
+            );
+            broadcastChunk(JSON.stringify({
+              type: "content_replace",
+              content: assistantContent,
+              ...(clearCallIds.length > 0 ? { clearCallIds } : {}),
+            }));
+            pendingLoopRecovery = { detection: pass.loopDetected, attempt: passLoopRetries };
+            continue;
+          } else {
+            console.warn(
+              `[chat] Stream loop persisted after retries (${pass.loopDetected.summary}); stopping gracefully.`
+            );
+            appendContextNotice(
+              "loop_stopped",
+              `Stopped after repeated loops (${pass.loopDetected.summary}).`,
+              true
+            );
+            broadcastChunk(JSON.stringify({
+              type: "content_replace",
+              content: assistantContent,
+              ...(clearCallIds.length > 0 ? { clearCallIds } : {}),
+            }));
+            break;
+          }
+        }
+
+        // If a loop-retry pass was rejected with HTTP 400 (e.g. provider rejected penalty params),
+        // retry immediately without sampling perturbations.
+        if (
+          pendingLoopRecovery &&
+          !disableSamplingNudgeForPass &&
+          pass.streamError &&
+          pass.httpStatus === 400 &&
+          !pass.content &&
+          pass.toolCalls.length === 0 &&
+          !abortController.signal.aborted
+        ) {
+          disableSamplingNudgeForPass = true;
+          streamError = null;
+          continue;
+        }
 
         if (!pass.streamError || (pass.content || pass.reasoning || pass.toolCalls.length)) {
           totalGenerationMs += pass.generationMs ?? Math.max(0, Date.now() - passStart);
@@ -2428,6 +2696,10 @@ export async function chatRoutes(app: FastifyInstance) {
           streamError = null;
           continue;
         }
+
+        passLoopRetries = 0;
+        pendingLoopRecovery = null;
+        disableSamplingNudgeForPass = false;
 
         passCount++;
         if (pass.streamError) {
@@ -2492,6 +2764,11 @@ export async function chatRoutes(app: FastifyInstance) {
               content: replaceText,
             }));
           }
+        }
+
+        // Wrap-up pass: tools are disabled, so ignore any tool calls the model still tries to emit.
+        if (wrapUp) {
+          pass.toolCalls = [];
         }
 
         // No tool calls -- either auto-continue on finish_reason === "length", or finish
@@ -2581,8 +2858,10 @@ export async function chatRoutes(app: FastifyInstance) {
 
         // Collect (or execute) each tool call in exact deterministic order
         const roundMediaAttachments: import("../services/builtinTools/types.js").ToolMediaAttachment[] = [];
+        const answeredCallIds = new Set<string>();
         for (const tc of resolvedRoundToolCalls) {
           if (abortController.signal.aborted && !earlyExecutedMap.has(tc.callId)) break;
+          if (currentActiveStream.interrupt.requested && !earlyExecutedMap.has(tc.callId)) break;
 
           let record: ExecutedToolRecord;
           const earlyPromise = earlyExecutedMap.get(tc.callId);
@@ -2590,7 +2869,7 @@ export async function chatRoutes(app: FastifyInstance) {
             record = await earlyPromise;
           } else {
             await earlyExecChain;
-            if (abortController.signal.aborted) break;
+            if (abortController.signal.aborted || currentActiveStream.interrupt.requested) break;
             record = await executeSingleToolCall(tc);
           }
 
@@ -2623,6 +2902,61 @@ export async function chatRoutes(app: FastifyInstance) {
             tool_call_id: tc.callId,
             name: tc.name,
           } as any);
+          answeredCallIds.add(tc.callId);
+
+          if (record.haltedByToolLoop || haltedByToolLoop) break;
+        }
+
+        // Fill skipped responses for any tool_calls that were cut short by interrupt or tool-loop halt
+        // so strict chat templates never reject the wrap-up pass.
+        if ((haltedByToolLoop || currentActiveStream.interrupt.requested) && !abortController.signal.aborted) {
+          for (const tc of resolvedRoundToolCalls) {
+            if (answeredCallIds.has(tc.callId)) continue;
+            currentMessages.push({
+              role: "tool",
+              content: SKIPPED_TOOL_CALL_MESSAGE,
+              tool_call_id: tc.callId,
+              name: tc.name,
+            } as any);
+            answeredCallIds.add(tc.callId);
+          }
+        }
+
+        if (currentActiveStream.interrupt.requested && !abortController.signal.aborted) {
+          currentActiveStream.interrupt.consume();
+          await earlyExecChain;
+          await Promise.allSettled(earlyExecutedMap.values());
+          settleOrphanedStreamedCalls("cancelled");
+          passLoopRetries++;
+          totalLoopRecoveries++;
+          appendContextNotice(
+            "loop_recovered",
+            `Loop break requested: cleared round and restarted (attempt ${passLoopRetries}/${MAX_LOOP_RETRIES_PER_PASS}).`,
+            true
+          );
+          broadcastChunk(JSON.stringify({ type: "content_replace", content: assistantContent }));
+          pendingLoopRecovery = {
+            detection: {
+              channel: "content",
+              reason: "exact_repeat",
+              summary: "manual loop break requested",
+              sample: "",
+              repeatCount: 1,
+              unitLength: 0,
+            },
+            attempt: passLoopRetries,
+          };
+          continue;
+        }
+
+        if (haltedByToolLoop && !abortController.signal.aborted) {
+          await earlyExecChain;
+          await Promise.allSettled(earlyExecutedMap.values());
+          settleOrphanedStreamedCalls("cancelled");
+          currentActiveStream.assistantContent = assistantContent;
+          wrapUp = { cause: "tool_loop", detail: haltDetail };
+          pendingLoopRecovery = null;
+          continue;
         }
 
         // Inject ephemeral multimodal user message for any workspace media read in this round

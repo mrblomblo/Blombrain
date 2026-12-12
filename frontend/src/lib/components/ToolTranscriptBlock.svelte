@@ -17,6 +17,7 @@
     Minimize2,
     Bot,
     ExternalLink,
+    Clock,
   } from "@lucide/svelte";
   import { slide } from "svelte/transition";
   import { submitToolApproval } from "../api";
@@ -149,6 +150,18 @@
     displayName === "spawn_subagent"
       ? subagentStore.findRun(execution?.subagentId || execution?.callId)
       : null,
+  );
+
+  let isSubagentQueued = $derived(
+    displayName === "spawn_subagent" &&
+      (execution?.status === "executing" || execution?.status === "polling") &&
+      linkedSubagent?.status === "queued",
+  );
+
+  let isSubagentActivelyRunning = $derived(
+    displayName === "spawn_subagent" &&
+      (execution?.status === "executing" || execution?.status === "polling") &&
+      linkedSubagent?.status !== "queued",
   );
 
   function shortBasename(rawPath: string): string {
@@ -361,6 +374,7 @@
   });
 
   let statusColorClass = $derived.by(() => {
+    if (isSubagentQueued) return "text-fg-subtle";
     if (execution?.status === "completed") return "text-success";
     if (execution?.status === "error") return "text-danger";
     if (execution?.status === "cancelled") return "text-fg-muted";
@@ -578,10 +592,10 @@
           {:else if displayName === "spawn_subagent"}
             <Bot
               size={13}
-              class="shrink-0 {execution.status === 'polling' ||
-              execution.status === 'executing'
+              data-subagent-icon
+              class="shrink-0 {isSubagentActivelyRunning
                 ? 'animate-pulse text-accent'
-                : 'text-accent'}"
+                : 'text-fg-subtle'}"
             />
           {:else}
             <Wrench
@@ -606,11 +620,6 @@
             <span class="hidden sm:inline-flex shrink-0 items-center rounded border border-line bg-bg-inset px-1.5 py-0.2 text-[10px] text-fg-subtle">
               {execution.args?.allow_writes || linkedSubagent?.allowWrites ? "Read-write" : "Read-only"}
             </span>
-            {#if linkedSubagent && (linkedSubagent.stats?.toolCallCount ?? 0) > 0}
-              <span class="hidden sm:inline font-mono text-[10px] text-fg-subtle">
-                {linkedSubagent.stats?.toolCallCount} tool{linkedSubagent.stats?.toolCallCount === 1 ? "" : "s"}
-              </span>
-            {/if}
           {/if}
           {#if diffStats && execution.status !== "awaiting_approval"}
             <span class="shrink-0 inline-flex items-center gap-1 font-mono text-[10px]">
@@ -639,14 +648,35 @@
         </div>
 
         <span
+          data-tool-status
           class="ml-auto shrink-0 flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-fg-subtle"
         >
           {#if formattedToolDuration && (execution.status === "completed" || execution.status === "error")}
             <span class="hidden sm:inline font-mono lowercase text-fg-subtle/80">{formattedToolDuration}</span>
           {/if}
-          {#if execution.status === "completed"}
-            <Check size={11} class="shrink-0 {statusColorClass}" />
-            <span class="hidden sm:inline">Done</span>
+          {#if isSubagentQueued}
+            <Clock size={11} class="shrink-0 text-fg-subtle" />
+            <span class="hidden sm:inline">Queued</span>
+          {:else if execution.status === "completed"}
+            {#if displayName === "spawn_subagent" && linkedSubagent?.status === "stopped_by_user"}
+              <Ban size={11} class="shrink-0 text-fg-muted" />
+              <span class="hidden sm:inline">Stopped</span>
+            {:else if displayName === "spawn_subagent" && linkedSubagent?.status === "cancelled"}
+              <Ban size={11} class="shrink-0 text-fg-muted" />
+              <span class="hidden sm:inline">Cancelled</span>
+            {:else if displayName === "spawn_subagent" && linkedSubagent?.status === "timeout"}
+              <Clock size={11} class="shrink-0 text-warning" />
+              <span class="hidden sm:inline">Timed Out</span>
+            {:else if displayName === "spawn_subagent" && linkedSubagent?.status === "round_limit"}
+              <ShieldAlert size={11} class="shrink-0 text-warning" />
+              <span class="hidden sm:inline">Round Limit</span>
+            {:else if displayName === "spawn_subagent" && linkedSubagent?.status === "error"}
+              <XCircle size={11} class="shrink-0 text-danger" />
+              <span class="hidden sm:inline">Error</span>
+            {:else}
+              <Check size={11} class="shrink-0 {statusColorClass}" />
+              <span class="hidden sm:inline">Done</span>
+            {/if}
           {:else if execution.status === "error"}
             <XCircle size={11} class="shrink-0 {statusColorClass}" />
             <span class="hidden sm:inline">Error</span>

@@ -47,10 +47,13 @@ class SettingsStore {
   subagentsEnabled = $state<boolean>(false);
   subagentMaxConcurrent = $state<number>(2);
   subagentMaxToolRounds = $state<number>(60);
-  subagentTimeoutSec = $state<number>(900);
+  mainModelMaxToolRounds = $state<number>(1000);
+  subagentTimeoutSec = $state<number>(0);
   subagentAllowedModels = $state<string[]>([]);
   subagentDefaultModel = $state<string | null>(null);
   subagentAllowMcp = $state<boolean>(true);
+  loopDetectionEnabled = $state<boolean>(true);
+  loopDetectionSensitivity = $state<"relaxed" | "balanced" | "strict">("balanced");
   loaded = $state(false);
 
   async init() {
@@ -91,10 +94,16 @@ class SettingsStore {
       this.subagentsEnabled = !!data.subagentsEnabled;
       this.subagentMaxConcurrent = data.subagentMaxConcurrent ?? 2;
       this.subagentMaxToolRounds = data.subagentMaxToolRounds ?? 60;
-      this.subagentTimeoutSec = data.subagentTimeoutSec ?? 900;
+      this.mainModelMaxToolRounds = data.mainModelMaxToolRounds ?? 1000;
+      this.subagentTimeoutSec = data.subagentTimeoutSec ?? 0;
       this.subagentAllowedModels = Array.isArray(data.subagentAllowedModels) ? data.subagentAllowedModels : [];
       this.subagentDefaultModel = data.subagentDefaultModel ?? null;
       this.subagentAllowMcp = data.subagentAllowMcp !== undefined ? !!data.subagentAllowMcp : true;
+      this.loopDetectionEnabled = data.loopDetectionEnabled !== undefined ? !!data.loopDetectionEnabled : true;
+      this.loopDetectionSensitivity =
+        data.loopDetectionSensitivity === "strict" || data.loopDetectionSensitivity === "relaxed"
+          ? data.loopDetectionSensitivity
+          : "balanced";
       themeStore.set(this.theme);
       this.loaded = true;
     } catch (err) {
@@ -143,6 +152,8 @@ class SettingsStore {
       subagentAllowedModels: string[];
       subagentDefaultModel: string | null;
       subagentAllowMcp: boolean;
+      loopDetectionEnabled: boolean;
+      loopDetectionSensitivity: "relaxed" | "balanced" | "strict";
       password?: string;
     }>,
   ) {
@@ -186,6 +197,8 @@ class SettingsStore {
       subagentAllowedModels: [...this.subagentAllowedModels],
       subagentDefaultModel: this.subagentDefaultModel,
       subagentAllowMcp: this.subagentAllowMcp,
+      loopDetectionEnabled: this.loopDetectionEnabled,
+      loopDetectionSensitivity: this.loopDetectionSensitivity,
     };
 
     if (patch.userName !== undefined) this.userName = patch.userName;
@@ -230,6 +243,8 @@ class SettingsStore {
     if (patch.subagentAllowedModels !== undefined) this.subagentAllowedModels = [...patch.subagentAllowedModels];
     if (patch.subagentDefaultModel !== undefined) this.subagentDefaultModel = patch.subagentDefaultModel;
     if (patch.subagentAllowMcp !== undefined) this.subagentAllowMcp = patch.subagentAllowMcp;
+    if (patch.loopDetectionEnabled !== undefined) this.loopDetectionEnabled = patch.loopDetectionEnabled;
+    if (patch.loopDetectionSensitivity !== undefined) this.loopDetectionSensitivity = patch.loopDetectionSensitivity;
 
     try {
       await updateGlobalSettings(patch);
@@ -274,6 +289,8 @@ class SettingsStore {
       this.subagentAllowedModels = prev.subagentAllowedModels;
       this.subagentDefaultModel = prev.subagentDefaultModel;
       this.subagentAllowMcp = prev.subagentAllowMcp;
+      this.loopDetectionEnabled = prev.loopDetectionEnabled;
+      this.loopDetectionSensitivity = prev.loopDetectionSensitivity;
       console.error("Failed to persist settings to server:", err);
       throw err;
     }

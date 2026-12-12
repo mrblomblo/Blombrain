@@ -103,6 +103,15 @@ export function buildSubagentSystemPrompt(opts: {
     })
   );
 
+  blocks.push(
+    `WORKING EFFICIENTLY (you have no human watching and a limited context window):\n` +
+      `- Be convergent: decide what you need to learn, gather it, then write your report. Do not try to exhaustively enumerate everything.\n` +
+      `- Use search to LOCATE things, then read the relevant file or line range ONCE. Never "read" a file by searching for its lines one at a time.\n` +
+      `- Never repeat a search or read you already did. Older tool outputs may be compacted to save context; a progress ledger of what you already did is provided when that happens, so trust it instead of redoing the work.\n` +
+      `- If several consecutive tool calls have not revealed anything new, stop and report what you have, noting what remains unverified.\n` +
+      `- Partial, honest findings delivered on time are better than an endless investigation.`
+  );
+
   if (opts.workspacePath) {
     blocks.push(
       buildWorkspacePromptBlock({

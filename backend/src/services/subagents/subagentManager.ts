@@ -29,6 +29,7 @@ import {
   type SubagentLoopEvent,
 } from "../agent/agentLoop.js";
 import { buildSubagentSystemPrompt } from "../agent/promptBuilders.js";
+import { RunInterruptHandle } from "../agent/loopDetector.js";
 
 const SSE_FLUSH_PADDING = `: ${" ".repeat(4096)}\n\n`;
 const SNAPSHOT_INTERVAL_MS = 2000;
@@ -41,6 +42,8 @@ export interface SubagentRuntimeSettings {
   allowedModels: string[];
   defaultModel: string | null;
   allowMcp: boolean;
+  loopDetectionEnabled?: boolean;
+  loopDetectionSensitivity?: "relaxed" | "balanced" | "strict";
 }
 
 export interface SubagentParentContext {
@@ -61,6 +64,11 @@ export interface SubagentParentContext {
   workspaceSource?: "conversation" | "folder" | null;
   mcpTools: McpToolDefinition[];
   overflowBehavior: string;
+  samplingOverrides?: {
+    temperature?: number | null;
+    maxTokens?: number | null;
+    reasoningEffort?: string | null;
+  } | null;
   parentAbortSignal: AbortSignal;
   settings: SubagentRuntimeSettings;
   onParentEvent: (type: string, payload: Record<string, any>) => void;
@@ -71,6 +79,8 @@ interface ActiveSubagentRun {
   liveTranscript: string;
   activeToolExecutions: Map<string, Record<string, any>>;
   abortController: AbortController;
+  /** Manual "break the loop" handle: stops tool use and forces a final report. */
+  interrupt: RunInterruptHandle;
   abortReason: "stopped_by_user" | "timeout" | "cancelled" | null;
   subscribers: Set<FastifyReply>;
   isDone: boolean;
@@ -292,6 +302,7 @@ export class SubagentManager {
            files_changed = excluded.files_changed,
            stats = excluded.stats,
            error = excluded.error,
+           started_at = excluded.started_at,
            finished_at = excluded.finished_at`
       ).run(
         active.summary.id,
@@ -372,6 +383,7 @@ export class SubagentManager {
       liveTranscript: "",
       activeToolExecutions: new Map(),
       abortController: childAbortController,
+      interrupt: new RunInterruptHandle(),
       abortReason: null,
       subscribers: new Set(),
       isDone: false,
@@ -423,6 +435,8 @@ export class SubagentManager {
       await this.acquireSlot(parentCtx.settings.maxConcurrent, childAbortController.signal);
       acquiredSlot = true;
 
+      const activeStartedAt = Date.now();
+      active.summary.startedAt = activeStartedAt;
       active.summary.status = "running";
       active.dirty = true;
       this.flushRunSnapshotToDb(active, true);
@@ -431,7 +445,7 @@ export class SubagentManager {
         type: "subagent_event",
         runId,
         conversationId: parentCtx.conversationId,
-        event: { kind: "status", status: "running" as SubagentStatus },
+        event: { kind: "status", status: "running" as SubagentStatus, startedAt: activeStartedAt },
       };
       emitParent("subagent_event", {
         runId,
@@ -526,11 +540,32 @@ export class SubagentManager {
       ];
 
       const extraParams: Record<string, any> = {};
-      if (resolvedModel.settingRow?.max_tokens) {
-        extraParams.max_tokens = resolvedModel.settingRow.max_tokens;
+      const sr = resolvedModel.settingRow;
+      if (sr) {
+        if (sr.seed !== null && sr.seed !== undefined) extraParams.seed = sr.seed;
+        if (sr.max_tokens !== null && sr.max_tokens !== undefined) extraParams.max_tokens = sr.max_tokens;
+        if (sr.top_k !== null && sr.top_k !== undefined) extraParams.top_k = sr.top_k;
+        if (sr.top_p !== null && sr.top_p !== undefined) extraParams.top_p = sr.top_p;
+        if (sr.min_p !== null && sr.min_p !== undefined) extraParams.min_p = sr.min_p;
+        if (sr.presence_penalty !== null && sr.presence_penalty !== undefined) extraParams.presence_penalty = sr.presence_penalty;
+        if (sr.frequency_penalty !== null && sr.frequency_penalty !== undefined) extraParams.frequency_penalty = sr.frequency_penalty;
+        if (sr.repeat_penalty !== null && sr.repeat_penalty !== undefined) extraParams.repeat_penalty = sr.repeat_penalty;
+        if (sr.reasoning_effort) extraParams.reasoning_effort = sr.reasoning_effort;
+        if (sr.ctx_length !== null && sr.ctx_length !== undefined) {
+          extraParams.num_ctx = sr.ctx_length;
+        }
       }
-      if (resolvedModel.settingRow?.reasoning_effort) {
-        extraParams.reasoning_effort = resolvedModel.settingRow.reasoning_effort;
+      let finalSubagentTemperature = sr?.temperature ?? undefined;
+      if (parentCtx.samplingOverrides && chosenModelId === parentCtx.parentModel) {
+        if (parentCtx.samplingOverrides.maxTokens !== null && parentCtx.samplingOverrides.maxTokens !== undefined) {
+          extraParams.max_tokens = parentCtx.samplingOverrides.maxTokens;
+        }
+        if (parentCtx.samplingOverrides.reasoningEffort) {
+          extraParams.reasoning_effort = parentCtx.samplingOverrides.reasoningEffort;
+        }
+        if (parentCtx.samplingOverrides.temperature !== null && parentCtx.samplingOverrides.temperature !== undefined) {
+          finalSubagentTemperature = parentCtx.samplingOverrides.temperature;
+        }
       }
 
       const onEvent = (ev: SubagentLoopEvent) => {
@@ -606,6 +641,27 @@ export class SubagentManager {
             event: ev,
           });
           this.writeToSubscribers(active, payload, false);
+        } else if (ev.kind === "transcript_replace") {
+          active.liveTranscript = ev.transcript;
+          if (Array.isArray(ev.clearCallIds)) {
+            for (const cid of ev.clearCallIds) {
+              active.activeToolExecutions.delete(cid);
+            }
+          }
+          active.dirty = true;
+          this.flushRunSnapshotToDb(active, true);
+          const payload = {
+            type: "subagent_event",
+            runId,
+            conversationId: parentCtx.conversationId,
+            event: ev,
+          };
+          emitParent("subagent_event", {
+            runId,
+            conversationId: parentCtx.conversationId,
+            event: ev,
+          });
+          this.writeToSubscribers(active, payload, true);
         } else if (ev.kind === "passthrough") {
           // Forward artifact creation/update notifications without opening the panel or injecting cards
           if (ev.eventType === "artifact_created" || ev.eventType === "artifact_updated") {
@@ -618,6 +674,7 @@ export class SubagentManager {
         }
       };
 
+      let dynamicContextLimit: number | null = resolvedModel.settingRow?.ctx_length ?? null;
       loopResult = await this.runLoopImpl({
         runId,
         title: args.title,
@@ -627,18 +684,28 @@ export class SubagentManager {
           backend: resolvedModel.backend,
           modelId: resolvedModel.rawModelId,
           extraParams,
-          temperature: resolvedModel.settingRow?.temperature ?? undefined,
+          temperature: finalSubagentTemperature,
+          onConfigFix: (fixes: Record<string, any>) => {
+            if (typeof fixes.ctx_length === "number" && fixes.ctx_length > 0) {
+              dynamicContextLimit = fixes.ctx_length;
+            }
+          },
         },
         initialMessages,
         toolDefinitions,
         allowedBuiltInToolNames: allowedBuiltInNames,
         builtInCtx: subagentBuiltInCtx,
         mcpTools: allowedMcpTools,
-        contextLimit: resolvedModel.settingRow?.ctx_length ?? null,
+        contextLimit: dynamicContextLimit,
         completionReserve: resolvedModel.settingRow?.max_tokens ?? 2048,
         overflowBehavior: parentCtx.overflowBehavior,
         maxToolRounds: Math.max(1, parentCtx.settings.maxToolRounds),
-        timeoutMs: Math.max(5, parentCtx.settings.timeoutSec) * 1000,
+        timeoutMs: parentCtx.settings.timeoutSec > 0 ? Math.max(5, parentCtx.settings.timeoutSec) * 1000 : 0,
+        loopDetection: {
+          enabled: parentCtx.settings.loopDetectionEnabled !== false,
+          sensitivity: parentCtx.settings.loopDetectionSensitivity ?? "balanced",
+        },
+        interrupt: active.interrupt,
         abortController: childAbortController,
         getAbortReason: () => active.abortReason,
         onTimeout: () => {
@@ -746,6 +813,32 @@ export class SubagentManager {
       active.abortController.abort();
     }
     return true;
+  }
+
+  /**
+   * Manual "break the loop": ends the subagent's tool use and forces it to write a final report from
+   * what it has already gathered, instead of killing it like `stop`. Only valid for a running subagent.
+   */
+  public interrupt(runId: string): boolean {
+    const active = this.activeRuns.get(runId);
+    if (!active || active.isDone || active.summary.status !== "running") return false;
+    active.interrupt.request();
+    return true;
+  }
+
+  public interruptAllForConversation(conversationId: string): number {
+    let count = 0;
+    for (const active of this.activeRuns.values()) {
+      if (
+        active.summary.conversationId === conversationId &&
+        !active.isDone &&
+        active.summary.status === "running"
+      ) {
+        active.interrupt.request();
+        count++;
+      }
+    }
+    return count;
   }
 
   public stopAllForConversation(conversationId: string): number {
