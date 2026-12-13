@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, onDestroy, untrack } from "svelte";
-  import { Editor, Extension } from "@tiptap/core";
+  import { Editor, Extension, Node } from "@tiptap/core";
   import StarterKit from "@tiptap/starter-kit";
   import Placeholder from "@tiptap/extension-placeholder";
   import Link from "@tiptap/extension-link";
@@ -258,7 +258,25 @@
           return false;
         },
         "Shift-Enter": ({ editor }) => {
+          if (editor.isActive("codeBlock")) {
+            return editor.chain().focus().newlineInCode().run();
+          }
           return editor.commands.splitBlock();
+        },
+      };
+    },
+  });
+
+  const CustomText = Node.create({
+    name: "text",
+    group: "inline",
+    addStorage() {
+      return {
+        markdown: {
+          serialize(state: any, node: any) {
+            state.text(node.text);
+          },
+          parse: {},
         },
       };
     },
@@ -303,15 +321,6 @@
     }
   }
 
-  function unescapeHtmlEntities(str: string): string {
-    return str
-      .replace(/&lt;/g, "<")
-      .replace(/&gt;/g, ">")
-      .replace(/&quot;/g, '"')
-      .replace(/&#39;/g, "'")
-      .replace(/&amp;/g, "&");
-  }
-
   onMount(() => {
     if (!element) return;
 
@@ -326,7 +335,9 @@
           codeBlock: false,
           blockquote: false,
           link: false,
+          text: false,
         }),
+        CustomText,
         CustomBlockquote,
         CodeBlockLowlight.configure({
           lowlight,
@@ -344,7 +355,9 @@
           placeholder,
           emptyEditorClass: "is-editor-empty",
         }),
-        Markdown,
+        Markdown.configure({
+          html: false,
+        }),
         CustomShortcuts,
         TokenHighlight,
       ],
@@ -369,9 +382,8 @@
       onUpdate: ({ editor }) => {
         if (suppressTriggerEvents) return;
         checkAlerts(editor);
-        const rawMd =
+        const md =
           (editor.storage as any).markdown?.getMarkdown() ?? editor.getText();
-        const md = unescapeHtmlEntities(rawMd);
         if (value !== md) {
           value = md;
         }
@@ -403,8 +415,7 @@
     const ed = editor;
     if (!ed) return;
     untrack(() => {
-      const rawMd = (ed.storage as any).markdown?.getMarkdown() ?? "";
-      const currentMd = unescapeHtmlEntities(rawMd);
+      const currentMd = (ed.storage as any).markdown?.getMarkdown() ?? "";
       if (incoming !== currentMd) {
         suppressTriggerEvents = true;
         try {

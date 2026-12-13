@@ -145,12 +145,13 @@ export function buildSubagentSystemPrompt(opts: {
         scriptLines.push(`Skill "${s.name}" scripts: ${scripts.join(", ")}`);
       }
     }
-    if (fileLines.length > 0 || scriptLines.length > 0) {
+    const includeScripts = opts.allowWrites && scriptLines.length > 0;
+    if (fileLines.length > 0 || includeScripts) {
       const parts: string[] = ["ACTIVE SKILL RESOURCES:"];
       if (fileLines.length > 0) {
         parts.push(`- Read companion skill files using \`read_skill_file\` (with \`skill_name\` and \`path\`):\n  ${fileLines.join("\n  ")}`);
       }
-      if (scriptLines.length > 0) {
+      if (includeScripts) {
         parts.push(`- Execute skill scripts using \`execute_skill_script\` (with \`skill_name\`, \`script_name\`, and \`args\`):\n  ${scriptLines.join("\n  ")}`);
       }
       blocks.push(parts.join("\n"));

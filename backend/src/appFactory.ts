@@ -64,9 +64,12 @@ function isAllowedLoopbackHostHeader(hostHeader: string | undefined, port: numbe
   const normalized = hostHeader.trim().toLowerCase();
   if (port === 0) {
     return (
-      normalized.startsWith("127.0.0.1") ||
-      normalized.startsWith("localhost") ||
-      normalized.startsWith("[::1]") ||
+      normalized === "127.0.0.1" ||
+      /^127\.0\.0\.1:\d+$/.test(normalized) ||
+      normalized === "localhost" ||
+      /^localhost:\d+$/.test(normalized) ||
+      normalized === "[::1]" ||
+      /^\[::1\]:\d+$/.test(normalized) ||
       normalized === "::1"
     );
   }
@@ -167,7 +170,8 @@ export async function createBlombrainApp(opts: AppServerOptions): Promise<Fastif
     }
 
     // Check if this request is authorized by a valid upload view token or launch parameter
-    let isUploadViewAuthorized = false;
+    let isUploadLaunchAuthorized = false;
+    let isUploadViewTokenAuthorized = false;
     if (rawUrl.startsWith("/api/uploads/")) {
       const qIdx = rawUrl.indexOf("?");
       if (qIdx !== -1) {
@@ -175,17 +179,25 @@ export async function createBlombrainApp(opts: AppServerOptions): Promise<Fastif
         const viewToken = params.get("token");
         const suppliedLaunch = params.get("launch");
         if (suppliedLaunch && launchSecret && safeTokenEqual(suppliedLaunch, launchSecret)) {
-          isUploadViewAuthorized = true;
-        } else if (viewToken) {
+          isUploadLaunchAuthorized = true;
+        } else if (req.method === "GET" && viewToken) {
           const pathOnly = rawUrl.slice(0, qIdx);
-          const match = pathOnly.match(/^\/api\/uploads\/([^/?#]+)/);
-          const uploadId = match ? decodeURIComponent(match[1]) : "";
-          if (uploadId && verifyUploadViewToken(viewToken, uploadId)) {
-            isUploadViewAuthorized = true;
+          const match = pathOnly.match(/^\/api\/uploads\/([^/?#]+)$/);
+          if (match) {
+            let uploadId = "";
+            try {
+              uploadId = decodeURIComponent(match[1]);
+            } catch {
+              return reply.code(400).send({ error: { message: "Invalid upload ID encoding" } });
+            }
+            if (uploadId && verifyUploadViewToken(viewToken, uploadId)) {
+              isUploadViewTokenAuthorized = true;
+            }
           }
         }
       }
     }
+    const isUploadViewAuthorized = isUploadLaunchAuthorized || isUploadViewTokenAuthorized;
 
     if (!rawUrl.startsWith("/api")) return;
     if (rawUrl === "/api/health" || rawUrl.startsWith("/api/health?")) return;
@@ -196,7 +208,14 @@ export async function createBlombrainApp(opts: AppServerOptions): Promise<Fastif
       if (req.method === "OPTIONS") return;
       const pathOnly = rawUrl.split("?")[0];
       const match = pathOnly.match(/^\/api\/preview\/([^/]+)\//);
-      const previewToken = match ? decodeURIComponent(match[1]) : "";
+      let previewToken = "";
+      if (match) {
+        try {
+          previewToken = decodeURIComponent(match[1]);
+        } catch {
+          return reply.code(400).send({ error: { message: "Invalid preview token encoding" } });
+        }
+      }
       if (previewToken && verifyPreviewToken(previewToken)) {
         return;
       }
@@ -214,7 +233,7 @@ export async function createBlombrainApp(opts: AppServerOptions): Promise<Fastif
     if (rawUrl.startsWith("/api/instance-info")) return;
 
     if (isUploadViewAuthorized) {
-      if (launchSecret && desktopCookieToken) {
+      if (isUploadLaunchAuthorized && launchSecret && desktopCookieToken) {
         reply.setCookie("blombrain_launch", desktopCookieToken, {
           path: "/",
           httpOnly: true,

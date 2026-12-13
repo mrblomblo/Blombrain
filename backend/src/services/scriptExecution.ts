@@ -1,6 +1,9 @@
 import path from "node:path";
 import fs from "node:fs/promises";
+import fsSync from "node:fs";
+import sea from "node:sea";
 import { spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import { DATA_DIR } from "../db.js";
 import { getSkillById, resolveSkillScriptPath } from "./skills.js";
 
@@ -8,10 +11,77 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_OUTPUT_BYTES = 100_000;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+function isPackagedSeaRuntime(): boolean {
+  try {
+    if (typeof sea?.isSea === "function" && sea.isSea()) {
+      return true;
+    }
+  } catch { }
+  const exeName = path.basename(process.execPath).toLowerCase();
+  return exeName.includes("blombrain");
+}
+
+function resolveNodeExecutable(): string | null {
+  if (!isPackagedSeaRuntime()) {
+    return process.execPath;
+  }
+
+  const binName = process.platform === "win32" ? "node.exe" : "node";
+  const selfReal = (() => {
+    try {
+      return fsSync.realpathSync(process.execPath);
+    } catch {
+      return path.resolve(process.execPath);
+    }
+  })();
+
+  const candidateDirs: string[] = [];
+  const pushDir = (dir?: string) => {
+    if (!dir) return;
+    const trimmed = dir.trim();
+    if (!trimmed || candidateDirs.includes(trimmed)) return;
+    candidateDirs.push(trimmed);
+  };
+
+  pushDir(path.dirname(process.execPath));
+  for (const dir of (process.env.PATH || "").split(path.delimiter)) {
+    pushDir(dir);
+  }
+  if (process.platform === "win32") {
+    pushDir(path.join(process.env.ProgramFiles || "C:\\Program Files", "nodejs"));
+    pushDir(path.join(process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)", "nodejs"));
+  } else {
+    pushDir("/usr/local/bin");
+    pushDir("/usr/bin");
+    pushDir("/bin");
+    pushDir("/opt/homebrew/bin");
+  }
+
+  for (const dir of candidateDirs) {
+    const candidate = path.join(dir, binName);
+    try {
+      const stat = fsSync.statSync(candidate);
+      if (!stat.isFile()) continue;
+      if (process.platform !== "win32") {
+        fsSync.accessSync(candidate, fsSync.constants.X_OK);
+      }
+      const candidateReal = fsSync.realpathSync(candidate);
+      if (candidateReal === selfReal) continue;
+      return candidate;
+    } catch {
+      continue;
+    }
+  }
+
+  return null;
+}
+
 export interface ExecuteSkillScriptContext {
   conversationId: string;
   activeSkillIds: string[];
   abortSignal?: AbortSignal;
+  isSubagent?: boolean;
+  subagentAllowWrites?: boolean;
 }
 
 export async function executeSkillScriptTool(
@@ -19,6 +89,20 @@ export async function executeSkillScriptTool(
   ctx: ExecuteSkillScriptContext
 ): Promise<{ content: string; isError?: boolean }> {
   try {
+    if (ctx.isSubagent && !ctx.subagentAllowWrites) {
+      return {
+        content: JSON.stringify(
+          {
+            ok: false,
+            error: "Read-only subagents are not permitted to execute skill scripts.",
+          },
+          null,
+          2
+        ),
+        isError: true,
+      };
+    }
+
     // 1. Validate conversationId
     if (!ctx.conversationId || !UUID_REGEX.test(ctx.conversationId)) {
       throw new Error(`Invalid conversationId: ${ctx.conversationId}`);
@@ -111,6 +195,7 @@ export async function executeSkillScriptTool(
     const ext = path.extname(scriptPath).toLowerCase();
     let interpreter = "";
     let spawnArgs = [...scriptArgs];
+    let resolvedNodeDir: string | null = null;
 
     if (ext === ".sh" || ext === ".bash") {
       interpreter = "bash";
@@ -119,7 +204,14 @@ export async function executeSkillScriptTool(
       interpreter = "python3";
       spawnArgs.unshift(scriptPath);
     } else if (ext === ".js" || ext === ".mjs" || ext === ".cjs") {
-      interpreter = process.execPath;
+      const nodeExe = resolveNodeExecutable();
+      if (!nodeExe) {
+        throw new Error(
+          `Cannot execute JavaScript skill script '${resolvedScript.relPath}': packaged runtime cannot invoke itself as 'node', and no external 'node' runtime was found on PATH.`
+        );
+      }
+      interpreter = nodeExe;
+      resolvedNodeDir = path.dirname(nodeExe);
       spawnArgs.unshift(scriptPath);
     } else {
       throw new Error(`Unsupported script extension: ${ext}`);
@@ -160,8 +252,17 @@ export async function executeSkillScriptTool(
     }
 
     // 7. Setup Environment
+    const defaultSafePath =
+      process.platform === "win32"
+        ? process.env.PATH || ""
+        : "/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin";
+    const effectivePath =
+      resolvedNodeDir && !defaultSafePath.split(path.delimiter).includes(resolvedNodeDir)
+        ? [resolvedNodeDir, defaultSafePath].filter(Boolean).join(path.delimiter)
+        : defaultSafePath;
+
     const cleanEnv: NodeJS.ProcessEnv = {
-      PATH: "/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin", // basic safe path
+      PATH: effectivePath,
       HOME: workspaceDir,
       TMPDIR: path.join(workspaceDir, ".tmp"),
       CONVERSATION_ID: ctx.conversationId,
@@ -172,9 +273,14 @@ export async function executeSkillScriptTool(
       LANG: "C.UTF-8",
       LC_ALL: "C.UTF-8",
     };
+    delete cleanEnv.BLOMBRAIN_LAUNCH_SECRET;
 
     // Ensure tmp exists
     await fs.mkdir(cleanEnv.TMPDIR!, { recursive: true });
+
+    if (ctx.abortSignal?.aborted) {
+      throw new Error("Script execution aborted.");
+    }
 
     // 8. Execute
     return new Promise((resolve) => {
@@ -182,29 +288,45 @@ export async function executeSkillScriptTool(
       let stderrStr = "";
       let truncated = false;
       let timedOut = false;
+      let hardKillTimer: ReturnType<typeof setTimeout> | null = null;
+      const stdoutDecoder = new StringDecoder("utf8");
+      const stderrDecoder = new StringDecoder("utf8");
 
       const child = spawn(interpreter, spawnArgs, {
         cwd: effectiveCwd,
         env: cleanEnv,
         stdio: ["ignore", "pipe", "pipe"],
-        detached: true, // Used for process group killing on POSIX
+        detached: process.platform !== "win32", // Used for process group killing on POSIX
       });
 
       function killChildGroup(signal: NodeJS.Signals) {
-        if (child.pid) {
+        if (!child.pid) return;
+        if (process.platform === "win32") {
           try {
-            process.kill(-child.pid, signal);
+            const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+              stdio: "ignore",
+              windowsHide: true,
+            });
+            killer.on("error", () => {
+              try { child.kill(signal); } catch {}
+            });
+            killer.unref();
           } catch {
-            try {
-              child.kill(signal);
-            } catch {}
+            try { child.kill(signal); } catch {}
           }
+          return;
+        }
+        try {
+          process.kill(-child.pid, signal);
+        } catch {
+          try {
+            child.kill(signal);
+          } catch {}
         }
       }
 
-      const handleData = (chunk: Buffer, isErr: boolean) => {
-        if (truncated) return;
-        const text = chunk.toString("utf8");
+      const appendText = (text: string, isErr: boolean) => {
+        if (!text || truncated) return;
         const currentLen = stdoutStr.length + stderrStr.length;
         if (currentLen + text.length > MAX_OUTPUT_BYTES) {
           truncated = true;
@@ -217,32 +339,44 @@ export async function executeSkillScriptTool(
         }
       };
 
-      child.stdout.on("data", (chunk) => handleData(chunk, false));
-      child.stderr.on("data", (chunk) => handleData(chunk, true));
+      child.stdout.on("data", (chunk: Buffer) => appendText(stdoutDecoder.write(chunk), false));
+      child.stderr.on("data", (chunk: Buffer) => appendText(stderrDecoder.write(chunk), true));
 
       const timer = setTimeout(() => {
         timedOut = true;
         killChildGroup("SIGTERM");
-        setTimeout(() => killChildGroup("SIGKILL"), 5000).unref();
+        hardKillTimer = setTimeout(() => killChildGroup("SIGKILL"), 5000);
+        hardKillTimer.unref?.();
       }, DEFAULT_TIMEOUT_MS);
 
       const abortHandler = () => {
         killChildGroup("SIGTERM");
-        setTimeout(() => killChildGroup("SIGKILL"), 5000).unref();
+        hardKillTimer = setTimeout(() => killChildGroup("SIGKILL"), 5000);
+        hardKillTimer.unref?.();
       };
-      
+
       if (ctx.abortSignal) {
-        ctx.abortSignal.addEventListener("abort", abortHandler);
+        ctx.abortSignal.addEventListener("abort", abortHandler, { once: true });
       }
 
-      child.on("close", (code) => {
+      const cleanupListeners = () => {
         clearTimeout(timer);
+        if (hardKillTimer) {
+          clearTimeout(hardKillTimer);
+          hardKillTimer = null;
+        }
         if (ctx.abortSignal) {
           ctx.abortSignal.removeEventListener("abort", abortHandler);
         }
+      };
+
+      child.on("close", (code) => {
+        cleanupListeners();
+        appendText(stdoutDecoder.end(), false);
+        appendText(stderrDecoder.end(), true);
 
         const isError = timedOut || (code !== 0 && code !== null);
-        
+
         const resultJson = JSON.stringify({
           ok: !isError,
           exitCode: code,
@@ -260,10 +394,7 @@ export async function executeSkillScriptTool(
       });
 
       child.on("error", (err) => {
-        clearTimeout(timer);
-        if (ctx.abortSignal) {
-          ctx.abortSignal.removeEventListener("abort", abortHandler);
-        }
+        cleanupListeners();
         resolve({
           content: JSON.stringify({
             ok: false,

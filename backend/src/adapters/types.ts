@@ -131,6 +131,7 @@ export interface ApiAdapter {
   /**
    * Returns a stateful parser function that consumes raw incoming stream chunks
    * (string or Buffer) and returns zero or more parsed StreamEvents.
+   * Pass `flush = true` on EOF to flush any buffered decoder state or trailing frame.
    */
-  createStreamParser(params?: BuildRequestParams): (chunk: Buffer | string) => StreamEvent[];
+  createStreamParser(params?: BuildRequestParams): (chunk: Buffer | string, flush?: boolean) => StreamEvent[];
 }

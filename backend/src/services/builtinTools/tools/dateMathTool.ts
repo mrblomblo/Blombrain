@@ -1,4 +1,5 @@
 import type { BuiltInToolDefinition } from "../types.js";
+import { parseBooleanArg } from "./argParsers.js";
 
 type DateUnit =
     | "year"
@@ -100,7 +101,9 @@ function requireNumber(args: Record<string, any>, ...names: string[]): number {
 
 function normalizeDateUnit(input: unknown): DateUnit {
     const raw = typeof input === "string" ? input.trim().toLowerCase() : "";
-    const unit = DATE_UNIT_ALIASES[raw];
+    const unit = Object.hasOwn(DATE_UNIT_ALIASES, raw)
+        ? DATE_UNIT_ALIASES[raw]
+        : undefined;
 
     if (!unit) {
         throw new Error(
@@ -113,7 +116,9 @@ function normalizeDateUnit(input: unknown): DateUnit {
 
 function normalizeWeekday(input: unknown): number {
     const raw = typeof input === "string" ? input.trim().toLowerCase() : "";
-    const weekday = WEEKDAY_ALIASES[raw];
+    const weekday = Object.hasOwn(WEEKDAY_ALIASES, raw)
+        ? WEEKDAY_ALIASES[raw]
+        : undefined;
 
     if (weekday === undefined) {
         throw new Error(
@@ -130,6 +135,9 @@ function parseDateInput(input: unknown): Date {
     }
 
     if (typeof input === "number") {
+        if (!Number.isFinite(input)) {
+            throw new Error("Invalid date timestamp.");
+        }
         const date = new Date(input);
 
         if (Number.isNaN(date.getTime())) {
@@ -145,14 +153,67 @@ function parseDateInput(input: unknown): Date {
 
     const text = input.trim();
 
-    if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
-        return new Date(`${text}T00:00:00.000Z`);
+    const dateOnlyMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
+    if (dateOnlyMatch) {
+        const year = Number(dateOnlyMatch[1]);
+        const month = Number(dateOnlyMatch[2]);
+        const day = Number(dateOnlyMatch[3]);
+        const date = new Date(`${text}T00:00:00.000Z`);
+        if (
+            Number.isNaN(date.getTime()) ||
+            date.getUTCFullYear() !== year ||
+            date.getUTCMonth() + 1 !== month ||
+            date.getUTCDate() !== day
+        ) {
+            throw new Error(`Invalid calendar date '${text}'.`);
+        }
+        return date;
     }
 
-    if (
-        /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?$/.test(text)
-    ) {
-        return new Date(`${text.replace(" ", "T")}Z`);
+    const dateTimeMatch =
+        /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/.exec(
+            text
+        );
+    if (dateTimeMatch) {
+        const year = Number(dateTimeMatch[1]);
+        const month = Number(dateTimeMatch[2]);
+        const day = Number(dateTimeMatch[3]);
+        const hour = Number(dateTimeMatch[4]);
+        const minute = Number(dateTimeMatch[5]);
+        const second = dateTimeMatch[6] ? Number(dateTimeMatch[6]) : 0;
+        const date = new Date(`${text.replace(" ", "T")}Z`);
+        if (
+            Number.isNaN(date.getTime()) ||
+            date.getUTCFullYear() !== year ||
+            date.getUTCMonth() + 1 !== month ||
+            date.getUTCDate() !== day ||
+            date.getUTCHours() !== hour ||
+            date.getUTCMinutes() !== minute ||
+            date.getUTCSeconds() !== second
+        ) {
+            throw new Error(`Invalid calendar date '${text}'.`);
+        }
+        return date;
+    }
+
+    const isoWithTzMatch =
+        /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?Z$/i.exec(
+            text
+        );
+    if (isoWithTzMatch) {
+        const year = Number(isoWithTzMatch[1]);
+        const month = Number(isoWithTzMatch[2]);
+        const day = Number(isoWithTzMatch[3]);
+        const date = new Date(text);
+        if (
+            Number.isNaN(date.getTime()) ||
+            date.getUTCFullYear() !== year ||
+            date.getUTCMonth() + 1 !== month ||
+            date.getUTCDate() !== day
+        ) {
+            throw new Error(`Invalid calendar date '${text}'.`);
+        }
+        return date;
     }
 
     const date = new Date(text);
@@ -479,7 +540,7 @@ export const dateMathTool: BuiltInToolDefinition = {
             if (action === "next_weekday") {
                 const date = parseDateInput(args.date);
                 const targetWeekday = normalizeWeekday(args.weekday);
-                const includeCurrent = Boolean(args.include_current ?? false);
+                const includeCurrent = parseBooleanArg(args.include_current, false);
 
                 const currentWeekday = date.getUTCDay();
 

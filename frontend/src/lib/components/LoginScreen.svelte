@@ -1,6 +1,7 @@
 <script lang="ts">
   import { login } from "../stores/auth.svelte";
   import { ShieldAlert, KeyRound, ArrowRight } from "@lucide/svelte";
+  import { fade } from "svelte/transition";
 
   let password = $state("");
   let error = $state("");
@@ -22,7 +23,7 @@
 </script>
 
 <div
-  class="flex items-center justify-center min-h-screen w-screen bg-bg text-fg px-4 select-none"
+  class="flex items-center justify-center min-h-dvh w-screen bg-bg text-fg px-4 select-none"
 >
   <div
     class="w-full max-w-md p-8 bg-bg-elevated/80 backdrop-blur-md rounded-2xl border border-line shadow-2xl space-y-6"
@@ -66,7 +67,10 @@
           />
         </div>
         {#if error}
-          <p class="text-xs text-danger font-medium pt-1 animate-in fade-in-50">
+          <p
+            transition:fade={{ duration: 150 }}
+            class="text-xs text-danger font-medium pt-1"
+          >
             {error}
           </p>
         {/if}
@@ -75,7 +79,7 @@
       <button
         type="submit"
         disabled={loading || !password}
-        class="w-full py-3 px-4 rounded-xl bg-accent text-accent-fg font-semibold flex items-center justify-center gap-2 hover:bg-accent/90 disabled:opacity-50 disabled:cursor-not-allowed transition-all shadow-md active:scale-[0.99]"
+        class="w-full py-3 px-4 rounded-xl bg-accent text-accent-fg font-semibold flex items-center justify-center gap-2 hover:bg-accent/90 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition-all shadow-md active:scale-[0.99]"
       >
         {#if loading}
           <span>Verifying...</span>

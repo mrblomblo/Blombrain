@@ -8,20 +8,9 @@ import {
   deleteMessage as apiDeleteMessage,
   deleteConversation,
   branchMessage as apiBranchMessage,
-  autoNameConversation,
   stopChatCompletion,
   interruptChatCompletion,
   patchConversationTools,
-  updateConversation,
-  fetchConversationWorkspaceFiles,
-  fetchConversationWorkspaceFile,
-  fetchWorkspaceFilesByPath,
-  fetchWorkspaceFileByPath,
-  fetchConversationGitStatus,
-  fetchWorkspaceGitStatusByPath,
-  revertWorkspaceCheckpoint,
-  fetchPendingToolApprovals,
-  fetchFolders,
   deleteConversationChecklistApi,
 } from "../api";
 import { encodeToWav } from "../audio";
@@ -33,7 +22,6 @@ import type {
   ScratchpadEntryInfo,
   ConversationChecklistInfo,
   SlashToolSelection,
-  ToolExecutionEvent,
   WorkspaceApprovalMode,
   WorkspaceGitStatusResponse,
   WorkspaceSource,
@@ -43,17 +31,55 @@ import { sidePanelStore } from "./sidePanel.svelte";
 import { subagentStore } from "./subagents.svelte";
 import { settingsStore } from "./settings.svelte";
 import { getRandomUUID } from "../utils/uuid";
-import { THINK_TAG_NAMES, reconstructEditedMessageContent } from "../utils/segmentParser";
-import { registerArtifact, clearArtifactRegistry } from "../markdown";
+import { reconstructEditedMessageContent } from "../utils/segmentParser";
+import {
+  parseThinking,
+  hasUnclosedThinkTag,
+  parseClosedToolExecutionsMap,
+  finalizeStoppedMessageContent,
+  buildHistoryForModel,
+  createReconnectTokenState,
+  applyReconnectMeta,
+  applyReconnectDelta,
+  createStreamToken,
+  isStreamTokenActive,
+  findReconnectTargetMessage,
+  remapBranchSelectionsForUserMeta,
+  remapBranchSelectionsForAssistantMeta,
+  type StreamToken,
+  type ReconnectTokenState,
+} from "../utils/chatStreamHelpers";
+import {
+  isDraftEmpty,
+  resolveDraftKey,
+  loadDraftsFromStorage,
+  saveDraftToStorage,
+  removeDraftFromStorage,
+  buildAutoTitleExcerpt,
+  computeActivePath,
+  computeDeleteMessageGraph,
+  type ChatDraft,
+} from "../utils/chatDraftHelpers";
+import {
+  createApprovalPollLoop,
+  createSharedStreamCallbacks,
+  runAutoNamingTask,
+  type ChatStreamHost,
+  type StreamBufferAdapter,
+} from "./chatStreamCoordinator";
+import {
+  syncUnsavedFolderWorkspaceState,
+  refreshWorkspaceFilesState,
+  refreshExternalWorkspaceChangesState,
+  applyConversationWorkspaceUpdate,
+  applyConversationWorkspaceWriteUpdate,
+  applyConversationApprovalModeUpdate,
+  revertWorkspaceCheckpointState,
+  type ChatWorkspaceHost,
+} from "./chatWorkspaceHelpers";
+import { clearArtifactRegistry } from "../markdown";
 
-const OPEN_TAGS = THINK_TAG_NAMES.map((t) => `<${t}>`);
-const CLOSE_TAGS = THINK_TAG_NAMES.map((t) => `</${t}>`);
-
-export interface ChatDraft {
-  text: string;
-  attachments: AttachmentOut[];
-  slashTools: SlashToolSelection[];
-}
+export type { ChatDraft };
 
 export interface QueuedMessage {
   id: string;
@@ -64,199 +90,12 @@ export interface QueuedMessage {
   isEditing?: boolean;
 }
 
-const NEW_DRAFT_KEY = "__new__";
-const DRAFT_STORAGE_PREFIX = "blombrain_draft_";
-const MAX_CACHED_ATTACHMENT_AGE_MS = 23 * 60 * 60 * 1000;
 const EMPTY_ATTACHMENTS: AttachmentOut[] = [];
 const EMPTY_SLASH_TOOLS: SlashToolSelection[] = [];
 const EMPTY_QUEUED: QueuedMessage[] = [];
 
-function isDraftEmpty(draft: ChatDraft | undefined): boolean {
-  if (!draft) return true;
-  return (
-    draft.text.length === 0 &&
-    draft.attachments.length === 0 &&
-    draft.slashTools.length === 0
-  );
-}
-
 function makeId(): string {
   return getRandomUUID();
-}
-
-/**
- * Parse thinking blocks from stored assistant content.
- * Supports all tag variants in THINK_TAG_NAMES (think, thought, reason, reasoning).
- * Returns { content, thinkingContent, thinkingDone } so loaded messages
- * display the ThinkingBlock the same as streamed ones.
- */
-function parseThinking(raw: string): { content: string; thinkingContent?: string; thinkingDone?: boolean } {
-  const toolExecBlocks: string[] = [];
-  const sanitizedRaw = raw.replace(/<tool_execution>[\s\S]*?<\/tool_execution>/g, (match) => {
-    const idx = toolExecBlocks.length;
-    toolExecBlocks.push(match);
-    return `__TOOL_EXEC_${idx}__`;
-  });
-
-  const hasOpenTag = OPEN_TAGS.some((open) => sanitizedRaw.includes(open));
-  if (!hasOpenTag) {
-    let content = sanitizedRaw;
-    toolExecBlocks.forEach((te, i) => {
-      content = content.replace(`__TOOL_EXEC_${i}__`, te);
-    });
-    return { content };
-  }
-
-  const thinkBlocks: string[] = [];
-  const contentParts: string[] = [];
-  let currentlyThinking = false;
-  let currentThinkStart = -1;
-  let pos = 0;
-
-  const findNextOpen = (startPos: number) => {
-    let earliest: { pos: number; len: number } | null = null;
-    for (const open of OPEN_TAGS) {
-      const p = sanitizedRaw.indexOf(open, startPos);
-      if (p !== -1 && (!earliest || p < earliest.pos)) {
-        earliest = { pos: p, len: open.length };
-      }
-    }
-    return earliest;
-  };
-
-  const findNextClose = (startPos: number) => {
-    let earliest: { pos: number; len: number } | null = null;
-    for (const close of CLOSE_TAGS) {
-      const p = sanitizedRaw.indexOf(close, startPos);
-      if (p !== -1 && (!earliest || p < earliest.pos)) {
-        earliest = { pos: p, len: close.length };
-      }
-    }
-    return earliest;
-  };
-
-  while (pos < sanitizedRaw.length) {
-    if (!currentlyThinking) {
-      const openInfo = findNextOpen(pos);
-      if (!openInfo) {
-        contentParts.push(sanitizedRaw.slice(pos));
-        break;
-      } else {
-        contentParts.push(sanitizedRaw.slice(pos, openInfo.pos));
-        currentlyThinking = true;
-        currentThinkStart = openInfo.pos + openInfo.len;
-        pos = currentThinkStart;
-      }
-    } else {
-      const closeInfo = findNextClose(pos);
-      if (!closeInfo) {
-        thinkBlocks.push(sanitizedRaw.slice(currentThinkStart));
-        pos = sanitizedRaw.length;
-        break;
-      } else {
-        thinkBlocks.push(sanitizedRaw.slice(currentThinkStart, closeInfo.pos));
-        currentlyThinking = false;
-        pos = closeInfo.pos + closeInfo.len;
-      }
-    }
-  }
-
-  const thinkingContent = thinkBlocks.length > 0 ? thinkBlocks.join("\n\n---\n\n").trim() : undefined;
-  let content = contentParts.join("").trimStart();
-
-  // Restore tool execution blocks
-  toolExecBlocks.forEach((te, i) => {
-    content = content.replace(`__TOOL_EXEC_${i}__`, te);
-  });
-
-  return {
-    content,
-    thinkingContent,
-    thinkingDone: !currentlyThinking,
-  };
-}
-
-function hasUnclosedThinkTag(raw: string): boolean {
-  if (!raw) return false;
-  const sanitized = raw
-    .replace(/<tool_execution>[\s\S]*?<\/tool_execution>/gi, "")
-    .replace(/<router_execution>[\s\S]*?<\/router_execution>/gi, "")
-    .replace(/<context_notice>[\s\S]*?<\/context_notice>/gi, "")
-    .replace(/```[\s\S]*?```/g, "")
-    .replace(/`[^`\n]*`/g, "");
-  const rx = new RegExp(`<(\\/?)(?:${THINK_TAG_NAMES.join("|")})>`, "gi");
-  let inThink = false;
-  let match: RegExpExecArray | null;
-  while ((match = rx.exec(sanitized)) !== null) {
-    inThink = match[1] !== "/";
-  }
-  return inThink;
-}
-
-function isChildSubagentToolEvent(
-  evt: { subagentId?: string; toolName?: string } | null | undefined,
-): boolean {
-  // Parent spawn_subagent completions include subagentId to link the card to the spawned run;
-  // only non-spawn_subagent tool events carrying subagentId belong to a child subagent's own loop.
-  return Boolean(evt?.subagentId && evt.toolName !== "spawn_subagent");
-}
-
-function parseClosedToolExecutionsMap(rawContent: string): Map<string, ToolExecutionEvent> {
-  const closed = new Map<string, ToolExecutionEvent>();
-  if (!rawContent || !rawContent.includes("<tool_execution>")) return closed;
-  const rx = /<tool_execution>([\s\S]*?)<\/tool_execution>/g;
-  let match: RegExpExecArray | null;
-  while ((match = rx.exec(rawContent)) !== null) {
-    try {
-      const parsed = JSON.parse(match[1].trim()) as ToolExecutionEvent;
-      if (parsed?.callId) {
-        closed.set(parsed.callId, parsed);
-      }
-    } catch { }
-  }
-  return closed;
-}
-
-function reconcileToolExecutionsFromContent(msg: ChatMessage) {
-  if (!msg.toolExecutions || msg.toolExecutions.length === 0) return;
-  const closedMap = parseClosedToolExecutionsMap(msg.content || "");
-  if (closedMap.size === 0) return;
-  let changed = false;
-  const next = msg.toolExecutions.map((t) => {
-    const closed = closedMap.get(t.callId);
-    if (closed && (t.status === "executing" || t.status === "polling" || t.status === "awaiting_approval")) {
-      changed = true;
-      return closed;
-    }
-    return t;
-  });
-  if (changed) {
-    msg.toolExecutions = next;
-  }
-}
-
-function settleActiveToolExecutions(
-  msg: ChatMessage,
-  fallbackStatus: "completed" | "cancelled" | "error" = "cancelled",
-) {
-  if (!msg.toolExecutions || msg.toolExecutions.length === 0) return;
-  const closedMap = parseClosedToolExecutionsMap(msg.content || "");
-  let changed = false;
-  const next = msg.toolExecutions.map((t) => {
-    if (t.status === "executing" || t.status === "polling" || t.status === "awaiting_approval") {
-      changed = true;
-      const closed = closedMap.get(t.callId);
-      if (closed) return closed;
-      return {
-        ...t,
-        status: fallbackStatus,
-      };
-    }
-    return t;
-  });
-  if (changed) {
-    msg.toolExecutions = next;
-  }
 }
 
 /** Registered by App.svelte once the QueryClientProvider is mounted. */
@@ -301,77 +140,7 @@ class ChatStore {
   }
 
   constructor() {
-    this.loadDraftsFromStorage();
-  }
-
-  private loadDraftsFromStorage() {
-    if (typeof localStorage === "undefined") return;
-    try {
-      const now = Date.now();
-      const loaded: Record<string, ChatDraft> = {};
-      const keysToRemove: string[] = [];
-
-      for (let i = 0; i < localStorage.length; i++) {
-        const storageKey = localStorage.key(i);
-        if (!storageKey || !storageKey.startsWith(DRAFT_STORAGE_PREFIX)) continue;
-        const draftKey = storageKey.slice(DRAFT_STORAGE_PREFIX.length);
-        if (!draftKey) continue;
-
-        try {
-          const raw = localStorage.getItem(storageKey);
-          if (!raw) {
-            keysToRemove.push(storageKey);
-            continue;
-          }
-          const parsed = JSON.parse(raw) as Partial<ChatDraft>;
-          const text = typeof parsed.text === "string" ? parsed.text : "";
-          const attachments = Array.isArray(parsed.attachments)
-            ? parsed.attachments.filter(
-                (att): att is AttachmentOut =>
-                  Boolean(att && typeof att.id === "string" && typeof att.createdAt === "number") &&
-                  now - att.createdAt < MAX_CACHED_ATTACHMENT_AGE_MS,
-              )
-            : [];
-          const slashTools = Array.isArray(parsed.slashTools)
-            ? parsed.slashTools.filter(
-                (t): t is SlashToolSelection =>
-                  Boolean(t && typeof t.id === "string" && typeof t.name === "string" && typeof t.kind === "string"),
-              )
-            : [];
-
-          const draft: ChatDraft = { text, attachments, slashTools };
-          if (isDraftEmpty(draft)) {
-            keysToRemove.push(storageKey);
-          } else {
-            loaded[draftKey] = draft;
-          }
-        } catch {
-          keysToRemove.push(storageKey);
-        }
-      }
-
-      for (const k of keysToRemove) {
-        try {
-          localStorage.removeItem(k);
-        } catch { }
-      }
-
-      this.drafts = loaded;
-    } catch { }
-  }
-
-  private saveDraftToStorage(key: string, draft: ChatDraft) {
-    if (typeof localStorage === "undefined") return;
-    try {
-      localStorage.setItem(`${DRAFT_STORAGE_PREFIX}${key}`, JSON.stringify(draft));
-    } catch { }
-  }
-
-  private removeDraftFromStorage(key: string) {
-    if (typeof localStorage === "undefined") return;
-    try {
-      localStorage.removeItem(`${DRAFT_STORAGE_PREFIX}${key}`);
-    } catch { }
+    this.drafts = loadDraftsFromStorage();
   }
 
   private updateDraft(key: string, next: ChatDraft) {
@@ -381,18 +150,18 @@ class ChatStore {
         delete copy[key];
         this.drafts = copy;
       }
-      this.removeDraftFromStorage(key);
+      removeDraftFromStorage(key);
     } else {
       this.drafts = {
         ...this.drafts,
         [key]: next,
       };
-      this.saveDraftToStorage(key, next);
+      saveDraftToStorage(key, next);
     }
   }
 
   get currentDraftKey(): string {
-    return this.activeConversationId ?? NEW_DRAFT_KEY;
+    return resolveDraftKey(this.activeConversationId);
   }
 
   get draftText(): string {
@@ -446,13 +215,13 @@ class ChatStore {
   }
 
   clearDraft(convId?: string | null) {
-    const key = convId === undefined ? this.currentDraftKey : (convId ?? NEW_DRAFT_KEY);
+    const key = resolveDraftKey(this.activeConversationId, convId);
     if (this.drafts[key] !== undefined) {
       const copy = { ...this.drafts };
       delete copy[key];
       this.drafts = copy;
     }
-    this.removeDraftFromStorage(key);
+    removeDraftFromStorage(key);
   }
 
   get queuedMessages(): QueuedMessage[] {
@@ -620,7 +389,7 @@ class ChatStore {
   }
 
   clearQueuedMessages(convId?: string | null) {
-    const key = convId === undefined ? this.currentDraftKey : (convId ?? NEW_DRAFT_KEY);
+    const key = resolveDraftKey(this.activeConversationId, convId);
     if (this.queuedByChat[key] !== undefined) {
       const copy = { ...this.queuedByChat };
       delete copy[key];
@@ -692,6 +461,8 @@ class ChatStore {
   private abortController: AbortController | null = null;
   private streamingConvId: string | null = null;
   private streamingAssistantId: string | null = null;
+  private activeStreamToken: StreamToken | null = null;
+  private conversationLoadSeq = 0;
   private autoNameController: AbortController | null = null;
   private submittedApprovalCallIds = new Set<string>();
 
@@ -730,31 +501,7 @@ class ChatStore {
    * by walking from root to leaf according to branchSelections.
    */
   get activePath(): ChatMessage[] {
-    if (this.messages.length === 0) return [];
-    const result: ChatMessage[] = [];
-    let currentParent: string | null = null;
-    // Safety limit to avoid infinite loops if the conversation tree is malformed
-    let safetyCounter = 0;
-
-    while (safetyCounter < 1000) {
-      safetyCounter++;
-      // Find all children of currentParent
-      const children = this.messages.filter((m) => (m.parentId ?? null) === currentParent);
-      if (children.length === 0) break;
-
-      const pKey: string = currentParent ?? "ROOT";
-      const selectedId: string | undefined = this.branchSelections[pKey];
-
-      // Pick selected child or fallback to most recent (highest createdAt / last in array)
-      let selectedChild: ChatMessage | undefined = children.find((c) => c.id === selectedId);
-      if (!selectedChild) {
-        selectedChild = children[children.length - 1];
-      }
-
-      result.push(selectedChild);
-      currentParent = selectedChild.id;
-    }
-    return result;
+    return computeActivePath(this.messages, this.branchSelections);
   }
 
   setModel(modelId: string) {
@@ -813,8 +560,10 @@ class ChatStore {
   /** Load a persisted conversation into the main pane. */
   async loadConversation(summary: ConversationSummary) {
     if (this.isStreaming) return;
+    const loadSeq = ++this.conversationLoadSeq;
     try {
       const detail = await fetchConversation(summary.id);
+      if (loadSeq !== this.conversationLoadSeq || this.isStreaming) return;
       this.messages = detail.messages.map((m) => {
         if (m.role === "assistant" && m.content) {
           const parsed = parseThinking(m.content);
@@ -870,6 +619,7 @@ class ChatStore {
       this.effectiveWorkspaceApprovalMode = detail.effectiveWorkspaceApprovalMode ?? "auto";
       this.workspaceSource = detail.workspaceSource ?? null;
       this.workspaceFiles = [];
+      this.workspaceGitStatus = null;
       void this.refreshWorkspaceFiles(detail.id);
       if (detail.model) this.selectedModel = detail.model;
       this.loadBranchSelections(detail.id);
@@ -878,23 +628,24 @@ class ChatStore {
       subagentStore.setConversationRuns(detail.id, detail.subagents ?? []);
 
       // Check if this conversation is actively generating on the backend
-      const lastMsg = this.messages.length > 0 ? this.messages[this.messages.length - 1] : undefined;
-      const isGenerating =
-        (detail as any).isGenerating ||
-        (lastMsg?.role === "assistant" && (lastMsg as any).streaming === true);
-
-      if (isGenerating && lastMsg && lastMsg.role === "assistant") {
+      const reconnectTarget = findReconnectTargetMessage(this.messages, detail);
+      if (detail.isGenerating || reconnectTarget) {
         subagentStore.attachRunningStreams();
-        await this.reconnectAssistantResponse(lastMsg);
+      }
+      if (reconnectTarget) {
+        await this.reconnectAssistantResponse(reconnectTarget);
       }
     } catch (err) {
-      console.error("[chatStore] failed to load conversation:", err);
+      if (loadSeq === this.conversationLoadSeq) {
+        console.error("[chatStore] failed to load conversation:", err);
+      }
     }
   }
 
   /** Start a fresh, empty chat (optionally scoped inside a folder). */
   newConversation(folderId: string | null = null) {
     if (this.isStreaming) return;
+    this.conversationLoadSeq += 1;
     this.messages = [];
     this.activeConversationId = null;
     this.activeFolderId = folderId;
@@ -921,6 +672,8 @@ class ChatStore {
     this.effectiveWorkspaceApprovalMode = "auto";
     this.workspaceSource = null;
     this.workspaceFiles = [];
+    this.workspaceGitStatus = null;
+    this.activeStreamToken = null;
     this.streamingConvId = null;
     this.streamingAssistantId = null;
     sidePanelStore.resetForConversationSwitch();
@@ -931,113 +684,89 @@ class ChatStore {
     }
   }
 
+  private workspaceHost(): ChatWorkspaceHost {
+    const store = this;
+    return {
+      get activeConversationId() {
+        return store.activeConversationId;
+      },
+      get activeFolderId() {
+        return store.activeFolderId;
+      },
+      get conversationWorkspacePath() {
+        return store.conversationWorkspacePath;
+      },
+      set conversationWorkspacePath(v) {
+        store.conversationWorkspacePath = v;
+      },
+      get conversationWorkspaceWriteEnabled() {
+        return store.conversationWorkspaceWriteEnabled;
+      },
+      set conversationWorkspaceWriteEnabled(v) {
+        store.conversationWorkspaceWriteEnabled = v;
+      },
+      get conversationWorkspaceApprovalMode() {
+        return store.conversationWorkspaceApprovalMode;
+      },
+      set conversationWorkspaceApprovalMode(v) {
+        store.conversationWorkspaceApprovalMode = v;
+      },
+      get effectiveWorkspacePath() {
+        return store.effectiveWorkspacePath;
+      },
+      set effectiveWorkspacePath(v) {
+        store.effectiveWorkspacePath = v;
+      },
+      get effectiveWorkspaceWriteEnabled() {
+        return store.effectiveWorkspaceWriteEnabled;
+      },
+      set effectiveWorkspaceWriteEnabled(v) {
+        store.effectiveWorkspaceWriteEnabled = v;
+      },
+      get effectiveWorkspaceApprovalMode() {
+        return store.effectiveWorkspaceApprovalMode;
+      },
+      set effectiveWorkspaceApprovalMode(v) {
+        store.effectiveWorkspaceApprovalMode = v;
+      },
+      get workspaceSource() {
+        return store.workspaceSource;
+      },
+      set workspaceSource(v) {
+        store.workspaceSource = v;
+      },
+      get workspaceFiles() {
+        return store.workspaceFiles;
+      },
+      set workspaceFiles(v) {
+        store.workspaceFiles = v;
+      },
+      get workspaceGitStatus() {
+        return store.workspaceGitStatus;
+      },
+      set workspaceGitStatus(v) {
+        store.workspaceGitStatus = v;
+      },
+      get messages() {
+        return store.messages;
+      },
+      invalidateConversations: () => {
+        _invalidateConversations?.();
+      },
+    };
+  }
+
   async syncUnsavedFolderWorkspace(folderId: string | null) {
-    if (!folderId) return;
-    try {
-      const folders = await fetchFolders();
-      if (this.activeConversationId !== null || this.activeFolderId !== folderId) return;
-      if (this.conversationWorkspacePath) return;
-      const folder = folders.find((f) => f.id === folderId);
-      if (folder?.workspacePath) {
-        this.effectiveWorkspacePath = folder.workspacePath;
-        this.effectiveWorkspaceWriteEnabled = Boolean(folder.workspaceWriteEnabled);
-        this.effectiveWorkspaceApprovalMode = folder.workspaceApprovalMode ?? "auto";
-        this.workspaceSource = "folder";
-        try {
-          const res = await fetchWorkspaceFilesByPath(folder.workspacePath);
-          if (this.activeConversationId === null && this.effectiveWorkspacePath === folder.workspacePath) {
-            this.workspaceFiles = res.files ?? [];
-          }
-        } catch {
-          this.workspaceFiles = [];
-        }
-      } else {
-        this.effectiveWorkspacePath = null;
-        this.effectiveWorkspaceWriteEnabled = false;
-        this.effectiveWorkspaceApprovalMode = "auto";
-        this.workspaceSource = null;
-        this.workspaceFiles = [];
-      }
-    } catch { }
+    await syncUnsavedFolderWorkspaceState(this.workspaceHost(), folderId);
   }
 
   async refreshWorkspaceFiles(convId: string | null = this.activeConversationId) {
-    if (!convId) {
-      if (this.conversationWorkspacePath) {
-        try {
-          const res = await fetchWorkspaceFilesByPath(this.conversationWorkspacePath);
-          if (this.activeConversationId === null) {
-            this.workspaceFiles = res.files ?? [];
-            if (res.effectiveWorkspacePath) {
-              this.conversationWorkspacePath = res.effectiveWorkspacePath;
-              this.effectiveWorkspacePath = res.effectiveWorkspacePath;
-            }
-            fetchWorkspaceGitStatusByPath(this.effectiveWorkspacePath ?? this.conversationWorkspacePath)
-              .then((gs) => {
-                if (this.activeConversationId === null) this.workspaceGitStatus = gs;
-              })
-              .catch(() => {
-                this.workspaceGitStatus = null;
-              });
-          }
-        } catch (err) {
-          console.warn("[chatStore] failed to refresh unsaved workspace files:", err);
-          this.workspaceFiles = [];
-          this.workspaceGitStatus = null;
-        }
-      } else if (this.activeFolderId) {
-        await this.syncUnsavedFolderWorkspace(this.activeFolderId);
-      } else {
-        this.workspaceFiles = [];
-        this.workspaceGitStatus = null;
-      }
-      return;
-    }
-    try {
-      const res = await fetchConversationWorkspaceFiles(convId);
-      if (this.activeConversationId !== convId) return;
-      this.workspaceFiles = res.files ?? [];
-      this.effectiveWorkspacePath = res.effectiveWorkspacePath ?? null;
-      this.effectiveWorkspaceWriteEnabled = Boolean(res.workspaceWriteEnabled);
-      if (res.workspaceApprovalMode) {
-        this.effectiveWorkspaceApprovalMode = res.workspaceApprovalMode;
-      }
-      this.workspaceSource = res.workspaceSource ?? null;
-      if (this.effectiveWorkspacePath) {
-        fetchConversationGitStatus(convId)
-          .then((gs) => {
-            if (this.activeConversationId === convId) this.workspaceGitStatus = gs;
-          })
-          .catch(() => {
-            if (this.activeConversationId === convId) this.workspaceGitStatus = null;
-          });
-      } else {
-        this.workspaceGitStatus = null;
-      }
-    } catch (err) {
-      console.warn("[chatStore] failed to refresh workspace files:", err);
-    }
+    await refreshWorkspaceFilesState(this.workspaceHost(), convId);
   }
 
   /** Called on window focus / visibility return to pick up external workspace edits cleanly. */
   async refreshExternalWorkspaceChanges() {
-    if (!this.effectiveWorkspacePath) return;
-    await this.refreshWorkspaceFiles(this.activeConversationId);
-    if (artifactStore.isOpen && artifactStore.activeId) {
-      if (artifactStore.activeId.startsWith("workspace:")) {
-        const relPath = artifactStore.activeId.slice("workspace:".length);
-        try {
-          const preview = this.activeConversationId
-            ? await fetchConversationWorkspaceFile(this.activeConversationId, relPath)
-            : await fetchWorkspaceFileByPath(this.effectiveWorkspacePath, relPath);
-          if (artifactStore.activeId === `workspace:${relPath}`) {
-            artifactStore.code = preview.content;
-          }
-        } catch { }
-      } else {
-        await artifactStore.refreshArtifactContent(artifactStore.activeId);
-      }
-    }
+    await refreshExternalWorkspaceChangesState(this.workspaceHost());
   }
 
   async setConversationWorkspace(
@@ -1045,127 +774,27 @@ class ChatStore {
     workspaceWriteEnabled: boolean = false,
     workspaceApprovalMode: WorkspaceApprovalMode = this.effectiveWorkspaceApprovalMode,
   ) {
-    const cleanPath = workspacePath?.trim() || null;
-    if (this.activeConversationId) {
-      const updated = await updateConversation(this.activeConversationId, {
-        workspacePath: cleanPath,
-        workspaceWriteEnabled: cleanPath ? workspaceWriteEnabled : false,
-        workspaceApprovalMode: cleanPath ? workspaceApprovalMode : "auto",
-      });
-      this.conversationWorkspacePath = updated.workspacePath ?? null;
-      this.conversationWorkspaceWriteEnabled = Boolean(updated.workspaceWriteEnabled);
-      this.conversationWorkspaceApprovalMode = updated.workspaceApprovalMode ?? "auto";
-      this.effectiveWorkspacePath = updated.effectiveWorkspacePath ?? null;
-      this.effectiveWorkspaceWriteEnabled = Boolean(updated.effectiveWorkspaceWriteEnabled);
-      this.effectiveWorkspaceApprovalMode = updated.effectiveWorkspaceApprovalMode ?? "auto";
-      this.workspaceSource = updated.workspaceSource ?? null;
-      await this.refreshWorkspaceFiles(this.activeConversationId);
-      _invalidateConversations?.();
-    } else {
-      if (cleanPath) {
-        // Validate directory & fetch file index immediately even on an unsaved new chat
-        const res = await fetchWorkspaceFilesByPath(cleanPath);
-        const resolvedPath = res.effectiveWorkspacePath || cleanPath;
-        this.conversationWorkspacePath = resolvedPath;
-        this.conversationWorkspaceWriteEnabled = Boolean(workspaceWriteEnabled);
-        this.conversationWorkspaceApprovalMode = workspaceApprovalMode;
-        this.effectiveWorkspacePath = resolvedPath;
-        this.effectiveWorkspaceWriteEnabled = Boolean(workspaceWriteEnabled);
-        this.effectiveWorkspaceApprovalMode = workspaceApprovalMode;
-        this.workspaceSource = "conversation";
-        this.workspaceFiles = res.files ?? [];
-      } else {
-        this.conversationWorkspacePath = null;
-        this.conversationWorkspaceWriteEnabled = false;
-        this.conversationWorkspaceApprovalMode = "auto";
-        this.workspaceFiles = [];
-        if (this.activeFolderId) {
-          await this.syncUnsavedFolderWorkspace(this.activeFolderId);
-        } else {
-          this.effectiveWorkspacePath = null;
-          this.effectiveWorkspaceWriteEnabled = false;
-          this.effectiveWorkspaceApprovalMode = "auto";
-          this.workspaceSource = null;
-        }
-      }
-    }
+    await applyConversationWorkspaceUpdate(
+      this.workspaceHost(),
+      workspacePath,
+      workspaceWriteEnabled,
+      workspaceApprovalMode,
+    );
   }
 
   async setConversationWorkspaceWriteEnabled(
     writeEnabled: boolean,
     approvalMode: WorkspaceApprovalMode = this.effectiveWorkspaceApprovalMode,
   ) {
-    if (this.activeConversationId) {
-      const patch =
-        !this.conversationWorkspacePath &&
-        this.workspaceSource === "folder" &&
-        this.effectiveWorkspacePath
-          ? {
-              workspacePath: this.effectiveWorkspacePath,
-              workspaceWriteEnabled: writeEnabled,
-              workspaceApprovalMode: approvalMode,
-            }
-          : {
-              workspaceWriteEnabled: writeEnabled,
-              workspaceApprovalMode: approvalMode,
-            };
-      const updated = await updateConversation(this.activeConversationId, patch);
-      this.conversationWorkspacePath = updated.workspacePath ?? null;
-      this.conversationWorkspaceWriteEnabled = Boolean(updated.workspaceWriteEnabled);
-      this.conversationWorkspaceApprovalMode = updated.workspaceApprovalMode ?? "auto";
-      this.effectiveWorkspacePath = updated.effectiveWorkspacePath ?? null;
-      this.effectiveWorkspaceWriteEnabled = Boolean(updated.effectiveWorkspaceWriteEnabled);
-      this.effectiveWorkspaceApprovalMode = updated.effectiveWorkspaceApprovalMode ?? "auto";
-      this.workspaceSource = updated.workspaceSource ?? null;
-      _invalidateConversations?.();
-    } else if (this.effectiveWorkspacePath) {
-      if (!this.conversationWorkspacePath) {
-        this.conversationWorkspacePath = this.effectiveWorkspacePath;
-        this.workspaceSource = "conversation";
-      }
-      this.conversationWorkspaceWriteEnabled = writeEnabled;
-      this.conversationWorkspaceApprovalMode = approvalMode;
-      this.effectiveWorkspaceWriteEnabled = writeEnabled;
-      this.effectiveWorkspaceApprovalMode = approvalMode;
-    }
+    await applyConversationWorkspaceWriteUpdate(
+      this.workspaceHost(),
+      writeEnabled,
+      approvalMode,
+    );
   }
 
   async setConversationApprovalMode(approvalMode: WorkspaceApprovalMode) {
-    if (this.activeConversationId) {
-      const patch =
-        !this.conversationWorkspacePath &&
-        this.workspaceSource === "folder" &&
-        this.effectiveWorkspacePath
-          ? {
-              workspacePath: this.effectiveWorkspacePath,
-              workspaceWriteEnabled: this.effectiveWorkspaceWriteEnabled,
-              workspaceApprovalMode: approvalMode,
-            }
-          : {
-              workspaceApprovalMode: approvalMode,
-            };
-      const updated = await updateConversation(this.activeConversationId, patch);
-      this.conversationWorkspacePath = updated.workspacePath ?? null;
-      this.conversationWorkspaceWriteEnabled = Boolean(updated.workspaceWriteEnabled);
-      this.conversationWorkspaceApprovalMode = updated.workspaceApprovalMode ?? "auto";
-      this.effectiveWorkspacePath = updated.effectiveWorkspacePath ?? null;
-      this.effectiveWorkspaceWriteEnabled = Boolean(updated.effectiveWorkspaceWriteEnabled);
-      this.effectiveWorkspaceApprovalMode = updated.effectiveWorkspaceApprovalMode ?? "auto";
-      this.workspaceSource = updated.workspaceSource ?? null;
-      _invalidateConversations?.();
-    } else {
-      if (
-        !this.conversationWorkspacePath &&
-        this.workspaceSource === "folder" &&
-        this.effectiveWorkspacePath
-      ) {
-        this.conversationWorkspacePath = this.effectiveWorkspacePath;
-        this.conversationWorkspaceWriteEnabled = this.effectiveWorkspaceWriteEnabled;
-        this.workspaceSource = "conversation";
-      }
-      this.conversationWorkspaceApprovalMode = approvalMode;
-      this.effectiveWorkspaceApprovalMode = approvalMode;
-    }
+    await applyConversationApprovalModeUpdate(this.workspaceHost(), approvalMode);
   }
 
   markToolApprovalSubmitted(
@@ -1205,38 +834,7 @@ class ChatStore {
   }
 
   async revertCheckpoint(checkpointId: string, callId?: string | null) {
-    if (!this.activeConversationId) return;
-    await revertWorkspaceCheckpoint(this.activeConversationId, checkpointId);
-    subagentStore.markCheckpointReverted(checkpointId, callId);
-    for (const msg of this.messages) {
-      if (msg.toolExecutions) {
-        for (const te of msg.toolExecutions) {
-          if (te.checkpointId === checkpointId || (callId && te.callId === callId)) {
-            te.reverted = true;
-          }
-        }
-      }
-      if (msg.content && msg.content.includes("<tool_execution>")) {
-        msg.content = msg.content.replace(
-          /<tool_execution>([\s\S]*?)<\/tool_execution>/g,
-          (full, jsonStr) => {
-            try {
-              const parsed = JSON.parse(jsonStr);
-              if (parsed.checkpointId === checkpointId || (callId && parsed.callId === callId)) {
-                parsed.reverted = true;
-                return `<tool_execution>${JSON.stringify(parsed)}</tool_execution>`;
-              }
-            } catch { }
-            return full;
-          },
-        );
-      }
-    }
-    await this.refreshWorkspaceFiles(this.activeConversationId);
-    await artifactStore.loadConversationArtifacts(this.activeConversationId);
-    if (artifactStore.isOpen && artifactStore.activeId && !artifactStore.activeId.startsWith("workspace:")) {
-      await artifactStore.refreshArtifactContent(artifactStore.activeId);
-    }
+    await revertWorkspaceCheckpointState(this.workspaceHost(), checkpointId, callId);
   }
 
   openFolder(folderId: string) {
@@ -1335,9 +933,15 @@ class ChatStore {
 
   /** Edit a message content in place (Save option) */
   async editMessage(msgId: string, newContent: string, attachmentIds?: string[]) {
-    if (!this.activeConversationId) return;
+    if (this.isStreaming || !this.activeConversationId) return;
+    const convId = this.activeConversationId;
     const msg = this.messages.find((m) => m.id === msgId);
     if (!msg) return;
+
+    const prevContent = msg.content;
+    const prevThinkingContent = msg.thinkingContent;
+    const prevThinkingDone = msg.thinkingDone;
+    const prevAttachments = msg.attachments;
 
     const contentToSave =
       msg.role === "assistant"
@@ -1352,107 +956,48 @@ class ChatStore {
     }
 
     try {
-      const updated = await patchMessage(this.activeConversationId, msgId, contentToSave, attachmentIds);
+      const updated = await patchMessage(convId, msgId, contentToSave, attachmentIds);
+      if (this.activeConversationId !== convId) return;
       msg.attachments = updated.attachments;
     } catch (err) {
+      msg.content = prevContent;
+      msg.thinkingContent = prevThinkingContent;
+      msg.thinkingDone = prevThinkingDone;
+      msg.attachments = prevAttachments;
       console.error("[chatStore] failed to edit message:", err);
     }
   }
 
   /** Delete a message and reconnect the remaining conversation. */
   async deleteMessage(msgId: string) {
-    if (!this.activeConversationId) return;
+    if (this.isStreaming || !this.activeConversationId) return;
     const convId = this.activeConversationId;
     const target = this.messages.find((m) => m.id === msgId);
     if (!target) return;
 
     // Snapshot active continuation survivor before deleting/reparenting
     const priorActivePath = this.activePath;
-    const targetIdxInPath = priorActivePath.findIndex((m) => m.id === msgId);
-    let activeContinuationSurvivorId: string | undefined;
-    if (target.role === "user" && targetIdxInPath !== -1) {
-      const nextInPath = priorActivePath[targetIdxInPath + 1];
-      if (nextInPath?.role === "assistant") {
-        activeContinuationSurvivorId = priorActivePath[targetIdxInPath + 2]?.id;
-      } else if (nextInPath) {
-        activeContinuationSurvivorId = nextInPath.id;
-      }
-    }
 
     try {
       await apiDeleteMessage(convId, msgId);
     } catch (err) {
-      console.warn("[chatStore] backend delete message call failed, removing locally anyway:", err);
+      console.error("[chatStore] backend delete message call failed, preserving local state:", err);
+      return;
     }
 
+    if (this.activeConversationId !== convId || this.isStreaming) return;
+
     try {
-      const deletedIds = new Set<string>();
+      const nextGraph = computeDeleteMessageGraph({
+        messages: this.messages,
+        branchSelections: this.branchSelections,
+        targetMsgId: msgId,
+        priorActivePath,
+      });
+      if (!nextGraph) return;
 
-      if (target.role === "user") {
-        const newParentId = target.parentId ?? null;
-        const childAssts = this.messages.filter(
-          (m) => m.parentId === msgId && m.role === "assistant",
-        );
-
-        deletedIds.add(msgId);
-
-        if (childAssts.length > 0) {
-          // Each assistant branch: lift its children up to the user msg's parent,
-          // then mark the assistant itself for deletion.
-          for (const asst of childAssts) {
-            for (const m of this.messages) {
-              if (m.parentId === asst.id) {
-                m.parentId = newParentId;
-              }
-            }
-            deletedIds.add(asst.id);
-          }
-        } else {
-          // No assistant branches: reparent any direct children up to the user's parent.
-          for (const m of this.messages) {
-            if (m.parentId === msgId) {
-              m.parentId = newParentId;
-            }
-          }
-        }
-      } else {
-        // Assistant message: delete it and ALL descendants (full subtree),
-        // matching the backend's recursive CTE delete.
-        deletedIds.add(msgId);
-        const queue = [msgId];
-        while (queue.length > 0) {
-          const parentId = queue.shift()!;
-          for (const m of this.messages) {
-            if (m.parentId === parentId && !deletedIds.has(m.id)) {
-              deletedIds.add(m.id);
-              queue.push(m.id);
-            }
-          }
-        }
-      }
-
-      this.messages = this.messages.filter((m) => !deletedIds.has(m.id));
-
-      // Clean up branch selections pointing at deleted messages OR keyed by
-      // deleted parents (e.g. the deleted user msg id, or deleted assistant ids).
-      const updatedSelections: Record<string, string> = {};
-      for (const [pKey, childId] of Object.entries(this.branchSelections)) {
-        if (!deletedIds.has(childId) && !deletedIds.has(pKey)) {
-          updatedSelections[pKey] = childId;
-        }
-      }
-
-      // Preserve the active branch continuation for reparented children
-      if (
-        target.role === "user" &&
-        activeContinuationSurvivorId &&
-        !deletedIds.has(activeContinuationSurvivorId)
-      ) {
-        const pKey = target.parentId ?? "ROOT";
-        updatedSelections[pKey] = activeContinuationSurvivorId;
-      }
-
-      this.branchSelections = updatedSelections;
+      this.messages = nextGraph.messages;
+      this.branchSelections = nextGraph.branchSelections;
       this.saveBranchSelections();
 
       if (this.messages.length === 0) {
@@ -1558,6 +1103,7 @@ class ChatStore {
     injectedTools?: SlashToolSelection[],
   ) {
     if (!this.selectedModel) return;
+    this.conversationLoadSeq += 1;
     const attachmentIds = userAttachments.map((a) => a.id);
 
     // Find current active leaf to set as parentId for the new user message
@@ -1585,10 +1131,7 @@ class ChatStore {
     if (!this.activeConversationId) {
       isNewConv = true;
       try {
-        const words = trimmed.split(/\s+/);
-        let excerpt = words.slice(0, 8).join(" ");
-        if (excerpt.length > 60) excerpt = excerpt.slice(0, 57) + "…";
-        if (!excerpt) excerpt = "Attachment";
+        const excerpt = buildAutoTitleExcerpt(trimmed);
         const targetFolderId = this.activeFolderId;
         const conv = await createConversation({
           title: excerpt,
@@ -1659,87 +1202,128 @@ class ChatStore {
   }
 
   private triggerAutoNaming(conversationId: string, userContent: string, activeModelId: string) {
-    const mode = settingsStore.autoNameMode;
-    if (mode === "first_words") return;
-
-    let targetModelId = activeModelId;
-    if (mode === "designated_model" && settingsStore.autoNameModel) {
-      targetModelId = settingsStore.autoNameModel;
-    }
-
-    if (this.autoNameController) {
-      this.autoNameController.abort();
-    }
-    const controller = new AbortController();
-    this.autoNameController = controller;
-
-    const applyTitle = (title: string) => {
-      if (title) {
-        if (this.activeConversationId === conversationId) {
+    this.autoNameController = runAutoNamingTask({
+      conversationId,
+      userContent,
+      activeModelId,
+      autoNameMode: settingsStore.autoNameMode,
+      autoNameModel: settingsStore.autoNameModel,
+      previousController: this.autoNameController,
+      isStreaming: () => this.isStreaming,
+      onTitleApplied: (convId, title) => {
+        if (this.activeConversationId === convId) {
           this.activeConversationTitle = title;
         }
         _invalidateConversations?.();
-      }
-    };
+      },
+    });
+  }
 
-    const sameBackend = targetModelId.split(":")[0] === activeModelId.split(":")[0];
+  private applyStreamMeta(
+    meta: {
+      conversationId: string;
+      title: string;
+      isNew: boolean;
+      userMessageId: string;
+      assistantMessageId: string;
+      isReconnect?: boolean;
+      stats?: import("../types").ResponseStats;
+    },
+    ids: { currentUserId: string; currentAsstId: string },
+  ) {
+    if (meta.conversationId) {
+      subagentStore.bindConversationId(meta.conversationId);
+    }
 
-    const waitForStreamFinish = async () => {
-      if (!this.isStreaming) return;
-      await new Promise<void>((resolve) => {
-        const checkDone = setInterval(() => {
-          if (!this.isStreaming || controller.signal.aborted) {
-            clearInterval(checkDone);
-            resolve();
-          }
-        }, 250);
-      });
-    };
+    // Update user message ID in reactive state array if it changed
+    const uMsg = this.messages.find((m) => m.id === ids.currentUserId);
+    if (uMsg && uMsg.id !== meta.userMessageId) {
+      const oldUserId = ids.currentUserId;
+      uMsg.id = meta.userMessageId;
+      ids.currentUserId = meta.userMessageId;
 
-    const performAutoName = async () => {
-      // When targeting the same backend as the active chat stream, wait for the main
-      // response to finish first so local single-model servers don't queue or thrash KV cache.
-      if (sameBackend) {
-        await waitForStreamFinish();
-        if (controller.signal.aborted) return;
-        try {
-          const res = await autoNameConversation(conversationId, userContent, targetModelId, controller.signal);
-          applyTitle(res.title);
-        } catch (err) {
-          if (!controller.signal.aborted) {
-            console.error("[chatStore] Auto-naming failed:", err);
-          }
-        }
-        return;
-      }
+      this.branchSelections = remapBranchSelectionsForUserMeta(
+        this.branchSelections,
+        oldUserId,
+        meta.userMessageId,
+        uMsg.parentId,
+      );
 
-      // Separate designated backend: try parallel attempt after a 50ms head-start
-      await new Promise((r) => setTimeout(r, 50));
-      if (controller.signal.aborted) return;
-
-      try {
-        const res = await autoNameConversation(conversationId, userContent, targetModelId, controller.signal);
-        applyTitle(res.title);
-        return;
-      } catch (err) {
-        if (controller.signal.aborted) return;
-        console.info("[chatStore] Parallel auto-naming failed/rejected, will retry after response completes:", err);
-      }
-
-      await waitForStreamFinish();
-      if (controller.signal.aborted) return;
-
-      try {
-        const res = await autoNameConversation(conversationId, userContent, targetModelId, controller.signal);
-        applyTitle(res.title);
-      } catch (fallbackErr) {
-        if (!controller.signal.aborted) {
-          console.error("[chatStore] Sequential auto-naming failed:", fallbackErr);
+      // Update parentId references on children (e.g. assistant)
+      for (const m of this.messages) {
+        if ((m.parentId ?? null) === oldUserId) {
+          m.parentId = meta.userMessageId;
         }
       }
-    };
+    }
 
-    performAutoName();
+    // Update assistant message ID in reactive state array if it changed
+    const aMsg = this.messages.find((m) => m.id === ids.currentAsstId);
+    if (aMsg) {
+      const oldAsstId = ids.currentAsstId;
+      if (aMsg.id !== meta.assistantMessageId) {
+        aMsg.id = meta.assistantMessageId;
+        ids.currentAsstId = meta.assistantMessageId;
+        this.streamingAssistantId = meta.assistantMessageId;
+        this.branchSelections = remapBranchSelectionsForAssistantMeta(
+          this.branchSelections,
+          oldAsstId,
+          meta.assistantMessageId,
+          aMsg.parentId,
+        );
+      }
+      if (meta.stats) aMsg.stats = meta.stats;
+    }
+
+    this.activeConversationId = meta.conversationId;
+    if (
+      !meta.isReconnect ||
+      (meta.title && meta.title !== "Chat") ||
+      this.activeConversationTitle === "New conversation"
+    ) {
+      this.activeConversationTitle = meta.title;
+    }
+    this.streamingConvId = meta.conversationId;
+    this.saveBranchSelections();
+    _invalidateConversations?.();
+  }
+
+  private streamHost(): ChatStreamHost {
+    return {
+      getMessages: () => this.messages,
+      getActiveConversationId: () => this.activeConversationId,
+      getStreamingConversationId: () => this.streamingConvId,
+      getEffectiveWorkspacePath: () => this.effectiveWorkspacePath,
+      getCurrentDraftKey: () => this.currentDraftKey,
+      isStreaming: () => this.isStreaming,
+      wasAborted: () => this.wasAborted,
+      hasSubmittedApproval: (callId) => this.submittedApprovalCallIds.has(callId),
+      clearSubmittedApproval: (callId) => {
+        this.submittedApprovalCallIds.delete(callId);
+      },
+      refreshWorkspaceFiles: () => this.refreshWorkspaceFiles(),
+      setScratchpadEntries: (entries) => {
+        this.scratchpadEntries = entries;
+      },
+      setChecklist: (checklist) => {
+        this.checklist = checklist;
+      },
+      finishStream: (finishedKey) => {
+        this.activeStreamToken = null;
+        this.isStreaming = false;
+        this.streamingConvId = null;
+        this.streamingAssistantId = null;
+        this.abortController = null;
+        this.flushNextQueued(finishedKey);
+      },
+      failStream: () => {
+        this.activeStreamToken = null;
+        this.isStreaming = false;
+        this.streamingConvId = null;
+        this.streamingAssistantId = null;
+        this.abortController = null;
+      },
+    };
   }
 
   private async triggerAssistantResponse(
@@ -1768,6 +1352,9 @@ class ChatStore {
       currentUserId = assistantMessage.parentId ?? "";
       assistantMessage.model = this.selectedModel;
       initialContent = assistantMessage.content || "";
+      assistantMessage.streaming = true;
+      assistantMessage.error = undefined;
+      assistantMessage.status = "generating";
     } else {
       // Create new assistant message
       currentUserId = userMsg.id;
@@ -1792,61 +1379,22 @@ class ChatStore {
 
     if (!assistantMessage) return;
 
-    // Build model history along active path leading to userMsg (or target assistant message on continue)
-    const activePath = this.activePath;
-    const asstIdxInPath = activePath.findIndex((m) => m.id === currentAsstId);
-    const relevantPath =
-      options?.isContinue && asstIdxInPath !== -1
-        ? activePath.slice(0, asstIdxInPath + 1)
-        : activePath;
+    const ids = { currentUserId, currentAsstId };
+    const historyForModel = buildHistoryForModel(
+      this.activePath,
+      ids.currentAsstId,
+      Boolean(options?.isContinue),
+    );
 
-    const compactHistoricalAssistantContent = (raw: string): string => {
-      if (!raw || raw.length < 4096) return raw;
-      return raw
-        .replace(/<context_notice>[\s\S]*?<\/context_notice>/g, "")
-        .replace(/<router_execution>[\s\S]*?<\/router_execution>/g, "")
-        .replace(/<tool_execution>([\s\S]*?)<\/tool_execution>/g, (full, jsonStr) => {
-          try {
-            const parsed = JSON.parse(jsonStr);
-            if (!parsed || typeof parsed !== "object") return full;
-            if (parsed.toolName === "context_compaction") return "";
-            const slim: Record<string, unknown> = {
-              callId: parsed.callId,
-              toolName: parsed.toolName,
-              args: parsed.args,
-              status: parsed.status,
-            };
-            if (typeof parsed.result === "string") {
-              slim.result =
-                parsed.result.length > 3000
-                  ? `${parsed.result.slice(0, 1500)}\n... [truncated ${parsed.result.length} chars] ...\n${parsed.result.slice(-900)}`
-                  : parsed.result;
-            }
-            if (parsed.error !== undefined) slim.error = parsed.error;
-            return `<tool_execution>${JSON.stringify(slim)}</tool_execution>`;
-          } catch {
-            return full;
-          }
-        });
-    };
-
-    const historyForModel = relevantPath
-      .filter((m) => (options?.isContinue ? !m.error : m.id !== currentAsstId && !m.error))
-      .map((m) => ({
-        id: m.id,
-        role: m.role,
-        content:
-          m.role === "assistant" && m.id !== currentAsstId
-            ? compactHistoricalAssistantContent(m.content)
-            : m.content,
-        attachments: m.attachments?.map((a) => a.id),
-      }));
+    const streamToken = createStreamToken();
+    this.activeStreamToken = streamToken;
+    const isCurrentStream = () => isStreamTokenActive(this.activeStreamToken, streamToken);
 
     this.isStreaming = true;
     this.wasAborted = false;
     this.submittedApprovalCallIds.clear();
     this.streamingConvId = this.activeConversationId;
-    this.streamingAssistantId = currentAsstId;
+    this.streamingAssistantId = ids.currentAsstId;
     artifactStore.resetUserClosed();
     clearArtifactRegistry();
     this.abortController = new AbortController();
@@ -1854,734 +1402,213 @@ class ChatStore {
 
     if (options?.isContinue) {
       rawBuffer = assistantMessage.content || "";
-      assistantMessage.streaming = true;
-      assistantMessage.error = undefined;
-      assistantMessage.status = "generating";
       const parsed = parseThinking(rawBuffer);
       assistantMessage.thinkingContent = parsed.thinkingContent;
       assistantMessage.thinkingDone = parsed.thinkingDone;
     }
 
     const settledCallIds = new Set<string>();
-    const handleToolExecutionEvent = (evt: ToolExecutionEvent) => {
-      if (isChildSubagentToolEvent(evt)) {
-        subagentStore.handleSubagentToolExecution(evt);
-        return;
-      }
-      const msg = this.messages.find((m) => m.id === currentAsstId);
-      if (!msg) return;
-
-      const isTerminal =
-        evt.status === "completed" || evt.status === "error" || evt.status === "cancelled";
-
-      if (!isTerminal && settledCallIds.has(evt.callId)) return;
-      if (evt.status === "awaiting_approval" && this.submittedApprovalCallIds.has(evt.callId)) {
-        return;
-      }
-
-      const existing = msg.toolExecutions ? [...msg.toolExecutions] : [];
-      const idx = existing.findIndex((t) => t.callId === evt.callId);
-      if (idx >= 0) {
-        existing[idx] = evt;
-      } else {
-        existing.push(evt);
-      }
-      msg.toolExecutions = existing;
-
-      if (hasUnclosedThinkTag(rawBuffer)) {
-        rawBuffer += "\n</think>\n";
-      }
-
-      if (isTerminal && !settledCallIds.has(evt.callId)) {
-        settledCallIds.add(evt.callId);
-        this.submittedApprovalCallIds.delete(evt.callId);
-        rawBuffer += `\n<tool_execution>${JSON.stringify(evt)}</tool_execution>\n`;
-        if (
-          (evt.status === "completed" || evt.status === "error") &&
-          (evt.toolName === "workspace_write" ||
-            evt.toolName === "workspace_edit" ||
-            evt.toolName === "workspace_delete" ||
-            evt.toolName === "workspace_rename" ||
-            evt.toolName === "workspace_run")
-        ) {
-          void this.refreshWorkspaceFiles();
-        }
-      }
-
-      const parsed = parseThinking(rawBuffer);
-      msg.thinkingContent = parsed.thinkingContent;
-      msg.thinkingDone = parsed.thinkingDone;
-      msg.content = rawBuffer;
+    const buffer: StreamBufferAdapter = {
+      getRawBuffer: () => rawBuffer,
+      setRawBuffer: (nextRaw) => {
+        rawBuffer = nextRaw;
+      },
     };
-
-    // Fallback approval & tool-state sync: if WebKitGTK/libsoup buffers an SSE frame
-    // while tools are waiting for approval or running, pull pending approvals and live tool states directly.
-    let approvalPollInFlight = false;
-    const approvalPollTimer = setInterval(async () => {
-      if (approvalPollInFlight || !this.isStreaming) return;
-      const convId = this.streamingConvId ?? this.activeConversationId;
-      if (!convId || !this.effectiveWorkspacePath) return;
-      const msg = this.messages.find((m) => m.id === currentAsstId);
-      if (!msg) return;
-      approvalPollInFlight = true;
-      try {
-        const res = await fetchPendingToolApprovals(convId);
-        const pendingIds = new Set<string>();
-        if (Array.isArray(res?.approvals)) {
-          for (const pending of res.approvals) {
-            pendingIds.add(pending.callId);
-            if (isChildSubagentToolEvent(pending)) {
-              subagentStore.handleSubagentToolExecution(pending);
-              continue;
-            }
-            if (this.submittedApprovalCallIds.has(pending.callId)) continue;
-            const current = msg.toolExecutions?.find((t) => t.callId === pending.callId);
-            if (!current || current.status === "executing") {
-              handleToolExecutionEvent(pending);
-            }
-          }
-        }
-        if (Array.isArray(res?.toolStates)) {
-          for (const stateEvt of res.toolStates) {
-            if (!stateEvt?.callId) continue;
-            if (stateEvt.status === "awaiting_approval" && this.submittedApprovalCallIds.has(stateEvt.callId)) {
-              continue;
-            }
-            const current = msg.toolExecutions?.find((t) => t.callId === stateEvt.callId);
-            const stateIsTerminal =
-              stateEvt.status === "completed" ||
-              stateEvt.status === "error" ||
-              stateEvt.status === "cancelled";
-            if (stateIsTerminal && !settledCallIds.has(stateEvt.callId)) {
-              handleToolExecutionEvent(stateEvt);
-            } else if (
-              current &&
-              current.status === "awaiting_approval" &&
-              !pendingIds.has(stateEvt.callId) &&
-              stateEvt.status !== "awaiting_approval"
-            ) {
-              handleToolExecutionEvent(stateEvt);
-            } else if (
-              current &&
-              current.status === "executing" &&
-              stateEvt.status === "executing" &&
-              ((stateEvt.liveOutput && stateEvt.liveOutput !== current.liveOutput) ||
-                (stateEvt.message && stateEvt.message !== current.message))
-            ) {
-              handleToolExecutionEvent(stateEvt);
-            }
-          }
-        }
-      } catch {
-      } finally {
-        approvalPollInFlight = false;
-      }
-    }, 750);
+    const host = this.streamHost();
+    const sharedCallbacks = createSharedStreamCallbacks({
+      getAsstId: () => ids.currentAsstId,
+      isCurrentStream,
+      settledCallIds,
+      buffer,
+      host,
+    });
+    const stopApprovalPoll = createApprovalPollLoop({
+      getAsstId: () => ids.currentAsstId,
+      isCurrentStream,
+      settledCallIds,
+      buffer,
+      host,
+    });
 
     try {
       await streamChatCompletion({
-      model: this.selectedModel,
-      messages: historyForModel,
-      conversationId: this.activeConversationId,
-      userMessageId: options?.isContinue ? undefined : currentUserId,
-      userParentId: options?.isContinue ? undefined : userMsg.parentId ?? null,
-      assistantMessageId: currentAsstId,
-      isContinue: options?.isContinue,
-      attachmentIds,
-      toolsEnabled: this.conversationToolsEnabled,
-      excludedMcps: this.conversationExcludedMcps,
-      excludedSkills: this.conversationExcludedSkills,
-      forcedTools: this.conversationForcedTools,
-      injectedTools: options?.injectedTools,
-      memoryEnabled: this.conversationMemoryEnabled,
-      systemPromptOverride: this.conversationSystemPromptOverride,
-      samplingOverrides: this.conversationSamplingOverrides,
-      signal: this.abortController.signal,
-      onToken: (delta) => {
-        const msg = this.messages.find((m) => m.id === currentAsstId);
-        if (!msg) return;
-        rawBuffer += delta;
-        msg.content = rawBuffer;
-
-        // Legacy parseThinking for thinkingContent/thinkingDone
-        const parsed = parseThinking(rawBuffer);
-        msg.thinkingContent = parsed.thinkingContent;
-        msg.thinkingDone = parsed.thinkingDone;
-      },
-      onStatus: (status) => {
-        const msg = this.messages.find((m) => m.id === currentAsstId);
-        if (msg) {
-          msg.status = status as any;
-        }
-      },
-      onRouterToken: (text) => {
-        const msg = this.messages.find((m) => m.id === currentAsstId);
-        if (!msg) return;
-        msg.routerOutput = (msg.routerOutput || "") + text;
-        const routerBlock = `<router_execution>${msg.routerOutput}</router_execution>\n`;
-        rawBuffer = routerBlock + (options?.isContinue ? initialContent : "");
-        msg.content = rawBuffer;
-      },
-      onToolExecution: handleToolExecutionEvent,
-      onToolProgress: (evt) => {
-        if (isChildSubagentToolEvent(evt as any)) return;
-        if (settledCallIds.has(evt.callId)) return;
-        const msg = this.messages.find((m) => m.id === currentAsstId);
-        if (!msg) return;
-
-        const existing = msg.toolExecutions ? [...msg.toolExecutions] : [];
-        const idx = existing.findIndex((t) => t.callId === evt.callId);
-
-        if (idx >= 0) {
-          existing[idx] = {
-            ...existing[idx],
-            status: evt.liveOutput !== undefined ? "executing" : "polling",
-            progress: evt.progress,
-            total: evt.total,
-            message: evt.message ?? existing[idx].message,
-            liveOutput: evt.liveOutput ?? existing[idx].liveOutput,
-            jobId: evt.jobId,
-            elapsedMs: evt.elapsedMs,
-            attempts: evt.attempts,
-          };
-        } else {
-          existing.push({
-            callId: evt.callId,
-            toolName: evt.toolName ?? "",
-            args: (evt as any).args ?? {},
-            status: evt.liveOutput !== undefined ? "executing" : "polling",
-            progress: evt.progress,
-            total: evt.total,
-            message: evt.message,
-            liveOutput: evt.liveOutput,
-            jobId: evt.jobId,
-            elapsedMs: evt.elapsedMs,
-            attempts: evt.attempts,
-          });
-        }
-        msg.toolExecutions = existing;
-      },
-      onContentReplace: (content, clearCallIds) => {
-        const msg = this.messages.find((m) => m.id === currentAsstId);
-        if (!msg) return;
-        rawBuffer = content;
-        const parsed = parseThinking(rawBuffer);
-        msg.thinkingContent = parsed.thinkingContent;
-        msg.thinkingDone = parsed.thinkingDone;
-        msg.content = rawBuffer;
-        if (clearCallIds && clearCallIds.length > 0 && msg.toolExecutions) {
-          const dropSet = new Set(clearCallIds);
-          msg.toolExecutions = msg.toolExecutions.filter((t) => !dropSet.has(t.callId));
-        }
-        reconcileToolExecutionsFromContent(msg);
-      },
-      onContextTrimmed: (evt) => {
-        const msg = this.messages.find((m) => m.id === currentAsstId);
-        if (!msg) return;
-        const trimMsg =
-          evt.droppedMessageCount > 0
-            ? `Trimmed ${evt.droppedMessageCount} older message(s) (${evt.behavior}) to fit context window.`
-            : `Compacted oversized context content to fit context window.`;
-        const notice = `<context_notice>${JSON.stringify({
-          kind: "trimmed",
-          message: trimMsg,
-        })}</context_notice>\n\n`;
-        if (!rawBuffer.includes(notice)) {
-          rawBuffer = notice + rawBuffer;
+        model: this.selectedModel,
+        messages: historyForModel,
+        conversationId: this.activeConversationId,
+        userMessageId: options?.isContinue ? undefined : ids.currentUserId,
+        userParentId: options?.isContinue ? undefined : userMsg.parentId ?? null,
+        assistantMessageId: ids.currentAsstId,
+        isContinue: options?.isContinue,
+        attachmentIds,
+        toolsEnabled: this.conversationToolsEnabled,
+        excludedMcps: this.conversationExcludedMcps,
+        excludedSkills: this.conversationExcludedSkills,
+        forcedTools: this.conversationForcedTools,
+        injectedTools: options?.injectedTools,
+        memoryEnabled: this.conversationMemoryEnabled,
+        systemPromptOverride: this.conversationSystemPromptOverride,
+        samplingOverrides: this.conversationSamplingOverrides,
+        signal: this.abortController.signal,
+        ...sharedCallbacks,
+        onToken: (delta) => {
+          if (!isCurrentStream()) return;
+          const msg = this.messages.find((m) => m.id === ids.currentAsstId);
+          if (!msg) return;
+          rawBuffer += delta;
           msg.content = rawBuffer;
-        }
-      },
-      onContextCompacted: (evt) => {
-        const msg = this.messages.find((m) => m.id === currentAsstId);
-        if (!msg) return;
-        const fmtK = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
-        const notice = `<context_notice>${JSON.stringify({
-          kind: "compacted",
-          message: `Compacted earlier context (~${fmtK(evt.estimatedTokensBefore)} -> ~${fmtK(evt.estimatedTokensAfter)} tokens) to stay within context window.`,
-        })}</context_notice>\n\n`;
-        if (!rawBuffer.includes(notice)) {
-          rawBuffer = notice + rawBuffer;
+
+          // Legacy parseThinking for thinkingContent/thinkingDone
+          const parsed = parseThinking(rawBuffer);
+          msg.thinkingContent = parsed.thinkingContent;
+          msg.thinkingDone = parsed.thinkingDone;
+        },
+        onRouterToken: (text) => {
+          if (!isCurrentStream()) return;
+          const msg = this.messages.find((m) => m.id === ids.currentAsstId);
+          if (!msg) return;
+          msg.routerOutput = (msg.routerOutput || "") + text;
+          const routerBlock = `<router_execution>${msg.routerOutput}</router_execution>\n`;
+          rawBuffer = routerBlock + (options?.isContinue ? initialContent : "");
           msg.content = rawBuffer;
-        }
-      },
-      onContextOverflow: (evt) => {
-        const msg = this.messages.find((m) => m.id === currentAsstId);
-        if (msg) {
-          msg.error = `Context Overflow: ${evt.reason}`;
-        }
-      },
-      onToolsPruned: (evt) => {
-        const msg = this.messages.find((m) => m.id === currentAsstId);
-        if (!msg) return;
-        const notice = `<context_notice>${JSON.stringify({
-          kind: "tools_pruned",
-          message: `Pruned ${evt.prunedCount} tool(s) to fit context window: ${evt.droppedToolNames.join(", ")}.`,
-        })}</context_notice>\n\n`;
-        if (!rawBuffer.includes(notice)) {
-          rawBuffer = notice + rawBuffer;
-          msg.content = rawBuffer;
-        }
-      },
-      onArtifactCreated: (evt) => {
-        registerArtifact(evt.filename, {
-          id: evt.artifactId,
-          title: evt.title,
-          lang: evt.language,
-        });
-        if (evt.openPanel) {
-          artifactStore.loadArtifact(evt.artifactId, evt.conversationId, evt.filename, evt.title, evt.language);
-        } else {
-          artifactStore.refreshArtifactContent(evt.artifactId);
-        }
-        artifactStore.loadConversationArtifacts(evt.conversationId);
-      },
-      onArtifactUpdated: (evt) => {
-        registerArtifact(evt.filename, {
-          id: evt.artifactId,
-          title: evt.title,
-          lang: evt.language,
-        });
-        if (evt.openPanel) {
-          artifactStore.loadArtifact(evt.artifactId, evt.conversationId, evt.filename, evt.title, evt.language);
-        } else {
-          artifactStore.refreshArtifactContent(evt.artifactId);
-        }
-        artifactStore.loadConversationArtifacts(evt.conversationId);
-      },
-      onScratchpadUpdated: (evt) => {
-        if (evt.conversationId === this.activeConversationId || !this.activeConversationId) {
-          this.scratchpadEntries = evt.entries;
-        }
-      },
-      onChecklistUpdated: (evt) => {
-        if (evt.conversationId === this.activeConversationId || !this.activeConversationId) {
-          this.checklist = evt.checklist;
-        }
-      },
-      onSubagentStarted: (evt) => {
-        if (evt.conversationId === this.activeConversationId || !this.activeConversationId) {
-          subagentStore.handleStarted(evt);
-        }
-      },
-      onSubagentEvent: (evt) => {
-        if (evt.conversationId === this.activeConversationId || !this.activeConversationId) {
-          subagentStore.handleEvent(evt, "parent");
-        }
-      },
-      onSubagentFinished: (evt) => {
-        if (evt.conversationId === this.activeConversationId || !this.activeConversationId) {
-          subagentStore.handleFinished(evt);
-          if (evt.filesChanged && evt.filesChanged.length > 0) {
-            void this.refreshWorkspaceFiles();
+        },
+        onMeta: (meta) => {
+          if (!isCurrentStream()) return;
+          if (meta.isReconnect) {
+            rawBuffer = "";
           }
-        }
-      },
-      onMeta: (meta) => {
-        if (meta.conversationId) {
-          subagentStore.bindConversationId(meta.conversationId);
-        }
-        if (meta.isReconnect) {
-          rawBuffer = "";
-        }
-
-        // Update user message ID in reactive state array if it changed
-        const uMsg = this.messages.find((m) => m.id === currentUserId);
-        if (uMsg && uMsg.id !== meta.userMessageId) {
-          const oldUserId = currentUserId;
-          uMsg.id = meta.userMessageId;
-          currentUserId = meta.userMessageId;
-
-          // Re-map branch selections for user ID change
-          if (this.branchSelections[oldUserId] !== undefined) {
-            const val = this.branchSelections[oldUserId];
-            const updated = { ...this.branchSelections, [meta.userMessageId]: val };
-            delete updated[oldUserId];
-            this.branchSelections = updated;
-          }
-
-          // Update parentId references on children (e.g. assistant)
-          for (const m of this.messages) {
-            if ((m.parentId ?? null) === oldUserId) {
-              m.parentId = meta.userMessageId;
-            }
-          }
-        }
-
-        // Update assistant message ID in reactive state array if it changed
-        const aMsg = this.messages.find((m) => m.id === currentAsstId);
-        if (aMsg) {
-          const oldAsstId = currentAsstId;
-          if (aMsg.id !== meta.assistantMessageId) {
-            aMsg.id = meta.assistantMessageId;
-            currentAsstId = meta.assistantMessageId;
-            const pKey = aMsg.parentId ?? "ROOT";
-            if (this.branchSelections[pKey] === oldAsstId) {
-              this.branchSelections = {
-                ...this.branchSelections,
-                [pKey]: meta.assistantMessageId,
-              };
-            }
-          }
-          if (meta.stats) aMsg.stats = meta.stats;
-        }
-
-        this.activeConversationId = meta.conversationId;
-        this.activeConversationTitle = meta.title;
-        this.streamingConvId = meta.conversationId;
-        this.saveBranchSelections();
-        _invalidateConversations?.();
-      },
-      onDone: () => {
-        const msg = this.messages.find((m) => m.id === currentAsstId);
-        if (msg) {
-          msg.streaming = false;
-          if (msg.thinkingContent && !msg.thinkingDone) {
-            msg.thinkingDone = true;
-          }
-          settleActiveToolExecutions(msg, this.wasAborted ? "cancelled" : "completed");
-        }
-        const finishedKey = this.streamingConvId ?? this.currentDraftKey;
-        this.isStreaming = false;
-        this.streamingConvId = null;
-        this.streamingAssistantId = null;
-        this.abortController = null;
-        this.flushNextQueued(finishedKey);
-      },
-      onError: (message) => {
-        const msg = this.messages.find((m) => m.id === currentAsstId);
-        if (msg) {
-          msg.streaming = false;
-          msg.error = message;
-          settleActiveToolExecutions(msg, "error");
-        }
-        this.isStreaming = false;
-        this.streamingConvId = null;
-        this.streamingAssistantId = null;
-        this.abortController = null;
-      },
-    });
+          this.applyStreamMeta(meta, ids);
+        },
+      });
     } finally {
-      clearInterval(approvalPollTimer);
+      stopApprovalPoll();
     }
   }
 
   private async reconnectAssistantResponse(asstMsg: ChatMessage) {
-    if (!this.selectedModel || !this.activeConversationId) return;
+    if (!this.activeConversationId) return;
+
+    const streamToken = createStreamToken();
+    this.activeStreamToken = streamToken;
+    const isCurrentStream = () => isStreamTokenActive(this.activeStreamToken, streamToken);
+
+    const ids = {
+      currentUserId: asstMsg.parentId ?? "",
+      currentAsstId: asstMsg.id,
+    };
 
     this.isStreaming = true;
     this.wasAborted = false;
+    this.submittedApprovalCallIds.clear();
     asstMsg.streaming = true;
     this.streamingConvId = this.activeConversationId;
-    this.streamingAssistantId = asstMsg.id;
+    this.streamingAssistantId = ids.currentAsstId;
     this.abortController = new AbortController();
 
-    let rawBuffer = asstMsg.content || "";
-    let insideThink = false;
-    let thinkingStartMs = 0;
+    let reconnectState: ReconnectTokenState = createReconnectTokenState(
+      asstMsg.content || "",
+      asstMsg.thinkingTimeMs,
+    );
 
     const settledReconnectCallIds = new Set<string>(
-      parseClosedToolExecutionsMap(rawBuffer).keys(),
+      parseClosedToolExecutionsMap(reconnectState.rawBuffer).keys(),
     );
-    const handleReconnectToolExecution = (evt: ToolExecutionEvent) => {
-      if (isChildSubagentToolEvent(evt)) {
-        subagentStore.handleSubagentToolExecution(evt);
-        return;
-      }
-      const msg = this.messages.find((m) => m.id === asstMsg.id);
-      if (!msg) return;
-
-      const isTerminal =
-        evt.status === "completed" || evt.status === "error" || evt.status === "cancelled";
-
-      if (!isTerminal && settledReconnectCallIds.has(evt.callId)) return;
-
-      const existing = msg.toolExecutions ? [...msg.toolExecutions] : [];
-      const idx = existing.findIndex((t) => t.callId === evt.callId);
-      if (idx >= 0) {
-        existing[idx] = evt;
-      } else {
-        existing.push(evt);
-      }
-      msg.toolExecutions = existing;
-
-      if (hasUnclosedThinkTag(rawBuffer)) {
-        rawBuffer += "\n</think>\n";
-      }
-
-      if (isTerminal && !settledReconnectCallIds.has(evt.callId)) {
-        settledReconnectCallIds.add(evt.callId);
-        rawBuffer += `\n<tool_execution>${JSON.stringify(evt)}</tool_execution>\n`;
-        if (
-          (evt.status === "completed" || evt.status === "error") &&
-          (evt.toolName === "workspace_write" ||
-            evt.toolName === "workspace_edit" ||
-            evt.toolName === "workspace_delete" ||
-            evt.toolName === "workspace_rename" ||
-            evt.toolName === "workspace_run")
-        ) {
-          void this.refreshWorkspaceFiles();
+    const buffer: StreamBufferAdapter = {
+      getRawBuffer: () => reconnectState.rawBuffer,
+      setRawBuffer: (nextRaw, options) => {
+        let nextInsideThink = reconnectState.insideThink;
+        if (options?.fromContentReplace) {
+          nextInsideThink = hasUnclosedThinkTag(nextRaw);
+        } else if (options?.fromToolExecution) {
+          nextInsideThink = hasUnclosedThinkTag(nextRaw) ? reconnectState.insideThink : false;
         }
-      }
-
-      const parsed = parseThinking(rawBuffer);
-      msg.thinkingContent = parsed.thinkingContent;
-      msg.thinkingDone = parsed.thinkingDone;
-      msg.content = rawBuffer;
+        reconnectState = {
+          ...reconnectState,
+          rawBuffer: nextRaw,
+          insideThink: nextInsideThink,
+        };
+      },
     };
-
-    let reconnectApprovalPollInFlight = false;
-    const reconnectApprovalPollTimer = setInterval(async () => {
-      if (reconnectApprovalPollInFlight || !this.isStreaming) return;
-      const convId = this.streamingConvId ?? this.activeConversationId;
-      if (!convId || !this.effectiveWorkspacePath) return;
-      const msg = this.messages.find((m) => m.id === asstMsg.id);
-      if (!msg) return;
-      reconnectApprovalPollInFlight = true;
-      try {
-        const res = await fetchPendingToolApprovals(convId);
-        if (Array.isArray(res?.approvals) && res.approvals.length > 0) {
-          for (const pending of res.approvals) {
-            if (isChildSubagentToolEvent(pending)) {
-              subagentStore.handleSubagentToolExecution(pending);
-              continue;
-            }
-            const current = msg.toolExecutions?.find((t) => t.callId === pending.callId);
-            if (!current || current.status === "executing") {
-              handleReconnectToolExecution(pending);
-            }
-          }
-        }
-      } catch {
-      } finally {
-        reconnectApprovalPollInFlight = false;
-      }
-    }, 1000);
+    const host = this.streamHost();
+    const sharedCallbacks = createSharedStreamCallbacks({
+      getAsstId: () => ids.currentAsstId,
+      isCurrentStream,
+      settledCallIds: settledReconnectCallIds,
+      syncSettledFromContent: true,
+      buffer,
+      host,
+    });
+    const stopApprovalPoll = createApprovalPollLoop({
+      getAsstId: () => ids.currentAsstId,
+      isCurrentStream,
+      settledCallIds: settledReconnectCallIds,
+      buffer,
+      host,
+    });
 
     try {
       await streamChatCompletion({
-      model: this.selectedModel,
-      messages: [],
-      conversationId: this.activeConversationId,
-      assistantMessageId: asstMsg.id,
-      isReconnect: true,
-      toolsEnabled: this.conversationToolsEnabled,
-      excludedMcps: this.conversationExcludedMcps,
-      excludedSkills: this.conversationExcludedSkills,
-      forcedTools: this.conversationForcedTools,
-      memoryEnabled: this.conversationMemoryEnabled,
-      systemPromptOverride: this.conversationSystemPromptOverride,
-      samplingOverrides: this.conversationSamplingOverrides,
-      signal: this.abortController.signal,
-      onToken: (delta) => {
-        const msg = this.messages.find((m) => m.id === asstMsg.id);
-        if (!msg) return;
+        model: this.selectedModel || asstMsg.model || "__reconnect__",
+        messages: [],
+        conversationId: this.activeConversationId,
+        assistantMessageId: ids.currentAsstId,
+        isReconnect: true,
+        toolsEnabled: this.conversationToolsEnabled,
+        excludedMcps: this.conversationExcludedMcps,
+        excludedSkills: this.conversationExcludedSkills,
+        forcedTools: this.conversationForcedTools,
+        memoryEnabled: this.conversationMemoryEnabled,
+        systemPromptOverride: this.conversationSystemPromptOverride,
+        samplingOverrides: this.conversationSamplingOverrides,
+        signal: this.abortController.signal,
+        ...sharedCallbacks,
+        onToken: (delta) => {
+          if (!isCurrentStream()) return;
+          const msg = this.messages.find((m) => m.id === ids.currentAsstId);
+          if (!msg) return;
 
-        rawBuffer += delta;
-
-        if (!insideThink && (delta.includes("<think>") || rawBuffer.includes("<think>"))) {
-          insideThink = true;
-          thinkingStartMs = Date.now();
-        }
-        if (insideThink && delta.includes("</think>")) {
-          insideThink = false;
-          if (thinkingStartMs > 0) {
-            msg.thinkingTimeMs = Date.now() - thinkingStartMs;
+          reconnectState = applyReconnectDelta(reconnectState, delta);
+          if (reconnectState.thinkingTimeMs !== undefined) {
+            msg.thinkingTimeMs = reconnectState.thinkingTimeMs;
           }
-        }
+          if (delta.includes("</tool_execution>")) {
+            for (const callId of parseClosedToolExecutionsMap(reconnectState.rawBuffer).keys()) {
+              settledReconnectCallIds.add(callId);
+            }
+          }
 
-        const parsed = parseThinking(rawBuffer);
-        msg.content = rawBuffer;
-        msg.thinkingContent = parsed.thinkingContent;
-        msg.thinkingDone = parsed.thinkingDone;
-      },
-      onMeta: (meta) => {
-        const msg = this.messages.find((m) => m.id === asstMsg.id);
-        if (msg) msg.stats = meta.stats;
-      },
-      onToolExecution: handleReconnectToolExecution,
-      onToolProgress: (evt) => {
-        if (isChildSubagentToolEvent(evt as any)) return;
-        if (settledReconnectCallIds.has(evt.callId)) return;
-        const msg = this.messages.find((m) => m.id === asstMsg.id);
-        if (!msg) return;
-        if (!msg.toolExecutions) msg.toolExecutions = [];
-        const idx = msg.toolExecutions.findIndex((t) => t.callId === evt.callId);
-        if (idx >= 0) {
-          msg.toolExecutions[idx] = {
-            ...msg.toolExecutions[idx],
-            status: evt.liveOutput !== undefined ? "executing" : "polling",
-            progress: evt.progress,
-            total: evt.total,
-            message: evt.message,
-            liveOutput: evt.liveOutput ?? msg.toolExecutions[idx].liveOutput,
-            jobId: evt.jobId,
-            elapsedMs: evt.elapsedMs,
-            attempts: evt.attempts,
+          const parsed = parseThinking(reconnectState.rawBuffer);
+          msg.content = reconnectState.rawBuffer;
+          msg.thinkingContent = parsed.thinkingContent;
+          msg.thinkingDone = parsed.thinkingDone;
+        },
+        onRouterToken: (text) => {
+          if (!isCurrentStream()) return;
+          const msg = this.messages.find((m) => m.id === ids.currentAsstId);
+          if (!msg) return;
+          msg.routerOutput = (msg.routerOutput || "") + text;
+          const routerBlock = `<router_execution>${msg.routerOutput}</router_execution>\n`;
+          const bodyWithoutRouter = reconnectState.rawBuffer.replace(
+            /^<router_execution>[\s\S]*?<\/router_execution>\n?/,
+            "",
+          );
+          reconnectState = {
+            ...reconnectState,
+            rawBuffer: routerBlock + bodyWithoutRouter,
           };
-        } else {
-          msg.toolExecutions.push({
-            callId: evt.callId,
-            toolName: evt.toolName ?? "",
-            args: (evt as any).args ?? {},
-            status: evt.liveOutput !== undefined ? "executing" : "polling",
-            progress: evt.progress,
-            total: evt.total,
-            message: evt.message,
-            liveOutput: evt.liveOutput,
-            jobId: evt.jobId,
-            elapsedMs: evt.elapsedMs,
-            attempts: evt.attempts,
-          });
-        }
-      },
-      onContentReplace: (content, clearCallIds) => {
-        const msg = this.messages.find((m) => m.id === asstMsg.id);
-        if (!msg) return;
-        rawBuffer = content;
-        const parsed = parseThinking(rawBuffer);
-        msg.thinkingContent = parsed.thinkingContent;
-        msg.thinkingDone = parsed.thinkingDone;
-        msg.content = rawBuffer;
-        if (clearCallIds && clearCallIds.length > 0 && msg.toolExecutions) {
-          const dropSet = new Set(clearCallIds);
-          msg.toolExecutions = msg.toolExecutions.filter((t) => !dropSet.has(t.callId));
-        }
-        reconcileToolExecutionsFromContent(msg);
-      },
-      onContextTrimmed: (evt) => {
-        const msg = this.messages.find((m) => m.id === asstMsg.id);
-        if (!msg) return;
-        const trimMsg =
-          evt.droppedMessageCount > 0
-            ? `Trimmed ${evt.droppedMessageCount} older message(s) (${evt.behavior}) to fit context window.`
-            : `Compacted oversized context content to fit context window.`;
-        const notice = `<context_notice>${JSON.stringify({
-          kind: "trimmed",
-          message: trimMsg,
-        })}</context_notice>\n\n`;
-        if (!rawBuffer.includes(notice)) {
-          rawBuffer = notice + rawBuffer;
-          msg.content = rawBuffer;
-        }
-      },
-      onContextCompacted: (evt) => {
-        const msg = this.messages.find((m) => m.id === asstMsg.id);
-        if (!msg) return;
-        const fmtK = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
-        const notice = `<context_notice>${JSON.stringify({
-          kind: "compacted",
-          message: `Compacted earlier context (~${fmtK(evt.estimatedTokensBefore)} -> ~${fmtK(evt.estimatedTokensAfter)} tokens) to stay within context window.`,
-        })}</context_notice>\n\n`;
-        if (!rawBuffer.includes(notice)) {
-          rawBuffer = notice + rawBuffer;
-          msg.content = rawBuffer;
-        }
-      },
-      onContextOverflow: (evt) => {
-        const msg = this.messages.find((m) => m.id === asstMsg.id);
-        if (msg) {
-          msg.streaming = false;
-          msg.error = `Context Overflow: ${evt.reason}`;
-        }
-        this.isStreaming = false;
-        this.streamingConvId = null;
-        this.streamingAssistantId = null;
-        this.abortController = null;
-      },
-      onToolsPruned: (evt) => {
-        const msg = this.messages.find((m) => m.id === asstMsg.id);
-        if (!msg) return;
-        const notice = `<context_notice>${JSON.stringify({
-          kind: "tools_pruned",
-          message: `Pruned ${evt.prunedCount} tool(s) to fit context window: ${evt.droppedToolNames.join(", ")}.`,
-        })}</context_notice>\n\n`;
-        if (!rawBuffer.includes(notice)) {
-          rawBuffer = notice + rawBuffer;
-          msg.content = rawBuffer;
-        }
-      },
-      onArtifactCreated: (evt) => {
-        registerArtifact(evt.filename, {
-          id: evt.artifactId,
-          title: evt.title,
-          lang: evt.language,
-        });
-        if (evt.openPanel) {
-          artifactStore.loadArtifact(evt.artifactId, evt.conversationId, evt.filename, evt.title, evt.language);
-        } else {
-          artifactStore.refreshArtifactContent(evt.artifactId);
-        }
-        artifactStore.loadConversationArtifacts(evt.conversationId);
-      },
-      onArtifactUpdated: (evt) => {
-        registerArtifact(evt.filename, {
-          id: evt.artifactId,
-          title: evt.title,
-          lang: evt.language,
-        });
-        if (evt.openPanel) {
-          artifactStore.loadArtifact(evt.artifactId, evt.conversationId, evt.filename, evt.title, evt.language);
-        } else {
-          artifactStore.refreshArtifactContent(evt.artifactId);
-        }
-        artifactStore.loadConversationArtifacts(evt.conversationId);
-      },
-      onScratchpadUpdated: (evt) => {
-        if (evt.conversationId === this.activeConversationId || !this.activeConversationId) {
-          this.scratchpadEntries = evt.entries;
-        }
-      },
-      onChecklistUpdated: (evt) => {
-        if (evt.conversationId === this.activeConversationId || !this.activeConversationId) {
-          this.checklist = evt.checklist;
-        }
-      },
-      onSubagentStarted: (evt) => {
-        if (evt.conversationId === this.activeConversationId || !this.activeConversationId) {
-          subagentStore.handleStarted(evt);
-        }
-      },
-      onSubagentEvent: (evt) => {
-        if (evt.conversationId === this.activeConversationId || !this.activeConversationId) {
-          subagentStore.handleEvent(evt, "parent");
-        }
-      },
-      onSubagentFinished: (evt) => {
-        if (evt.conversationId === this.activeConversationId || !this.activeConversationId) {
-          subagentStore.handleFinished(evt);
-          if (evt.filesChanged && evt.filesChanged.length > 0) {
-            void this.refreshWorkspaceFiles();
+          msg.content = reconnectState.rawBuffer;
+        },
+        onMeta: (meta) => {
+          if (!isCurrentStream()) return;
+          reconnectState = applyReconnectMeta(reconnectState, meta);
+          const msg = this.messages.find((m) => m.id === ids.currentAsstId);
+          if (msg && reconnectState.thinkingTimeMs !== undefined) {
+            msg.thinkingTimeMs = reconnectState.thinkingTimeMs;
           }
-        }
-      },
-      onDone: () => {
-        const msg = this.messages.find((m) => m.id === asstMsg.id);
-        if (msg) {
-          msg.streaming = false;
-          settleActiveToolExecutions(msg, this.wasAborted ? "cancelled" : "completed");
-        }
-        const finishedKey = this.streamingConvId ?? this.currentDraftKey;
-        this.isStreaming = false;
-        this.streamingConvId = null;
-        this.streamingAssistantId = null;
-        this.abortController = null;
-        this.flushNextQueued(finishedKey);
-      },
-      onError: (message) => {
-        const msg = this.messages.find((m) => m.id === asstMsg.id);
-        if (msg) {
-          msg.streaming = false;
-          msg.error = message;
-          settleActiveToolExecutions(msg, "error");
-        }
-        this.isStreaming = false;
-        this.streamingConvId = null;
-        this.streamingAssistantId = null;
-        this.abortController = null;
-      },
-    });
+          this.applyStreamMeta(meta, ids);
+        },
+      });
     } finally {
-      clearInterval(reconnectApprovalPollTimer);
+      stopApprovalPoll();
     }
   }
 
@@ -2597,6 +1624,7 @@ class ChatStore {
 
   stop() {
     this.wasAborted = true;
+    this.activeStreamToken = null;
     this.abortController?.abort();
     this.abortController = null;
 
@@ -2616,23 +1644,11 @@ class ChatStore {
       const msg = this.messages.find((m) => m.id === asstId);
       if (msg) {
         msg.streaming = false;
-        if (msg.toolExecutions) {
-          const nextExecs = [...msg.toolExecutions];
-          for (let i = 0; i < nextExecs.length; i++) {
-            const t = nextExecs[i];
-            if (t.status === "executing" || t.status === "polling" || t.status === "awaiting_approval") {
-              nextExecs[i] = {
-                ...t,
-                status: "cancelled",
-              };
-              const cancelTag = `<tool_execution>${JSON.stringify(nextExecs[i])}</tool_execution>`;
-              if (!msg.content.includes(t.callId)) {
-                msg.content += `\n${cancelTag}\n`;
-              }
-            }
-          }
-          msg.toolExecutions = nextExecs;
-        }
+        const finalized = finalizeStoppedMessageContent(msg.content, msg.toolExecutions);
+        msg.content = finalized.content;
+        msg.toolExecutions = finalized.toolExecutions;
+        msg.thinkingContent = finalized.thinkingContent;
+        msg.thinkingDone = finalized.thinkingDone;
       }
     }
 
@@ -2651,22 +1667,6 @@ class ChatStore {
     } catch (err) {
       console.warn("[chatStore] failed to clear checklist:", err);
     }
-  }
-
-  clear() {
-    this.messages = [];
-    this.activeConversationId = null;
-    this.activeConversationTitle = "New conversation";
-    this.clearDraft(NEW_DRAFT_KEY);
-    this.clearQueuedMessages(NEW_DRAFT_KEY);
-    this.selectedAttachment = null;
-    this.branchSelections = {};
-    this.conversationForcedTools = [];
-    this.checklist = null;
-    this.streamingConvId = null;
-    this.streamingAssistantId = null;
-    sidePanelStore.resetForConversationSwitch();
-    subagentStore.setConversationRuns(null, []);
   }
 }
 

@@ -57,8 +57,12 @@ class ArtifactStore {
   networkAccess = $state(false);
   generatingArtifactId = $state<string | null>(null);
   conversationArtifacts = $state<ArtifactInfo[]>([]);
+  private convLoadSeq = 0;
+  private artifactLoadSeq = 0;
+  private removeSeq = 0;
 
   async loadConversationArtifacts(conversationId: string | null) {
+    const seq = ++this.convLoadSeq;
     if (conversationId !== this.conversationId) {
       this.activeId = null;
       this.artifactId = null;
@@ -69,23 +73,42 @@ class ArtifactStore {
       this.mimeType = null;
       this.rawUrl = null;
       this.generatingArtifactId = null;
+      this.artifactLoadSeq++;
     }
     if (!conversationId) {
       this.conversationArtifacts = [];
       return;
     }
     try {
-      this.conversationArtifacts = await fetchArtifacts(conversationId);
+      const artifacts = await fetchArtifacts(conversationId);
+      if (seq !== this.convLoadSeq || this.conversationId !== conversationId) return;
+      this.conversationArtifacts = artifacts;
     } catch (err) {
+      if (seq !== this.convLoadSeq || this.conversationId !== conversationId) return;
       console.error("Failed to load conversation artifacts:", err);
     }
   }
 
   async removeArtifact(artifactId: string) {
+    const convIdAtStart = this.conversationId;
+    const convSeqAtStart = this.convLoadSeq;
+    const seq = ++this.removeSeq;
     try {
       await deleteArtifact(artifactId);
+      if (this.conversationId !== convIdAtStart || this.convLoadSeq !== convSeqAtStart) {
+        return;
+      }
       this.conversationArtifacts = this.conversationArtifacts.filter((a) => a.id !== artifactId);
       if (this.activeId === artifactId || this.artifactId === artifactId) {
+        this.artifactLoadSeq++;
+        if (seq !== this.removeSeq) {
+          if (this.conversationArtifacts.length === 0) {
+            this.close();
+            this.activeId = null;
+            this.artifactId = null;
+          }
+          return;
+        }
         if (this.conversationArtifacts.length > 0) {
           const next = this.conversationArtifacts[0];
           await this.loadArtifact(
@@ -102,11 +125,15 @@ class ArtifactStore {
         }
       }
     } catch (err) {
+      if (this.conversationId !== convIdAtStart || this.convLoadSeq !== convSeqAtStart) {
+        return;
+      }
       console.error("Failed to delete artifact:", err);
     }
   }
 
   openArtifact(data: ArtifactData, isGenerating: boolean = false) {
+    this.artifactLoadSeq++;
     if (data.id) {
       this.userClosedIds.delete(data.id);
     }
@@ -138,6 +165,7 @@ class ArtifactStore {
   }
 
   async loadArtifact(artifactId: string, conversationId: string, filename: string, title: string, language: string) {
+    const seq = ++this.artifactLoadSeq;
     this.userClosedIds.delete(artifactId);
     if (this.activeId !== artifactId || !this.isOpen) {
       this.networkAccess = settingsStore.artifactNetworkEnabled;
@@ -162,8 +190,10 @@ class ArtifactStore {
     this.rawUrl = null;
     try {
       const content = await fetchArtifactContent(artifactId);
+      if (seq !== this.artifactLoadSeq || this.activeId !== artifactId) return;
       this.code = content;
     } catch (err) {
+      if (seq !== this.artifactLoadSeq || this.activeId !== artifactId) return;
       console.error("Failed to load artifact content:", err);
     }
   }
@@ -174,10 +204,23 @@ class ArtifactStore {
         this.rawUrl = artifactRawUrl(artifactId, ++this.mediaRevision);
         return;
       }
+      const seq = ++this.artifactLoadSeq;
       try {
         const content = await fetchArtifactContent(artifactId);
+        if (
+          seq !== this.artifactLoadSeq ||
+          (this.artifactId !== artifactId && this.activeId !== artifactId)
+        ) {
+          return;
+        }
         this.code = content;
       } catch (err) {
+        if (
+          seq !== this.artifactLoadSeq ||
+          (this.artifactId !== artifactId && this.activeId !== artifactId)
+        ) {
+          return;
+        }
         console.error("Failed to refresh artifact content:", err);
       }
     }

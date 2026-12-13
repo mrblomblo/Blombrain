@@ -180,12 +180,110 @@ function tokenizeSimpleShellWords(command: string): string[] {
   return tokens;
 }
 
+const UNSAFE_PREFIX_BINARIES = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "fish",
+  "python",
+  "python3",
+  "node",
+  "deno",
+  "bun",
+  "ruby",
+  "perl",
+  "php",
+  "pwsh",
+  "powershell",
+  "cmd",
+  "rm",
+  "rmdir",
+  "find",
+  "xargs",
+  "dd",
+  "mkfs",
+  "chmod",
+  "chown",
+  "kill",
+  "pkill",
+  "killall",
+  "mv",
+  "cp",
+  "ln",
+  "curl",
+  "wget",
+  "nc",
+  "ncat",
+  "socat",
+  "ssh",
+  "scp",
+  "rsync",
+  "sudo",
+  "su",
+  "doas",
+  "env",
+  "awk",
+  "sed",
+  "tee",
+]);
+
+const SUBCOMMAND_VALUE_FLAGS = new Set([
+  "-C",
+  "--git-dir",
+  "--work-tree",
+  "--prefix",
+  "--dir",
+  "--cwd",
+  "--context",
+  "-H",
+  "--host",
+  "-n",
+  "--namespace",
+  "--manifest-path",
+  "--python",
+]);
+
+const SUBCOMMAND_BOOL_FLAGS = new Set([
+  "--no-pager",
+  "--literal-pathspecs",
+  "--no-optional-locks",
+  "--silent",
+  "-s",
+  "--quiet",
+  "-q",
+  "--verbose",
+  "-v",
+]);
+
+const SUBCOMMAND_UNSAFE_FLAG_PREFIXES = [
+  "-c",
+  "--config",
+  "--exec-path",
+  "--upload-pack",
+  "--receive-pack",
+  "--git-common-dir",
+  "--registry",
+  "--userconfig",
+];
+
+function isUnsafePrefixBinary(baseBin: string): boolean {
+  return (
+    UNSAFE_PREFIX_BINARIES.has(baseBin) ||
+    baseBin.startsWith("mkfs.") ||
+    /^python\d*(?:\.\d+)*$/.test(baseBin)
+  );
+}
+
 /**
  * Derives a safe default allowlist pattern and match mode from a command string.
  * - Compound/chained commands default to exact-match so chaining can never piggyback on a prefix rule.
- * - Subcommand CLIs include the subcommand (e.g. `npm test`, `git commit`).
- * - Package runners include the package name (e.g. `npx -y modern-web-guidance@latest`).
- * - Simple binaries default to the binary name (e.g. `touch`, `curl`).
+ * - Interpreters and destructive/network/privilege-escalation binaries default to exact-match.
+ * - Subcommand CLIs include leading safe flags + the subcommand (e.g. `npm test`, `git -C . status`),
+ *   or fall back to exact-match if no safe subcommand can be extracted.
+ * - Package runners include the package name (e.g. `npx -y modern-web-guidance@latest`),
+ *   or fall back to exact-match if no package name is found.
+ * - Other simple binaries default to the binary name (e.g. `touch`).
  */
 export function deriveSuggestedRulePattern(command: string): {
   pattern: string;
@@ -207,20 +305,67 @@ export function deriveSuggestedRulePattern(command: string): {
   if (tokens.length === 0) return { pattern: trimmed, matchMode: "exact" };
 
   const bin = tokens[0];
-  const baseBin = path.posix.basename(bin).toLowerCase();
+  if (bin.includes("=")) {
+    return { pattern: target, matchMode: "exact" };
+  }
+  const baseBin = path.posix.basename(bin.replace(/\\/g, "/")).toLowerCase().replace(/\.exe$/, "");
+
+  if (isUnsafePrefixBinary(baseBin)) {
+    return { pattern: target, matchMode: "exact" };
+  }
 
   if (PACKAGE_RUNNER_CLIS.has(baseBin)) {
+    if (tokens.some((t, idx) => idx > 0 && (t === "-c" || t === "--call"))) {
+      return { pattern: target, matchMode: "exact" };
+    }
     const parts = [bin];
-    for (let i = 1; i < tokens.length && i <= 4; i++) {
+    let foundPackage = false;
+    for (let i = 1; i < tokens.length && i <= 5; i++) {
       const tok = tokens[i];
       parts.push(tok);
-      if (!tok.startsWith("-")) break;
+      if (!tok.startsWith("-")) {
+        foundPackage = true;
+        break;
+      }
+    }
+    if (!foundPackage) {
+      return { pattern: target, matchMode: "exact" };
     }
     return { pattern: parts.join(" "), matchMode: "prefix" };
   }
 
-  if (SUBCOMMAND_CLIS.has(baseBin) && tokens.length >= 2 && !tokens[1].startsWith("-")) {
-    return { pattern: `${bin} ${tokens[1]}`, matchMode: "prefix" };
+  if (SUBCOMMAND_CLIS.has(baseBin)) {
+    let i = 1;
+    while (i < tokens.length) {
+      const tok = tokens[i];
+      if (!tok.startsWith("-")) {
+        return { pattern: tokens.slice(0, i + 1).join(" "), matchMode: "prefix" };
+      }
+      if (
+        SUBCOMMAND_UNSAFE_FLAG_PREFIXES.some(
+          (p) => tok === p || tok.startsWith(p + "=") || (p === "-c" && tok.startsWith("-c"))
+        )
+      ) {
+        return { pattern: target, matchMode: "exact" };
+      }
+      if (SUBCOMMAND_BOOL_FLAGS.has(tok)) {
+        i += 1;
+        continue;
+      }
+      if (SUBCOMMAND_VALUE_FLAGS.has(tok)) {
+        if (i + 1 >= tokens.length) {
+          return { pattern: target, matchMode: "exact" };
+        }
+        i += 2;
+        continue;
+      }
+      if ((tok.startsWith("--") && tok.includes("=")) || /^-C.+/.test(tok)) {
+        i += 1;
+        continue;
+      }
+      return { pattern: target, matchMode: "exact" };
+    }
+    return { pattern: target, matchMode: "exact" };
   }
 
   return { pattern: bin, matchMode: "prefix" };

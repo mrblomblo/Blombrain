@@ -13,6 +13,14 @@ import {
   finalizeUploadedSkillFolder,
 } from "../services/skills.js";
 import type { SkillWriteBody } from "../types.js";
+import {
+  idParamSchema,
+  nonEmptyString,
+  parseWithSchema,
+  safeIdParamSchema,
+  safeIdSchema,
+  z,
+} from "../utils/validation.js";
 
 const IGNORED_SKILL_PATH_SEGMENTS = new Set([
   "node_modules",
@@ -23,6 +31,49 @@ const IGNORED_SKILL_PATH_SEGMENTS = new Set([
   ".DS_Store",
 ]);
 const MAX_SKILL_FILES = 200;
+
+const skillIdParamSchema = idParamSchema("skill ID");
+const safeSkillIdParamSchema = safeIdParamSchema("skill ID");
+
+const skillImportBodySchema = z
+  .object({
+    dirPath: z.string().optional(),
+    sourcePath: z.string().optional(),
+  })
+  .superRefine((val, ctx) => {
+    const target = val.dirPath ?? val.sourcePath;
+    if (typeof target !== "string" || !target.trim()) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["dirPath"],
+        message: "dirPath must be a non-empty string",
+      });
+    }
+  });
+
+const skillCreateBodySchema = z.object({
+  id: safeIdSchema("skill id").optional(),
+  name: nonEmptyString("name"),
+  description: nonEmptyString("description"),
+  instructions: nonEmptyString("instructions"),
+  dirPath: z.string().nullable().optional(),
+  sourceUrl: z.string().nullable().optional(),
+  isEnabled: z.boolean().optional(),
+  summary: z.string().nullable().optional(),
+  keywords: z.string().nullable().optional(),
+});
+
+const skillUpdateBodySchema = z.object({
+  id: z.string().nullable().optional(),
+  name: nonEmptyString("name"),
+  description: nonEmptyString("description"),
+  instructions: nonEmptyString("instructions"),
+  dirPath: z.string().nullable().optional(),
+  sourceUrl: z.string().nullable().optional(),
+  isEnabled: z.boolean().optional(),
+  summary: z.string().nullable().optional(),
+  keywords: z.string().nullable().optional(),
+});
 
 export async function skillRoutes(app: FastifyInstance) {
   app.get("/api/skills", async (_req: FastifyRequest, reply: FastifyReply) => {
@@ -97,11 +148,9 @@ export async function skillRoutes(app: FastifyInstance) {
   });
 
   app.post("/api/skills/import", async (req: FastifyRequest, reply: FastifyReply) => {
-    const { dirPath, sourcePath } = (req.body ?? {}) as { dirPath?: string; sourcePath?: string };
-    const targetPath = dirPath || sourcePath;
-    if (!targetPath) {
-      return reply.code(400).send({ error: { message: "dirPath is required" } });
-    }
+    const body = parseWithSchema(skillImportBodySchema, req.body, reply);
+    if (!body) return;
+    const targetPath = (body.dirPath ?? body.sourcePath) as string;
     try {
       const imported = importSkillFromDirectory(targetPath);
       return reply.send(imported);
@@ -111,31 +160,34 @@ export async function skillRoutes(app: FastifyInstance) {
   });
 
   app.get("/api/skills/:id", async (req: FastifyRequest, reply: FastifyReply) => {
-    const { id } = req.params as { id: string };
+    const params = parseWithSchema(skillIdParamSchema, req.params, reply);
+    if (!params) return;
+    const { id } = params;
     const skill = getSkillById(id);
     if (!skill) return reply.code(404).send({ error: { message: "Skill not found" } });
     return reply.send(skill);
   });
 
   app.post("/api/skills", async (req: FastifyRequest, reply: FastifyReply) => {
-    const body = req.body as SkillWriteBody;
-    if (!body.name || !body.description || !body.instructions) {
-      return reply.code(400).send({ error: { message: "name, description, and instructions are required" } });
-    }
-    const created = upsertSkill(body);
+    const body = parseWithSchema(skillCreateBodySchema, req.body, reply);
+    if (!body) return;
+    const created = upsertSkill(body as SkillWriteBody);
     return reply.send(created);
   });
 
   app.put("/api/skills/:id", async (req: FastifyRequest, reply: FastifyReply) => {
-    const { id } = req.params as { id: string };
-    const body = req.body as SkillWriteBody;
-    const updated = upsertSkill({ ...body, id });
+    const params = parseWithSchema(safeSkillIdParamSchema, req.params, reply);
+    if (!params) return;
+    const body = parseWithSchema(skillUpdateBodySchema, req.body, reply);
+    if (!body) return;
+    const updated = upsertSkill({ ...body, id: params.id } as SkillWriteBody);
     return reply.send(updated);
   });
 
   app.delete("/api/skills/:id", async (req: FastifyRequest, reply: FastifyReply) => {
-    const { id } = req.params as { id: string };
-    const success = deleteSkill(id);
+    const params = parseWithSchema(safeSkillIdParamSchema, req.params, reply);
+    if (!params) return;
+    const success = deleteSkill(params.id);
     return reply.send({ success });
   });
 }

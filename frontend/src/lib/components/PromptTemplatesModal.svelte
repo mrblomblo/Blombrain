@@ -10,6 +10,7 @@
     deletePromptTemplate,
   } from "../api";
   import type { PromptTemplateInfo } from "../types";
+  import { confirmStore } from "../stores/confirmStore.svelte";
 
   interface Props {
     isOpen: boolean;
@@ -91,6 +92,17 @@
   }
 
   async function handleDelete(tpl: PromptTemplateInfo) {
+    const confirmed = await confirmStore.confirm({
+      title: "Delete Prompt Template",
+      message: `Are you sure you want to delete "/${tpl.name}"?`,
+      confirmText: "Delete",
+      confirmStyle: "danger",
+      cancelText: "Cancel",
+      cancelStyle: "ghost",
+      cancelOutline: true,
+    });
+    if (!confirmed) return;
+
     errorMsg = null;
     try {
       await deletePromptTemplate(tpl.id);

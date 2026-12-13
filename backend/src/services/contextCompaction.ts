@@ -47,7 +47,7 @@ export function getLatestConversationCompaction(
         created_at: number;
       }
     >(
-      "SELECT * FROM conversation_compactions WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 20"
+      "SELECT * FROM conversation_compactions WHERE conversation_id = ? ORDER BY created_at DESC"
     )
     .all(conversationId);
 
@@ -76,7 +76,10 @@ export function saveConversationCompaction(params: {
 }): ConversationCompactionRecord {
   const id = crypto.randomUUID();
   const now = Date.now();
-  db.prepare(
+  const row = db.prepare<
+    [string, string, string, string, number, number, number],
+    { id: string }
+  >(
     `INSERT INTO conversation_compactions
       (id, conversation_id, through_message_id, summary, original_tokens, summary_tokens, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -84,8 +87,9 @@ export function saveConversationCompaction(params: {
       summary = excluded.summary,
       original_tokens = excluded.original_tokens,
       summary_tokens = excluded.summary_tokens,
-      created_at = excluded.created_at`
-  ).run(
+      created_at = excluded.created_at
+     RETURNING id`
+  ).get(
     id,
     params.conversationId,
     params.throughMessageId,
@@ -96,7 +100,7 @@ export function saveConversationCompaction(params: {
   );
 
   return {
-    id,
+    id: row?.id ?? id,
     conversationId: params.conversationId,
     throughMessageId: params.throughMessageId,
     summary: params.summary,
@@ -362,7 +366,13 @@ export async function compactMessagesWithLLM(opts: {
     let collected = "";
     while (true) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        const tailEvents = parser("", true);
+        for (const ev of tailEvents) {
+          if (ev.delta) collected += ev.delta;
+        }
+        break;
+      }
       const events = parser(Buffer.from(value));
       for (const ev of events) {
         if (ev.delta) collected += ev.delta;
@@ -371,6 +381,7 @@ export async function compactMessagesWithLLM(opts: {
 
     const cleanedSummary = collected
       .replace(/<(?:think|thought|reason|reasoning)>[\s\S]*?<\/(?:think|thought|reason|reasoning)>/gi, "")
+      .replace(/<(?:think|thought|reason|reasoning)>[\s\S]*$/gi, "")
       .trim();
 
     if (!cleanedSummary || cleanedSummary.length < 20) {

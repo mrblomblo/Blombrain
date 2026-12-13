@@ -53,7 +53,7 @@
   let menuEl = $state<HTMLDivElement | null>(null);
   let listEl = $state<HTMLDivElement | null>(null);
   let menuStyle = $state("top:-9999px;left:-9999px;");
-  let listMaxHeight = $state("calc(100vh - 16px)");
+  let listMaxHeight = $state("calc(100dvh - 16px)");
   let menuPlacement = $state<"bottom" | "top">("bottom");
 
   const GAP = 4;
@@ -133,11 +133,13 @@
 
     window.addEventListener("resize", handleViewportChange);
     window.addEventListener("scroll", handleViewportChange, true);
+    window.addEventListener("keydown", handleKeydown, true);
     document.addEventListener("pointerdown", handleOutsideEvent, true);
     document.addEventListener("click", handleOutsideEvent, true);
     return () => {
       window.removeEventListener("resize", handleViewportChange);
       window.removeEventListener("scroll", handleViewportChange, true);
+      window.removeEventListener("keydown", handleKeydown, true);
       document.removeEventListener("pointerdown", handleOutsideEvent, true);
       document.removeEventListener("click", handleOutsideEvent, true);
     };
@@ -159,32 +161,37 @@
     if (!isOpen) return;
     if (e.key === "Escape") {
       e.preventDefault();
+      e.stopPropagation();
       isOpen = false;
+      triggerEl?.focus();
     } else if (e.key === "ArrowDown") {
       e.preventDefault();
+      e.stopPropagation();
       if (options.length > 0) {
         highlightedIndex = (highlightedIndex + 1) % options.length;
       }
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
+      e.stopPropagation();
       if (options.length > 0) {
         highlightedIndex =
           (highlightedIndex - 1 + options.length) % options.length;
       }
     } else if (e.key === "Home") {
       e.preventDefault();
+      e.stopPropagation();
       if (options.length > 0) highlightedIndex = 0;
     } else if (e.key === "End") {
       e.preventDefault();
+      e.stopPropagation();
       if (options.length > 0) highlightedIndex = options.length - 1;
     } else if (e.key === "Enter" && highlightedIndex >= 0 && highlightedIndex < options.length) {
       e.preventDefault();
+      e.stopPropagation();
       handleSelect(options[highlightedIndex].value);
     }
   }
 </script>
-
-<svelte:window onkeydown={handleKeydown} />
 
 <div class="relative inline-block w-full">
   <button

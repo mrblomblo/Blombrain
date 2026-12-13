@@ -90,7 +90,7 @@
       <span class={showLabels ? "hidden @[310px]:inline" : "hidden @[500px]:inline"}>Artifacts</span>
       {#if artifactStore.conversationArtifacts.length > 0}
         <span
-          class="rounded-full px-1.5 py-0.2 font-mono text-[10px] {sidePanelStore.activeView ===
+          class="rounded-full px-1.5 py-0.5 font-mono text-[10px] {sidePanelStore.activeView ===
           'artifact'
             ? 'bg-bg-inset text-fg-muted'
             : 'bg-bg text-fg-subtle'}"
@@ -121,7 +121,7 @@
       {/if}
       <span class={showLabels ? "hidden @[310px]:inline" : "hidden @[500px]:inline"}>Agents</span>
       <span
-        class="rounded-full px-1.5 py-0.2 font-mono text-[10px] {subagentStore.activeCount > 0
+        class="rounded-full px-1.5 py-0.5 font-mono text-[10px] {subagentStore.activeCount > 0
           ? 'bg-accent/20 text-accent font-semibold'
           : sidePanelStore.activeView === 'subagents'
             ? 'bg-bg-inset text-fg-muted'

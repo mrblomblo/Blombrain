@@ -31,8 +31,19 @@ const WMO_WEATHER_CODES: Record<number, string> = {
   99: "Thunderstorm with heavy hail",
 };
 
+const WEATHER_FETCH_TIMEOUT_MS = 15_000;
+const TOOL_USER_AGENT = "Blombrain/0.9.0 (desktop-assistant)";
+
 async function fetchJson(url: string, signal?: AbortSignal): Promise<any> {
-  const response = await fetch(url, { signal });
+  const timeoutSignal = AbortSignal.timeout(WEATHER_FETCH_TIMEOUT_MS);
+  const effectiveSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+  const response = await fetch(url, {
+    signal: effectiveSignal,
+    headers: {
+      "User-Agent": TOOL_USER_AGENT,
+      Accept: "application/json",
+    },
+  });
   const text = await response.text();
 
   if (!response.ok) {

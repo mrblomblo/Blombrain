@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import {
   buildInteractiveSandboxSpec,
   collectSensitiveWorkspaceFiles,
@@ -43,11 +44,11 @@ interface InternalTerminalSession {
 const MAX_SESSIONS = 16;
 const MAX_SCROLLBACK_CHARS = 64 * 1024;
 
-// Inline zero-native-addon Python3 PTY bridge (stdlib only: json, fcntl, os, pty, select, signal, struct, sys, termios).
+// Inline zero-native-addon Python3 PTY bridge (stdlib only: json, fcntl, os, pty, select, signal, struct, sys, termios, time).
 // Uses newline-delimited JSON control framing on stdin so Escape, fish/xterm OSC/DA1 replies,
 // vim keystrokes, and UTF-8 pastes are 100% transparent without escape-prefix buffering stalls.
 const PYTHON_PTY_BRIDGE = `
-import fcntl, json, os, pty, select, signal, struct, sys, termios
+import fcntl, json, os, pty, select, signal, struct, sys, termios, time
 
 cols = int(sys.argv[1])
 rows = int(sys.argv[2])
@@ -96,6 +97,57 @@ def write_all(fd, data):
 stdin_fd = sys.stdin.fileno()
 stdout_fd = sys.stdout.fileno()
 line_buf = b""
+child_exited = False
+
+def terminate_child():
+    global child_exited
+    if child_exited:
+        return
+    try:
+        done_pid, _ = os.waitpid(pid, os.WNOHANG)
+        if done_pid == pid:
+            child_exited = True
+            return
+    except ChildProcessError:
+        child_exited = True
+        return
+    except Exception:
+        pass
+
+    def send_sig(sig):
+        try:
+            pgid = os.getpgid(pid)
+            if pgid != os.getpgrp():
+                os.killpg(pgid, sig)
+                return
+        except Exception:
+            pass
+        try:
+            os.kill(pid, sig)
+        except Exception:
+            pass
+
+    send_sig(signal.SIGTERM)
+    deadline = time.monotonic() + 0.3
+    while time.monotonic() < deadline:
+        try:
+            done_pid, _ = os.waitpid(pid, os.WNOHANG)
+            if done_pid == pid:
+                child_exited = True
+                return
+        except ChildProcessError:
+            child_exited = True
+            return
+        except Exception:
+            break
+        time.sleep(0.02)
+
+    send_sig(signal.SIGKILL)
+    try:
+        os.waitpid(pid, 0)
+    except Exception:
+        pass
+    child_exited = True
 
 def handle_stdin_chunk(chunk):
     global line_buf
@@ -142,6 +194,7 @@ try:
                 break
         done_pid, status = os.waitpid(pid, os.WNOHANG)
         if done_pid == pid:
+            child_exited = True
             while True:
                 r2, _, _ = select.select([master_fd], [], [], 0.05)
                 if master_fd not in r2:
@@ -160,6 +213,7 @@ finally:
         os.close(master_fd)
     except Exception:
         pass
+    terminate_child()
 `;
 
 const STRIPPED_HOST_ENV_KEYS = new Set([
@@ -453,8 +507,11 @@ class TerminalManager {
       }
     };
 
-    const appendData = (chunk: Buffer) => {
-      const text = chunk.toString("utf-8");
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
+
+    const appendText = (text: string) => {
+      if (!text) return;
       internal.scrollback += text;
       if (internal.scrollback.length > MAX_SCROLLBACK_CHARS) {
         internal.scrollback = internal.scrollback.slice(-MAX_SCROLLBACK_CHARS);
@@ -462,8 +519,8 @@ class TerminalManager {
       emit({ type: "data", data: text });
     };
 
-    proc.stdout?.on("data", appendData);
-    proc.stderr?.on("data", appendData);
+    proc.stdout?.on("data", (chunk: Buffer) => appendText(stdoutDecoder.write(chunk)));
+    proc.stderr?.on("data", (chunk: Buffer) => appendText(stderrDecoder.write(chunk)));
 
     proc.on("error", (err) => {
       internal.info.alive = false;
@@ -471,6 +528,8 @@ class TerminalManager {
     });
 
     proc.on("close", (code, signal) => {
+      appendText(stdoutDecoder.end());
+      appendText(stderrDecoder.end());
       internal.info.alive = false;
       internal.info.exitCode = code ?? null;
       internal.cleanup?.();

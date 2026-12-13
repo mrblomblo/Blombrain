@@ -35,6 +35,7 @@
   import ModelDropdown from "../ui/ModelDropdown.svelte";
   import ToggleSwitch from "../ui/ToggleSwitch.svelte";
   import Button from "../ui/Button.svelte";
+  import { toastStore } from "../../stores/toast.svelte";
 
   const queryClient = useQueryClient();
 
@@ -55,7 +56,9 @@
       await forceSyncModels();
       await queryClient.invalidateQueries({ queryKey: ["models"] });
     } catch (err) {
-      alert(err instanceof Error ? err.message : "Failed to resync models.");
+      toastStore.error(
+        err instanceof Error ? err.message : "Failed to resync models.",
+      );
     } finally {
       resyncing = false;
     }
@@ -171,7 +174,9 @@
       });
       await queryClient.invalidateQueries({ queryKey: ["models"] });
     } catch (err) {
-      alert(err instanceof Error ? err.message : "Failed to reassign parent model.");
+      toastStore.error(
+        err instanceof Error ? err.message : "Failed to reassign parent model.",
+      );
     }
   }
 
@@ -230,7 +235,7 @@
       });
       await queryClient.invalidateQueries({ queryKey: ["models"] });
     } catch (err) {
-      alert(
+      toastStore.error(
         err instanceof Error ? err.message : "Failed to toggle hide state.",
       );
     }
@@ -238,7 +243,7 @@
 
   async function handleToggleDefault(model: ModelInfo) {
     if (model.isHidden && !model.isDefault) {
-      alert("A hidden model cannot be set as default.");
+      toastStore.warning("A hidden model cannot be set as default.");
       return;
     }
     try {
@@ -249,7 +254,7 @@
       });
       await queryClient.invalidateQueries({ queryKey: ["models"] });
     } catch (err) {
-      alert(
+      toastStore.error(
         err instanceof Error ? err.message : "Failed to set default model.",
       );
     }
@@ -280,7 +285,9 @@
       });
       await queryClient.invalidateQueries({ queryKey: ["models"] });
     } catch (err) {
-      alert(err instanceof Error ? err.message : "Failed to duplicate preset.");
+      toastStore.error(
+        err instanceof Error ? err.message : "Failed to duplicate preset.",
+      );
     }
   }
 
@@ -421,7 +428,9 @@
       await queryClient.invalidateQueries({ queryKey: ["models"] });
       if (selectedModelId === model.id) cancelForm();
     } catch (err) {
-      alert(err instanceof Error ? err.message : "Failed to remove settings.");
+      toastStore.error(
+        err instanceof Error ? err.message : "Failed to remove settings.",
+      );
     } finally {
       formBusy = false;
     }
@@ -1195,6 +1204,7 @@
               variant="default"
               outline
               size="sm"
+              type="button"
               onclick={cancelForm}
               disabled={formBusy}
             >

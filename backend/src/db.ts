@@ -928,7 +928,191 @@ const migration17: Migration = {
   },
 };
 
-const migrations: Migration[] = [migration1, migration2, migration3, migration4, migration5, migration6, migration7, migration8, migration9, migration10, migration11, migration12, migration13, migration14, migration15, migration16, migration17];
+const migration18: Migration = {
+  version: 18,
+  description: "Enforce NOT NULL on messages.id and remove any pre-existing id IS NULL ghost rows",
+  run: () => {
+    db.exec(`
+      DELETE FROM messages WHERE id IS NULL;
+
+      CREATE TABLE messages_new (
+        id              TEXT PRIMARY KEY NOT NULL,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        parent_id       TEXT REFERENCES messages_new(id) ON DELETE SET NULL,
+        role            TEXT NOT NULL CHECK(role IN ('system','user','assistant','tool')),
+        content         TEXT NOT NULL DEFAULT '',
+        error           TEXT,
+        stats           TEXT,
+        model           TEXT,
+        tool_calls      TEXT,
+        tool_call_id    TEXT,
+        created_at      INTEGER NOT NULL
+      );
+
+      INSERT INTO messages_new (id, conversation_id, parent_id, role, content, error, stats, model, tool_calls, tool_call_id, created_at)
+      SELECT id, conversation_id, parent_id, role, content, error, stats, model, tool_calls, tool_call_id, created_at
+      FROM messages
+      WHERE id IS NOT NULL;
+
+      DROP TABLE messages;
+      ALTER TABLE messages_new RENAME TO messages;
+
+      CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_messages_parent ON messages(parent_id);
+    `);
+  },
+};
+
+const migration19: Migration = {
+  version: 19,
+  description: "Deduplicate command_approval_rules with unique index, clean orphaned FKs, add FK cascades to conversation_compactions and subagent_runs, and add missing indexes",
+  run: () => {
+    db.exec(`
+      -- 1. Deduplicate command_approval_rules (keeping enabled, most-recently-updated rule per tuple)
+      DELETE FROM command_approval_rules
+      WHERE rowid NOT IN (
+        SELECT rid FROM (
+          SELECT rowid AS rid,
+                 ROW_NUMBER() OVER (
+                   PARTITION BY scope, COALESCE(scope_id, ''), pattern, match_mode
+                   ORDER BY is_enabled DESC, updated_at DESC, created_at DESC, rowid DESC
+                 ) AS rn
+          FROM command_approval_rules
+        )
+        WHERE rn = 1
+      );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_cmd_rules_unique
+        ON command_approval_rules(scope, COALESCE(scope_id, ''), pattern, match_mode);
+
+      -- 2. Clean up orphaned references across FK tables before rebuilding / enabling FK checks
+      DELETE FROM messages
+      WHERE conversation_id NOT IN (SELECT id FROM conversations);
+
+      UPDATE messages
+      SET parent_id = NULL
+      WHERE parent_id IS NOT NULL
+        AND parent_id NOT IN (SELECT id FROM messages);
+
+      DELETE FROM cached_models
+      WHERE backend_id NOT IN (SELECT id FROM backends);
+
+      DELETE FROM artifacts
+      WHERE conversation_id NOT IN (SELECT id FROM conversations);
+
+      DELETE FROM conversation_scratchpad
+      WHERE conversation_id NOT IN (SELECT id FROM conversations);
+
+      DELETE FROM workspace_checkpoints
+      WHERE conversation_id NOT IN (SELECT id FROM conversations);
+
+      DELETE FROM conversation_checklists
+      WHERE conversation_id NOT IN (SELECT id FROM conversations);
+
+      DELETE FROM conversation_compactions
+      WHERE conversation_id NOT IN (SELECT id FROM conversations)
+         OR through_message_id NOT IN (SELECT id FROM messages);
+
+      DELETE FROM subagent_runs
+      WHERE conversation_id NOT IN (SELECT id FROM conversations);
+
+      UPDATE subagent_runs
+      SET parent_message_id = NULL
+      WHERE parent_message_id IS NOT NULL
+        AND parent_message_id NOT IN (SELECT id FROM messages);
+
+      UPDATE memories
+      SET source_conversation_id = NULL
+      WHERE source_conversation_id IS NOT NULL
+        AND source_conversation_id NOT IN (SELECT id FROM conversations);
+
+      UPDATE conversations
+      SET folder_id = NULL, folder = NULL
+      WHERE folder_id IS NOT NULL
+        AND folder_id NOT IN (SELECT id FROM folders);
+
+      UPDATE attachments
+      SET conversation_id = NULL
+      WHERE conversation_id IS NOT NULL
+        AND conversation_id NOT IN (SELECT id FROM conversations);
+
+      UPDATE attachments
+      SET message_id = NULL
+      WHERE message_id IS NOT NULL
+        AND message_id NOT IN (SELECT id FROM messages);
+
+      -- 3. Rebuild conversation_compactions with FK on through_message_id
+      DROP TABLE IF EXISTS conversation_compactions_new;
+      CREATE TABLE conversation_compactions_new (
+        id                 TEXT PRIMARY KEY,
+        conversation_id    TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        through_message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        summary            TEXT NOT NULL,
+        original_tokens    INTEGER NOT NULL DEFAULT 0,
+        summary_tokens     INTEGER NOT NULL DEFAULT 0,
+        created_at         INTEGER NOT NULL,
+        UNIQUE(conversation_id, through_message_id)
+      );
+
+      INSERT INTO conversation_compactions_new (
+        id, conversation_id, through_message_id, summary, original_tokens, summary_tokens, created_at
+      )
+      SELECT id, conversation_id, through_message_id, summary, original_tokens, summary_tokens, created_at
+      FROM conversation_compactions;
+
+      DROP TABLE conversation_compactions;
+      ALTER TABLE conversation_compactions_new RENAME TO conversation_compactions;
+
+      CREATE INDEX IF NOT EXISTS idx_compactions_conv ON conversation_compactions(conversation_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_compactions_through_msg ON conversation_compactions(through_message_id);
+
+      -- 4. Rebuild subagent_runs with FK on parent_message_id
+      DROP TABLE IF EXISTS subagent_runs_new;
+      CREATE TABLE subagent_runs_new (
+        id                TEXT PRIMARY KEY,
+        conversation_id   TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        parent_message_id TEXT REFERENCES messages(id) ON DELETE CASCADE,
+        parent_call_id    TEXT,
+        title             TEXT NOT NULL,
+        instructions      TEXT NOT NULL,
+        allow_writes      INTEGER NOT NULL DEFAULT 0,
+        model             TEXT NOT NULL,
+        status            TEXT NOT NULL,
+        report            TEXT,
+        transcript        TEXT NOT NULL DEFAULT '',
+        files_changed     TEXT NOT NULL DEFAULT '[]',
+        stats             TEXT,
+        error             TEXT,
+        started_at        INTEGER NOT NULL,
+        finished_at       INTEGER
+      );
+
+      INSERT INTO subagent_runs_new (
+        id, conversation_id, parent_message_id, parent_call_id,
+        title, instructions, allow_writes, model, status,
+        report, transcript, files_changed, stats, error, started_at, finished_at
+      )
+      SELECT
+        id, conversation_id, parent_message_id, parent_call_id,
+        title, instructions, allow_writes, model, status,
+        report, transcript, files_changed, stats, error, started_at, finished_at
+      FROM subagent_runs;
+
+      DROP TABLE subagent_runs;
+      ALTER TABLE subagent_runs_new RENAME TO subagent_runs;
+
+      CREATE INDEX IF NOT EXISTS idx_subagent_runs_conv ON subagent_runs(conversation_id, started_at);
+      CREATE INDEX IF NOT EXISTS idx_subagent_runs_parent_msg ON subagent_runs(parent_message_id);
+
+      -- 5. Add missing query indexes
+      CREATE INDEX IF NOT EXISTS idx_cached_models_backend ON cached_models(backend_id);
+      CREATE INDEX IF NOT EXISTS idx_memories_source_conv ON memories(source_conversation_id);
+      CREATE INDEX IF NOT EXISTS idx_attachments_disk_path ON attachments(disk_path);
+    `);
+  },
+};
+
+const migrations: Migration[] = [migration1, migration2, migration3, migration4, migration5, migration6, migration7, migration8, migration9, migration10, migration11, migration12, migration13, migration14, migration15, migration16, migration17, migration18, migration19];
 
 const currentVersion = db.pragma("user_version", { simple: true }) as number;
 
@@ -1005,21 +1189,5 @@ if (migratedFromRoot) {
     console.error("[db] Failed to rewrite migrated file paths:", err);
   }
 }
-
-export const insertMessage = db.prepare<{
-  id: string;
-  conversationId: string;
-  parentId: string | null;
-  role: "system" | "user" | "assistant" | "tool";
-  content: string;
-  error: string | null;
-  stats: string | null;
-  model: string | null;
-  toolCalls: string | null;
-  toolCallId: string | null;
-  createdAt: number;
-}>(
-  "INSERT INTO messages (id, conversation_id, parent_id, role, content, error, stats, model, tool_calls, tool_call_id, created_at) VALUES (@id, @conversationId, @parentId, @role, @content, @error, @stats, @model, @toolCalls, @toolCallId, @createdAt)"
-);
 
 export default db;

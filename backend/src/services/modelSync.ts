@@ -17,12 +17,17 @@ export function clearBackendStatus(backendId: string): void {
   backendStatusMap.delete(backendId);
 }
 
+function normalizeBackendBaseUrl(baseUrl: string): string {
+  return baseUrl.trim().replace(/\/+$/, "").replace(/\/v1$/i, "");
+}
+
 async function fetchRawModelsForBackend(backend: ResolvedBackend): Promise<FetchedRawModel[] | null> {
+  const baseUrl = normalizeBackendBaseUrl(backend.baseUrl);
   const headers = backend.apiKey ? { Authorization: `Bearer ${backend.apiKey}` } : undefined;
 
   // 1. Try OpenAI-compatible /v1/models endpoint
   try {
-    const res = await fetch(`${backend.baseUrl}/v1/models`, {
+    const res = await fetch(`${baseUrl}/v1/models`, {
       signal: AbortSignal.timeout(3000),
       headers,
     });
@@ -50,7 +55,7 @@ async function fetchRawModelsForBackend(backend: ResolvedBackend): Promise<Fetch
   // 2. Fallback for Ollama native endpoint (/api/tags)
   if (backend.apiType === "ollama") {
     try {
-      const res = await fetch(`${backend.baseUrl}/api/tags`, {
+      const res = await fetch(`${baseUrl}/api/tags`, {
         signal: AbortSignal.timeout(3000),
         headers,
       });

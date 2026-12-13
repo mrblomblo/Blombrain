@@ -36,9 +36,14 @@ export const lmStudioAdapter: ApiAdapter = {
     const isCacheFresh =
       cachedJit !== undefined &&
       now - cachedJit.timestamp < JIT_CACHE_TTL_MS &&
-      cachedJit.requestedCtx === requestedCtx;
+      (cachedJit.requestedCtx === requestedCtx ||
+        (cachedJit.detectedCtx !== null && cachedJit.detectedCtx === requestedCtx));
 
-    if (!isCacheFresh) {
+    if (isCacheFresh) {
+      if (cachedJit.detectedCtx !== null && requestedCtx !== cachedJit.detectedCtx && onConfigFix) {
+        onConfigFix({ ctx_length: cachedJit.detectedCtx });
+      }
+    } else {
       let detectedCtx: number | null = null;
       try {
         const checkRes = await fetch(`${baseUrl}/api/v1/models`, {
@@ -70,7 +75,7 @@ export const lmStudioAdapter: ApiAdapter = {
         // Proceed if fetch times out
       }
       jitModelCache.set(jitCacheKey, {
-        requestedCtx: detectedCtx ?? requestedCtx,
+        requestedCtx,
         detectedCtx,
         timestamp: now,
       });
@@ -108,8 +113,8 @@ export const lmStudioAdapter: ApiAdapter = {
     let startTime = Date.now();
     let firstTokenTime: number | null = null;
 
-    return (chunk: Buffer | string): StreamEvent[] => {
-      const events = openAIParser(chunk);
+    return (chunk: Buffer | string, flush = false): StreamEvent[] => {
+      const events = openAIParser(chunk, flush);
 
       // Calculate Rich Telemetry manually since OpenAI compat doesn't stream tok/s natively
       for (const event of events) {

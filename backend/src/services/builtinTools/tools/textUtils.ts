@@ -1,4 +1,5 @@
 import type { BuiltInToolDefinition } from "../types.js";
+import { compileSafeRegex, MAX_REGEX_INPUT_LENGTH } from "./argParsers.js";
 
 function unique(values: string[]): string[] {
   return [...new Set(values)];
@@ -297,10 +298,22 @@ export const textUtilsTool: BuiltInToolDefinition = {
               isError: true,
             };
           }
+          if (text.length > MAX_REGEX_INPUT_LENGTH) {
+            return {
+              content: JSON.stringify(
+                {
+                  error: `Input text exceeds maximum length of ${MAX_REGEX_INPUT_LENGTH} characters for regex_match.`,
+                },
+                null,
+                2
+              ),
+              isError: true,
+            };
+          }
 
           const flags = typeof args.flags === "string" ? args.flags : "g";
           const finalFlags = flags.includes("g") ? flags : `${flags}g`;
-          const regex = new RegExp(pattern, finalFlags);
+          const regex = compileSafeRegex(pattern, finalFlags);
 
           const limit = Number.isInteger(args.limit)
             ? Math.min(Math.max(Number(args.limit), 1), 1000)
@@ -354,12 +367,24 @@ export const textUtilsTool: BuiltInToolDefinition = {
               isError: true,
             };
           }
+          if (text.length > MAX_REGEX_INPUT_LENGTH) {
+            return {
+              content: JSON.stringify(
+                {
+                  error: `Input text exceeds maximum length of ${MAX_REGEX_INPUT_LENGTH} characters for regex_replace.`,
+                },
+                null,
+                2
+              ),
+              isError: true,
+            };
+          }
 
           const replacement =
             typeof args.replacement === "string" ? args.replacement : "";
 
           const flags = typeof args.flags === "string" ? args.flags : "g";
-          const regex = new RegExp(pattern, flags);
+          const regex = compileSafeRegex(pattern, flags);
 
           return {
             content: JSON.stringify(

@@ -35,6 +35,7 @@
   import WindowControls from "./lib/components/WindowControls.svelte";
   import WorkspacePopover from "./lib/components/WorkspacePopover.svelte";
   import Dropdown from "./lib/components/ui/Dropdown.svelte";
+  import ToastContainer from "./lib/components/ui/ToastContainer.svelte";
   import {
     upsertScratchpadEntry,
     deleteScratchpadEntryApi,
@@ -50,6 +51,7 @@
   import { terminalStore } from "./lib/stores/terminal.svelte";
   import { authStore, checkAuth } from "./lib/stores/auth.svelte";
   import { desktopWindow } from "./lib/stores/window.svelte";
+  import { toastStore } from "./lib/stores/toast.svelte";
 
   settingsStore.init();
 
@@ -82,6 +84,20 @@
   let inputHeight = $state(112);
 
   $effect(() => {
+    if (authStore.authEnabled && !authStore.authenticated) {
+      settingsOpen = false;
+      commandPaletteOpen = false;
+      promptTemplatesOpen = false;
+      showSessionParams = false;
+      showScratchpad = false;
+      showHeaderOverflow = false;
+      mobileSidebarOpen = false;
+    } else if (authStore.initialized && !settingsStore.loaded) {
+      void settingsStore.init();
+    }
+  });
+
+  $effect(() => {
     if (settingsOpen && !SettingsModalComponent) {
       import("./lib/components/SettingsModal.svelte").then((mod) => {
         SettingsModalComponent = mod.default;
@@ -90,6 +106,35 @@
   });
 
   function handleGlobalKeydown(e: KeyboardEvent) {
+    if (!authStore.initialized || (authStore.authEnabled && !authStore.authenticated)) return;
+
+    if (e.key === "Escape" && !e.defaultPrevented) {
+      if (showHeaderOverflow) {
+        e.preventDefault();
+        e.stopPropagation();
+        showHeaderOverflow = false;
+        return;
+      }
+      if (showSessionParams) {
+        e.preventDefault();
+        e.stopPropagation();
+        showSessionParams = false;
+        return;
+      }
+      if (showScratchpad) {
+        e.preventDefault();
+        e.stopPropagation();
+        showScratchpad = false;
+        return;
+      }
+      if (mobileSidebarOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        mobileSidebarOpen = false;
+        return;
+      }
+    }
+
     const mod = e.ctrlKey || e.metaKey;
     if (!mod) return;
 
@@ -137,7 +182,9 @@
       }
     } else if (e.shiftKey && key === "o") {
       e.preventDefault();
-      if (!chatStore.isStreaming) {
+      if (chatStore.isStreaming) {
+        toastStore.info("Cannot start a new chat while streaming.");
+      } else {
         chatStore.newConversation();
       }
     }
@@ -196,23 +243,39 @@
   });
 
   let hasInitialized = $state(false);
+  let deepLinkStarted = false;
+
+  function loadInitialDeepLinkIfAuthenticated() {
+    if (deepLinkStarted) return;
+    if (!authStore.initialized || (authStore.authEnabled && !authStore.authenticated)) return;
+    deepLinkStarted = true;
+    const match = window.location.pathname.match(/^\/chat\/([a-zA-Z0-9-]+)$/);
+    if (match) {
+      const uuid = match[1];
+      chatStore.loadConversation({ id: uuid } as any).finally(() => {
+        hasInitialized = true;
+      });
+    } else {
+      hasInitialized = true;
+    }
+  }
+
+  $effect(() => {
+    if (authStore.initialized && !(authStore.authEnabled && !authStore.authenticated)) {
+      loadInitialDeepLinkIfAuthenticated();
+    }
+  });
 
   onMount(() => {
     const detachWindowListeners = desktopWindow.attachListeners();
 
     checkAuth().then(() => {
-      const match = window.location.pathname.match(/^\/chat\/([a-zA-Z0-9-]+)$/);
-      if (match) {
-        const uuid = match[1];
-        chatStore.loadConversation({ id: uuid } as any).finally(() => {
-          hasInitialized = true;
-        });
-      } else {
-        hasInitialized = true;
-      }
+      if (authStore.authEnabled && !authStore.authenticated) return;
+      loadInitialDeepLinkIfAuthenticated();
     });
 
     const onPopstate = () => {
+      if (!authStore.initialized || (authStore.authEnabled && !authStore.authenticated)) return;
       const match = window.location.pathname.match(/^\/chat\/([a-zA-Z0-9-]+)$/);
       if (match) {
         chatStore.loadConversation({ id: match[1] } as any);
@@ -224,6 +287,7 @@
 
     let lastWorkspaceRefreshAt = 0;
     const triggerWorkspaceAutoRefresh = () => {
+      if (!authStore.initialized || (authStore.authEnabled && !authStore.authenticated)) return;
       if (document.visibilityState === "hidden") return;
       if (!chatStore.effectiveWorkspacePath) return;
       const now = Date.now();
@@ -244,6 +308,7 @@
 
   $effect(() => {
     if (!hasInitialized) return;
+    if (authStore.authEnabled && !authStore.authenticated) return;
 
     if (chatStore.activeConversationId) {
       const targetUrl = `/chat/${chatStore.activeConversationId}`;
@@ -369,7 +434,7 @@
                 type="button"
                 onclick={() => (mobileSidebarOpen = true)}
                 aria-label="Open menu"
-                class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-fg-muted md:hidden hover:bg-bg-elevated hover:text-fg"
+                class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-fg-muted md:hidden hover:bg-bg-elevated hover:text-fg cursor-pointer"
               >
                 <Menu size={18} />
               </button>
@@ -419,7 +484,7 @@
                   <div
                     data-tauri-drag-region={desktopWindow.isTauri ? "false" : undefined}
                     transition:fly={{ y: -6, duration: 150 }}
-                    class="fixed inset-x-2 top-15 z-50 w-auto sm:absolute sm:inset-x-auto sm:left-0 sm:top-full sm:mt-1.5 sm:w-80 rounded-xl border border-line bg-bg-elevated p-3.5 shadow-2xl space-y-3 text-xs"
+                    class="fixed inset-x-2 top-15 z-50 w-auto @[540px]:absolute @[540px]:inset-x-auto @[540px]:left-0 @[540px]:top-full @[540px]:mt-1.5 @[540px]:w-80 max-w-[calc(100vw-1rem)] max-h-[calc(100dvh-5rem)] overflow-y-auto rounded-xl border border-line bg-bg-elevated p-3.5 shadow-2xl space-y-3 text-xs"
                   >
                     <div class="flex items-center justify-between border-b border-line pb-2">
                       <span class="font-semibold text-fg">Chat Session Overrides</span>
@@ -560,7 +625,7 @@
                   >
                     <StickyNote size={13} class="text-accent" />
                     <span class="hidden @[800px]:inline">Scratchpad</span>
-                    <span class="hidden @[640px]:inline rounded-full bg-accent/20 px-1.5 py-0.2 font-mono text-[10px] text-accent">
+                    <span class="hidden @[640px]:inline rounded-full bg-accent/20 px-1.5 py-0.5 font-mono text-[10px] text-accent">
                       {chatStore.scratchpadEntries.length}
                     </span>
                   </button>
@@ -576,7 +641,7 @@
                     <div
                       data-tauri-drag-region={desktopWindow.isTauri ? "false" : undefined}
                       transition:fly={{ y: -6, duration: 150 }}
-                      class="fixed inset-x-2 top-15 z-50 w-auto sm:absolute sm:inset-x-auto sm:left-0 sm:top-full sm:mt-1.5 sm:w-80 rounded-xl border border-line bg-bg-elevated p-3.5 shadow-2xl space-y-2.5 text-xs"
+                      class="fixed inset-x-2 top-15 z-50 w-auto @[540px]:absolute @[540px]:inset-x-auto @[540px]:left-0 @[540px]:top-full @[540px]:mt-1.5 @[540px]:w-80 max-w-[calc(100vw-1rem)] max-h-[calc(100dvh-5rem)] overflow-y-auto rounded-xl border border-line bg-bg-elevated p-3.5 shadow-2xl space-y-2.5 text-xs"
                     >
                       <div class="flex items-center justify-between border-b border-line pb-2">
                         <span class="font-semibold text-fg">Conversation Scratchpad</span>
@@ -676,7 +741,7 @@
                       <Bot size={13} aria-hidden="true" />
                     {/if}
                     <span class="hidden @[640px]:inline">Agents</span>
-                    <span class="hidden @[560px]:inline rounded-full bg-accent/20 px-1.5 py-0.2 font-mono text-[10px] text-accent">
+                    <span class="hidden @[560px]:inline rounded-full bg-accent/20 px-1.5 py-0.5 font-mono text-[10px] text-accent">
                       {subagentStore.activeCount > 0
                         ? subagentStore.activeCount
                         : subagentStore.runs.length}
@@ -714,7 +779,7 @@
                   >
                     <Code size={13} />
                     <span class="hidden @[640px]:inline">Artifacts</span>
-                    <span class="hidden @[560px]:inline rounded-full bg-accent/20 px-1.5 py-0.2 font-mono text-[10px] text-accent">
+                    <span class="hidden @[560px]:inline rounded-full bg-accent/20 px-1.5 py-0.5 font-mono text-[10px] text-accent">
                       {artifactStore.conversationArtifacts.length}
                     </span>
                   </button>
@@ -795,7 +860,7 @@
                     data-header-overflow-menu
                     data-tauri-drag-region={desktopWindow.isTauri ? "false" : undefined}
                     transition:fly={{ y: -6, duration: 140 }}
-                    class="absolute right-0 top-full mt-1.5 z-50 w-56 max-w-[calc(100vw-1rem)] rounded-xl border border-line bg-bg-elevated p-1 shadow-2xl space-y-0.5 text-xs"
+                    class="absolute right-0 top-full mt-1.5 z-50 w-56 max-w-[calc(100vw-1rem)] max-h-[calc(100dvh-5rem)] overflow-y-auto rounded-xl border border-line bg-bg-elevated p-1 shadow-2xl space-y-0.5 text-xs"
                   >
                     <button
                       type="button"
@@ -815,7 +880,7 @@
                         </span>
                       </span>
                       {#if chatStore.effectiveWorkspacePath}
-                        <span class="shrink-0 rounded px-1.5 py-0.2 font-mono text-[10px] font-semibold {!chatStore.effectiveWorkspaceWriteEnabled
+                        <span class="shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold {!chatStore.effectiveWorkspaceWriteEnabled
                           ? 'bg-bg-inset text-fg-subtle'
                           : chatStore.effectiveWorkspaceApprovalMode === 'ask'
                             ? 'bg-accent/20 text-accent'
@@ -843,7 +908,7 @@
                         <span class="truncate">Session Params</span>
                       </span>
                       {#if hasSessionOverrides}
-                        <span class="shrink-0 rounded-full bg-accent/20 px-1.5 py-0.2 text-[10px] font-medium text-accent">
+                        <span class="shrink-0 rounded-full bg-accent/20 px-1.5 py-0.5 text-[10px] font-medium text-accent">
                           Active
                         </span>
                       {/if}
@@ -863,7 +928,7 @@
                           <StickyNote size={14} class="text-accent shrink-0" />
                           <span class="truncate">Scratchpad</span>
                         </span>
-                        <span class="shrink-0 rounded-full bg-accent/20 px-1.5 py-0.2 font-mono text-[10px] text-accent">
+                        <span class="shrink-0 rounded-full bg-accent/20 px-1.5 py-0.5 font-mono text-[10px] text-accent">
                           {chatStore.scratchpadEntries.length}
                         </span>
                       </button>
@@ -895,7 +960,7 @@
                           {/if}
                           <span class="truncate">Agents</span>
                         </span>
-                        <span class="shrink-0 rounded-full bg-accent/20 px-1.5 py-0.2 font-mono text-[10px] text-accent">
+                        <span class="shrink-0 rounded-full bg-accent/20 px-1.5 py-0.5 font-mono text-[10px] text-accent">
                           {subagentStore.activeCount > 0
                             ? subagentStore.activeCount
                             : subagentStore.runs.length}
@@ -935,7 +1000,7 @@
                           <Code size={14} class="text-fg-muted shrink-0" />
                           <span class="truncate">Artifacts</span>
                         </span>
-                        <span class="shrink-0 rounded-full bg-accent/20 px-1.5 py-0.2 font-mono text-[10px] text-accent">
+                        <span class="shrink-0 rounded-full bg-accent/20 px-1.5 py-0.5 font-mono text-[10px] text-accent">
                           {artifactStore.conversationArtifacts.length}
                         </span>
                       </button>
@@ -1063,5 +1128,6 @@
         {/if}
       </QueryClientProvider>
     {/if}
+    <ToastContainer />
   </div>
 </div>

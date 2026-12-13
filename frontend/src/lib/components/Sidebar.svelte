@@ -7,28 +7,12 @@
     Trash2,
     Settings,
     X,
-    ChevronUp,
     ChevronRight,
-    Plus,
-    MoreHorizontal,
-    Pencil,
     Search,
-    Pin,
     Archive,
-    Download,
     Folder,
-    FolderOpen,
-    CheckSquare,
-    Check,
-    Play,
-    Square,
-    RotateCw,
-    Terminal,
   } from "@lucide/svelte";
   import {
-    fetchBackends,
-    controlBackendProcess,
-    fetchBackendLogs,
     fetchConversations,
     fetchFolders,
     createFolder,
@@ -44,14 +28,21 @@
   import { chatStore } from "../stores/chat.svelte";
   import { confirmStore } from "../stores/confirmStore.svelte";
   import { desktopWindow } from "../stores/window.svelte";
-  import type { BackendInfo, ConversationSummary, FolderInfo } from "../types";
-  import Dropdown from "./ui/Dropdown.svelte";
-  import Modal from "./ui/Modal.svelte";
-  import Button from "./ui/Button.svelte";
+  import type { ConversationSummary, FolderInfo } from "../types";
+  import {
+    filterSidebarConversations,
+    groupConversationsByFolder,
+    sanitizeExportBaseName,
+  } from "../utils/sidebarHelpers";
   import TextInputModal from "./ui/TextInputModal.svelte";
   import FolderModal from "./FolderModal.svelte";
   import MoveToFolderModal from "./MoveToFolderModal.svelte";
   import Logo from "./Logo.svelte";
+  import SidebarConversationRow, {
+    type ConversationRowAction,
+  } from "./sidebar/SidebarConversationRow.svelte";
+  import SidebarFoldersSection from "./sidebar/SidebarFoldersSection.svelte";
+  import SidebarBackendsSection from "./sidebar/SidebarBackendsSection.svelte";
   import { slide } from "svelte/transition";
 
   interface Props {
@@ -68,30 +59,6 @@
   }: Props = $props();
 
   const queryClient = useQueryClient();
-
-  let showBackends = $state(false);
-  let busyBackendIds = $state<Record<string, boolean>>({});
-  let openBackendLogsId = $state<string | null>(null);
-
-  const backendsQuery = createQuery(() => ({
-    queryKey: ["backends"],
-    queryFn: fetchBackends,
-    refetchInterval: (query) => {
-      const data = query.state.data;
-      if (
-        (showBackends || openBackendLogsId !== null) &&
-        Array.isArray(data) &&
-        data.some(
-          (b) =>
-            (b.launchCommand || b.stopCommand) &&
-            (b.process?.state === "running" || b.process?.state === "stopping"),
-        )
-      ) {
-        return 3000;
-      }
-      return 10_000;
-    },
-  }));
 
   const convsQuery = createQuery(() => ({
     queryKey: ["conversations"],
@@ -131,58 +98,6 @@
   let visibleLimit = $state(40);
   let sidebarError = $state<string | null>(null);
 
-  const backendLogsQuery = createQuery(() => ({
-    queryKey: ["backendLogs", openBackendLogsId],
-    queryFn: () => fetchBackendLogs(openBackendLogsId!),
-    enabled: openBackendLogsId !== null,
-    refetchInterval: 2000,
-  }));
-
-  let logsBackend = $derived(
-    openBackendLogsId
-      ? (backendsQuery.data ?? []).find((b) => b.id === openBackendLogsId) ?? null
-      : null,
-  );
-
-  async function handleBackendProcessAction(
-    b: BackendInfo,
-    action: "start" | "stop" | "restart",
-  ) {
-    sidebarError = null;
-    busyBackendIds = { ...busyBackendIds, [b.id]: true };
-    try {
-      await controlBackendProcess(b.id, action);
-      await queryClient.invalidateQueries({ queryKey: ["backends"] });
-      await queryClient.invalidateQueries({ queryKey: ["models"] });
-      if (openBackendLogsId === b.id) {
-        await queryClient.invalidateQueries({ queryKey: ["backendLogs", openBackendLogsId] });
-      }
-    } catch (err) {
-      sidebarError =
-        err instanceof Error ? err.message : `Failed to ${action} command.`;
-    } finally {
-      const next = { ...busyBackendIds };
-      delete next[b.id];
-      busyBackendIds = next;
-    }
-  }
-
-  function backendProcessLabel(b: BackendInfo): string {
-    const p = b.process;
-    if (!p) return "stopped";
-    if (p.state === "running") return p.pid ? `running (${p.pid})` : "running";
-    if (p.state === "stopping") return "stopping...";
-    if (p.state === "failed") return "failed";
-    if (p.state === "exited") {
-      return p.exitCode !== null
-        ? `exited (${p.exitCode})`
-        : p.signal
-          ? `exited (${p.signal})`
-          : "exited";
-    }
-    return "stopped";
-  }
-
   const searchHitsQuery = createQuery(() => ({
     queryKey: ["conversationSearch", searchQuery.trim(), showArchived],
     queryFn: () => searchConversations(searchQuery.trim(), showArchived),
@@ -206,36 +121,24 @@
 
   let folders = $derived(foldersQuery.data ?? []);
 
-  let filteredAllConversations = $derived.by(() => {
-    const list = (convsQuery.data ?? []).filter((c) =>
-      showArchived ? Boolean(c.isArchived) : !c.isArchived,
-    );
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return list;
-    const hitConvIds = new Set(
-      (searchHitsQuery.data ?? []).map((h) => h.conversationId),
-    );
-    return list.filter(
-      (c) => c.title.toLowerCase().includes(q) || hitConvIds.has(c.id),
-    );
-  });
+  let filteredAllConversations = $derived(
+    filterSidebarConversations(
+      convsQuery.data ?? [],
+      showArchived,
+      searchQuery,
+      searchHitsQuery.data ?? [],
+    ),
+  );
 
-  let folderConversationsMap = $derived.by(() => {
-    const map = new Map<string, ConversationSummary[]>();
-    for (const c of filteredAllConversations) {
-      if (!showArchived && c.folderId) {
-        const arr = map.get(c.folderId);
-        if (arr) arr.push(c);
-        else map.set(c.folderId, [c]);
-      }
-    }
-    return map;
-  });
+  let groupedConversations = $derived(
+    groupConversationsByFolder(filteredAllConversations, showArchived),
+  );
 
-  let rootConversations = $derived.by(() => {
-    if (showArchived) return filteredAllConversations;
-    return filteredAllConversations.filter((c) => !c.folderId);
-  });
+  let folderConversationsMap = $derived(
+    groupedConversations.folderConversationsMap,
+  );
+
+  let rootConversations = $derived(groupedConversations.rootConversations);
 
   let visibleRootConversations = $derived(
     rootConversations.slice(0, visibleLimit),
@@ -569,14 +472,34 @@
   async function handleExportConversation(conv: ConversationSummary, format: "md" | "json") {
     try {
       sidebarError = null;
-      const base = (conv.title || "conversation")
-        .trim()
-        .replace(/[^a-zA-Z0-9._-]+/g, "-")
-        .replace(/^-+|-+$/g, "") || "conversation";
+      const base = sanitizeExportBaseName(conv.title);
       await triggerDownload(exportConversationUrl(conv.id, format), `${base}.${format}`);
     } catch (err) {
       sidebarError = `Failed to export conversation: ${(err as Error).message}`;
     }
+  }
+
+  function handleConvAction(conv: ConversationSummary, val: ConversationRowAction) {
+    if (val === "select") {
+      selectionMode = true;
+      selectedIds = { [conv.id]: true };
+    } else if (val === "pin") handleTogglePin(conv);
+    else if (val === "rename") openRenameModal(conv);
+    else if (val === "folder") openMoveModal([conv.id], conv.folderId ?? null);
+    else if (val === "archive") handleToggleArchive(conv);
+    else if (val === "export_md") handleExportConversation(conv, "md");
+    else if (val === "export_json") handleExportConversation(conv, "json");
+    else if (val === "delete") handleDelete(conv);
+  }
+
+  function handleOpenFolder(folderId: string) {
+    chatStore.openFolder(folderId);
+    onCloseMobile?.();
+  }
+
+  function handleDropdownOpenChange(id: string, open: boolean) {
+    if (open) openDropdownId = id;
+    else if (openDropdownId === id) openDropdownId = null;
   }
 
   function handleSelectConv(conv: ConversationSummary) {
@@ -692,17 +615,21 @@
         </div>
       {/if}
       <div
+        inert={collapsed}
+        aria-hidden={collapsed}
         class="overflow-hidden transition-all duration-300 ease-in-out {collapsed
           ? 'max-w-0 opacity-0'
           : 'max-w-30 opacity-100'}"
       >
-        <span class="text-md font-semibold text-fg whitespace-nowrap pl-1">
+        <span class="text-base font-semibold text-fg whitespace-nowrap pl-1">
           Blombrain
         </span>
       </div>
     </div>
 
     <div
+      inert={collapsed}
+      aria-hidden={collapsed}
       class="flex items-center transition-all duration-300 ease-in-out overflow-hidden {collapsed
         ? 'max-w-0 opacity-0'
         : 'max-w-10 opacity-100'}"
@@ -759,6 +686,8 @@
 
   <!-- Middle Content: Conversations & Backends -->
   <div
+    inert={collapsed}
+    aria-hidden={collapsed}
     class="flex-1 flex flex-col overflow-hidden transition-opacity duration-300 {collapsed
       ? 'opacity-0 pointer-events-none'
       : 'opacity-100 pointer-events-auto'}"
@@ -888,358 +817,44 @@
         </div>
       {/if}
 
-      {#snippet conversationRow(conv: ConversationSummary)}
-        {@const isActive = chatStore.activeConversationId === conv.id}
-        {@const isMenuOpen = openDropdownId === conv.id}
-        {@const isDisabled = chatStore.isStreaming && !isActive}
-        {@const isChecked = Boolean(selectedIds[conv.id])}
-        <li class="list-none">
-          <div
-            draggable={!chatStore.isStreaming}
-            ondragstart={(e) => {
-              clearLongPress();
-              handleConvDragStart(e, conv);
-            }}
-            onpointerdown={(e) => handleConvPointerDown(e, conv, isDisabled)}
-            onpointermove={handleConvPointerMove}
-            onpointerup={clearLongPress}
-            onpointercancel={clearLongPress}
-            class="group relative flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs transition-all duration-200"
-            class:cursor-pointer={!isDisabled}
-            class:cursor-not-allowed={isDisabled}
-            class:opacity-40={isDisabled}
-            class:pointer-events-none={isDisabled}
-            class:bg-bg-elevated={(isActive && !selectionMode) || isMenuOpen || (selectionMode && isChecked)}
-            class:text-fg={isActive || isMenuOpen || (selectionMode && isChecked)}
-            class:font-medium={isActive}
-            class:text-fg-muted={!isActive && !isDisabled && !(selectionMode && isChecked)}
-            class:bg-bg={!isActive && !isDisabled && !(selectionMode && isChecked)}
-            class:hover:bg-bg-elevated={!isActive && !isDisabled}
-            onclick={() => {
-              if (suppressNextClickId === conv.id) {
-                suppressNextClickId = null;
-                return;
-              }
-              if (isDisabled) return;
-              if (selectionMode) toggleSelectConv(conv.id);
-              else handleSelectConv(conv);
-            }}
-            tabindex={isDisabled ? -1 : 0}
-            role="button"
-            onkeydown={(e) => {
-              if (isDisabled || e.key !== "Enter") return;
-              if (selectionMode) toggleSelectConv(conv.id);
-              else handleSelectConv(conv);
-            }}
-          >
-            {#if selectionMode}
-              <span
-                class="flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors {isChecked
-                  ? 'border-accent bg-accent text-accent-fg'
-                  : 'border-line bg-bg-inset text-transparent'}"
-              >
-                <Check size={11} />
-              </span>
-            {/if}
-            <div class="flex flex-col min-w-0 w-full">
-              <div class="flex items-center gap-1.5 min-w-0">
-                {#if conv.isPinned}
-                  <Pin size={11} class="shrink-0 text-accent" />
-                {/if}
-                <span class="w-full truncate">{conv.title}</span>
-              </div>
-              {#if searchQuery.trim().length >= 2 && snippetByConvId.has(conv.id)}
-                <span class="truncate text-[10px] text-fg-subtle mt-0.5">
-                  {snippetByConvId.get(conv.id)}
-                </span>
-              {/if}
-            </div>
-            {#if !selectionMode}
-              <div
-                class="absolute right-0 top-0 bottom-0 flex items-center gap-1.5 pl-1.5 pr-2.5 rounded-r-lg transition-all duration-200 {isActive ||
-                isMenuOpen
-                  ? 'bg-bg-elevated'
-                  : 'bg-bg group-hover:bg-bg-elevated'} {isMenuOpen ||
-                onCloseMobile
-                  ? 'opacity-100 pointer-events-auto'
-                  : 'opacity-0 pointer-events-none [@media(hover:none)]:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(pointer:coarse)]:opacity-100 [@media(pointer:coarse)]:pointer-events-auto group-hover:opacity-100 group-hover:pointer-events-auto'}"
-                onclick={(e) => e.stopPropagation()}
-                onkeydown={(e) => e.stopPropagation()}
-                role="presentation"
-              >
-                <!-- Gradient for bg-bg (idle unselected) -->
-                <div
-                  class="absolute -left-4 top-0 bottom-0 w-4 bg-gradient-to-r from-transparent to-bg pointer-events-none transition-opacity duration-200 {isActive ||
-                  isMenuOpen
-                    ? 'opacity-0'
-                    : 'opacity-100 group-hover:opacity-0'}"
-                ></div>
-                <!-- Gradient for bg-bg-elevated (hovered / active) -->
-                <div
-                  class="absolute -left-4 top-0 bottom-0 w-4 bg-gradient-to-r from-transparent to-bg-elevated pointer-events-none transition-opacity duration-200 {isActive ||
-                  isMenuOpen
-                    ? 'opacity-100'
-                    : 'opacity-0 group-hover:opacity-100'}"
-                ></div>
-                <span class="shrink-0 text-[10px] font-mono text-fg-subtle">
-                  {formatAge(conv.updatedAt)}
-                </span>
-                <Dropdown
-                  onopenchange={(open) => {
-                    if (open) openDropdownId = conv.id;
-                    else if (openDropdownId === conv.id)
-                      openDropdownId = null;
-                  }}
-                  options={[
-                    {
-                      label: "Select",
-                      value: "select",
-                      icon: CheckSquare,
-                    },
-                    {
-                      label: conv.isPinned ? "Unpin" : "Pin to Top",
-                      value: "pin",
-                      icon: Pin,
-                    },
-                    { label: "Rename", value: "rename", icon: Pencil },
-                    {
-                      label: "Move to Folder…",
-                      value: "folder",
-                      icon: Folder,
-                    },
-                    {
-                      label: conv.isArchived ? "Unarchive" : "Archive",
-                      value: "archive",
-                      icon: Archive,
-                    },
-                    {
-                      label: "Export Markdown",
-                      value: "export_md",
-                      icon: Download,
-                    },
-                    {
-                      label: "Export JSON",
-                      value: "export_json",
-                      icon: Download,
-                    },
-                    {
-                      label: "Delete",
-                      value: "delete",
-                      icon: Trash2,
-                      iconClass: "text-danger",
-                    },
-                  ]}
-                  onchange={(val) => {
-                    if (val === "select") {
-                      selectionMode = true;
-                      selectedIds = { [conv.id]: true };
-                    } else if (val === "pin") handleTogglePin(conv);
-                    else if (val === "rename") openRenameModal(conv);
-                    else if (val === "folder") openMoveModal([conv.id], conv.folderId ?? null);
-                    else if (val === "archive") handleToggleArchive(conv);
-                    else if (val === "export_md") handleExportConversation(conv, "md");
-                    else if (val === "export_json") handleExportConversation(conv, "json");
-                    else if (val === "delete") handleDelete(conv);
-                  }}
-                  align="right"
-                  resetOnSelect={true}
-                  showCheckmark={false}
-                  unstyledTrigger={true}
-                  ariaLabel="Actions for {conv.title}"
-                  buttonClass="rounded p-0.5 text-fg-subtle transition-all cursor-pointer hover:text-fg disabled:pointer-events-none disabled:opacity-50"
-                  disabled={deletingId === conv.id || chatStore.isStreaming}
-                >
-                  {#snippet trigger()}
-                    <MoreHorizontal size={14} />
-                  {/snippet}
-                </Dropdown>
-              </div>
-            {/if}
-          </div>
-        </li>
-      {/snippet}
-
       <!-- Collapsible Folders Section -->
       {#if !showArchived}
-        <div class="mb-2.5">
-          <div class="mb-1 flex items-center justify-between gap-1 px-2">
-            <button
-              type="button"
-              onclick={() => (foldersSectionOpen = !foldersSectionOpen)}
-              class="flex items-center gap-1 text-[11px] font-semibold tracking-wider text-fg-subtle uppercase hover:text-fg transition-colors cursor-pointer"
-            >
-              <ChevronRight
-                size={11}
-                class="shrink-0 transition-transform duration-200 {foldersSectionOpen ? 'rotate-90' : ''}"
-              />
-              <span>Folders</span>
-              {#if folders.length > 0}
-                <span class="ml-0.5 font-mono text-[10px] font-normal">
-                  {folders.length}
-                </span>
-              {/if}
-            </button>
-            <button
-              type="button"
-              onclick={openCreateFolderModal}
-              disabled={chatStore.isStreaming}
-              aria-label="Create folder"
-              title="Create Folder"
-              class="flex h-5 w-5 items-center justify-center rounded text-fg-subtle hover:bg-bg-elevated hover:text-fg disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
-            >
-              <Plus size={13} />
-            </button>
-          </div>
-
-          {#if foldersSectionOpen && folders.length > 0}
-            <ul
-              transition:slide={{ duration: 200 }}
-              class="flex flex-col gap-0.5"
-            >
-              {#each folders as folder (folder.id)}
-                {@const folderConvs = folderConversationsMap.get(folder.id) ?? []}
-                {@const isFolderViewActive =
-                  chatStore.activeConversationId === null &&
-                  chatStore.activeFolderId === folder.id}
-                {@const isDropHover = dragOverTarget === folder.id}
-                {@const isFolderExpanded =
-                  folder.isExpanded || searchQuery.trim().length > 0}
-                <li
-                  class="list-none"
-                  ondragover={(e) => handleFolderDragOver(e, folder.id)}
-                  ondragleave={() => handleFolderDragLeave(folder.id)}
-                  ondrop={(e) => handleFolderDrop(e, folder.id)}
-                >
-                  <div
-                    class="group relative flex items-center gap-1 rounded-lg px-1.5 py-1.5 text-xs transition-all border {isDropHover
-                      ? 'border-accent bg-accent/15 text-fg'
-                      : isFolderViewActive
-                        ? 'border-transparent bg-bg-elevated text-fg font-medium'
-                        : 'border-transparent bg-bg text-fg-muted hover:bg-bg-elevated hover:text-fg'}"
-                  >
-                    <button
-                      type="button"
-                      data-folder-toggle={folder.id}
-                      onclick={(e) => {
-                        e.stopPropagation();
-                        handleToggleFolderExpand(folder);
-                      }}
-                      aria-expanded={isFolderExpanded}
-                      aria-label={folder.isExpanded ? `Collapse ${folder.name}` : `Expand ${folder.name}`}
-                      title={folder.isExpanded ? `Collapse ${folder.name}` : `Expand ${folder.name}`}
-                      class="flex h-5 w-5 shrink-0 items-center justify-center rounded text-accent/85 hover:text-accent hover:bg-bg-hover/60 transition-colors cursor-pointer"
-                    >
-                      <span class="relative flex h-3.5 w-3.5 items-center justify-center">
-                        <Folder
-                          size={14}
-                          class="absolute inset-0 m-auto transition-all duration-200 {isFolderExpanded
-                            ? 'opacity-0 scale-75 -rotate-6'
-                            : 'opacity-100 scale-100 rotate-0'}"
-                        />
-                        <FolderOpen
-                          size={14}
-                          class="absolute inset-0 m-auto transition-all duration-200 {isFolderExpanded
-                            ? 'opacity-100 scale-100 rotate-0'
-                            : 'opacity-0 scale-75 rotate-6'}"
-                        />
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onclick={() => {
-                        if (chatStore.isStreaming) return;
-                        chatStore.openFolder(folder.id);
-                        onCloseMobile?.();
-                      }}
-                      disabled={chatStore.isStreaming}
-                      title={folder.workspacePath
-                        ? `${folder.name} -- Workspace: ${folder.workspacePath} (${folder.workspaceWriteEnabled ? "Read-Write" : "Read-Only"})`
-                        : folder.name}
-                      class="flex min-w-0 flex-1 items-center gap-1.5 text-left cursor-pointer disabled:pointer-events-none disabled:opacity-50"
-                    >
-                      <span class="truncate">{folder.name}</span>
-                      {#if folder.workspacePath}
-                        <span
-                          class="shrink-0 rounded bg-accent/15 px-1 py-0.2 font-mono text-[9px] font-medium text-accent"
-                        >
-                          {folder.workspaceWriteEnabled ? "WS:RW" : "WS"}
-                        </span>
-                      {/if}
-                    </button>
-                    <div
-                      class="flex items-center gap-1 shrink-0 opacity-0 group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity"
-                      onclick={(e) => e.stopPropagation()}
-                      onkeydown={(e) => e.stopPropagation()}
-                      role="presentation"
-                    >
-                      <Dropdown
-                        options={[
-                          {
-                            label: "New Chat in Folder",
-                            value: "new_chat",
-                            icon: SquarePen,
-                          },
-                          {
-                            label: "Edit Folder",
-                            value: "edit",
-                            icon: Pencil,
-                          },
-                          {
-                            label: "Delete Folder",
-                            value: "delete",
-                            icon: Trash2,
-                            iconClass: "text-danger",
-                          },
-                        ]}
-                        onchange={(val) => {
-                          if (val === "new_chat") {
-                            chatStore.openFolder(folder.id);
-                            onCloseMobile?.();
-                          } else if (val === "edit") {
-                            openEditFolderModal(folder);
-                          } else if (val === "delete") {
-                            handleDeleteFolder(folder);
-                          }
-                        }}
-                        align="right"
-                        resetOnSelect={true}
-                        showCheckmark={false}
-                        unstyledTrigger={true}
-                        ariaLabel="Actions for folder {folder.name}"
-                        buttonClass="rounded p-0.5 text-fg-subtle hover:text-fg cursor-pointer"
-                        disabled={chatStore.isStreaming}
-                      >
-                        {#snippet trigger()}
-                          <MoreHorizontal size={14} />
-                        {/snippet}
-                      </Dropdown>
-                    </div>
-                  </div>
-
-                  {#if folder.isExpanded || searchQuery.trim().length > 0}
-                    <div
-                      transition:slide={{ duration: 200 }}
-                      data-folder-children={folder.id}
-                      class="ml-3.5 mt-0.5 border-l border-line/50 pl-1.5 overflow-hidden"
-                    >
-                      {#if folderConvs.length === 0}
-                        <p class="px-2 py-1 text-[11px] text-fg-subtle/75 select-none">
-                          {searchQuery.trim() ? "No matching chats" : "No chats"}
-                        </p>
-                      {:else}
-                        <ul class="flex flex-col gap-0.5">
-                          {#each folderConvs as conv (conv.id)}
-                            {@render conversationRow(conv)}
-                          {/each}
-                        </ul>
-                      {/if}
-                    </div>
-                  {/if}
-                </li>
-              {/each}
-            </ul>
-          {/if}
-        </div>
+        <SidebarFoldersSection
+          {folders}
+          {folderConversationsMap}
+          {searchQuery}
+          {foldersSectionOpen}
+          {dragOverTarget}
+          activeFolderId={chatStore.activeFolderId}
+          activeConversationId={chatStore.activeConversationId}
+          isStreaming={chatStore.isStreaming}
+          {selectionMode}
+          {selectedIds}
+          {openDropdownId}
+          {deletingId}
+          {snippetByConvId}
+          alwaysShowActions={Boolean(onCloseMobile)}
+          {suppressNextClickId}
+          {formatAge}
+          onToggleSection={() => (foldersSectionOpen = !foldersSectionOpen)}
+          onCreateFolder={openCreateFolderModal}
+          onToggleFolderExpand={handleToggleFolderExpand}
+          onOpenFolder={handleOpenFolder}
+          onEditFolder={openEditFolderModal}
+          onDeleteFolder={handleDeleteFolder}
+          onFolderDragOver={handleFolderDragOver}
+          onFolderDragLeave={handleFolderDragLeave}
+          onFolderDrop={handleFolderDrop}
+          onConsumeSuppressClick={() => (suppressNextClickId = null)}
+          onSelectConv={handleSelectConv}
+          onToggleSelectConv={toggleSelectConv}
+          onDropdownOpenChange={handleDropdownOpenChange}
+          onConvAction={handleConvAction}
+          onConvDragStart={handleConvDragStart}
+          onConvPointerDown={handleConvPointerDown}
+          onConvPointerMove={handleConvPointerMove}
+          onConvPointerCancelOrUp={clearLongPress}
+        />
       {/if}
 
       <!-- Collapsible Chats Section -->
@@ -1297,7 +912,31 @@
           {:else}
             <ul class="flex flex-col gap-0.5">
               {#each visibleRootConversations as conv (conv.id)}
-                {@render conversationRow(conv)}
+                {@const isActive = chatStore.activeConversationId === conv.id}
+                <SidebarConversationRow
+                  {conv}
+                  {isActive}
+                  isMenuOpen={openDropdownId === conv.id}
+                  isDisabled={chatStore.isStreaming && !isActive}
+                  isStreaming={chatStore.isStreaming}
+                  {selectionMode}
+                  isChecked={Boolean(selectedIds[conv.id])}
+                  searchSnippet={snippetByConvId.get(conv.id)}
+                  showSnippet={searchQuery.trim().length >= 2}
+                  alwaysShowActions={Boolean(onCloseMobile)}
+                  isDeleting={deletingId === conv.id}
+                  ageLabel={formatAge(conv.updatedAt)}
+                  suppressNextClick={suppressNextClickId === conv.id}
+                  onConsumeSuppressClick={() => (suppressNextClickId = null)}
+                  onSelect={handleSelectConv}
+                  onToggleSelect={toggleSelectConv}
+                  onDropdownOpenChange={handleDropdownOpenChange}
+                  onAction={handleConvAction}
+                  onDragStart={handleConvDragStart}
+                  onPointerDown={handleConvPointerDown}
+                  onPointerMove={handleConvPointerMove}
+                  onPointerCancelOrUp={clearLongPress}
+                />
               {/each}
             </ul>
             {#if rootConversations.length > visibleLimit}
@@ -1316,166 +955,7 @@
     </div>
 
     <!-- Collapsible Backends section -->
-    <div class="border-t border-line/60 px-3 py-2 w-64 shrink-0">
-      <button
-        type="button"
-        onclick={() => (showBackends = !showBackends)}
-        class="flex w-full items-center justify-between py-1 text-[11px] font-semibold uppercase tracking-wider text-fg-subtle cursor-pointer hover:text-fg transition-colors duration-200"
-      >
-        <span>Backends ({backendsQuery.data?.length ?? 0})</span>
-        <ChevronUp
-          size={12}
-          class="shrink-0 transition-transform duration-200 {showBackends
-            ? 'rotate-180'
-            : ''}"
-        />
-      </button>
-
-      {#if showBackends}
-        <div
-          transition:slide={{ duration: 150 }}
-          data-sidebar-backends
-          class="mt-1 flex flex-col gap-1 max-h-48 overflow-y-auto"
-        >
-          {#if backendsQuery.isLoading}
-            <p class="text-xs text-fg-muted">Loading…</p>
-          {:else if backendsQuery.isError}
-            <p class="text-xs text-danger">Can't reach backend API.</p>
-          {:else if (backendsQuery.data ?? []).length === 0}
-            <p class="text-xs text-fg-muted">No backends configured.</p>
-          {:else}
-            {#each backendsQuery.data ?? [] as backend (backend.id)}
-              {@const rowBusy = Boolean(busyBackendIds[backend.id])}
-              {@const procRunning = backend.process?.state === "running"}
-              {@const procStopping = backend.process?.state === "stopping"}
-              <div
-                data-sidebar-backend={backend.id}
-                class="flex flex-col gap-1 rounded-md px-2 py-1 text-xs {backend.launchCommand || backend.stopCommand
-                  ? 'bg-bg/50 border border-line/50'
-                  : ''}"
-                class:opacity-55={!backend.isEnabled}
-                title={backend.status === "disabled" ? "Disabled" : backend.status}
-              >
-                <div class="flex items-center gap-2 min-w-0">
-                  <span
-                    class="h-1.5 w-1.5 shrink-0 rounded-full"
-                    class:bg-success={backend.status === "online"}
-                    class:bg-danger={backend.status === "offline"}
-                    class:bg-fg-subtle={backend.status === "unknown" || backend.status === "disabled"}
-                  ></span>
-                  <span class="flex-1 truncate text-fg-muted">{backend.name}</span>
-                  {#if !backend.isEnabled}
-                    <span class="shrink-0 font-mono text-[9px] text-fg-subtle">off</span>
-                  {/if}
-                  <span class="shrink-0 font-mono text-[10px] text-fg-subtle"
-                    >{backend.prefix}</span
-                  >
-                </div>
-
-                {#if backend.launchCommand || backend.stopCommand}
-                  <div class="flex items-center justify-between gap-1 border-t border-line/50 pt-1">
-                    {#if backend.launchCommand}
-                      <span
-                        class="truncate rounded px-1 py-0.2 font-mono text-[9px] {procRunning
-                          ? 'bg-success/15 text-success'
-                          : backend.process?.state === 'failed' ||
-                              backend.process?.state === 'exited'
-                            ? 'bg-danger/15 text-danger'
-                            : 'bg-bg text-fg-subtle'}"
-                        title={backend.process?.error || backendProcessLabel(backend)}
-                      >
-                        {backendProcessLabel(backend)}
-                      </span>
-                    {:else}
-                      <span class="rounded bg-bg px-1 py-0.2 font-mono text-[9px] text-fg-subtle">
-                        stop cmd
-                      </span>
-                    {/if}
-
-                    <div class="flex shrink-0 items-center gap-0.5">
-                      {#if backend.launchCommand}
-                        {#if procRunning || procStopping}
-                          <button
-                            type="button"
-                            onclick={() => handleBackendProcessAction(backend, "restart")}
-                            disabled={rowBusy || !backend.isEnabled}
-                            title="Restart launch command"
-                            aria-label="Restart {backend.name} process"
-                            class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-fg-muted transition-colors cursor-pointer hover:bg-bg-elevated hover:text-fg disabled:pointer-events-none disabled:opacity-40"
-                          >
-                            <RotateCw size={11} />
-                          </button>
-                          <button
-                            type="button"
-                            onclick={() => handleBackendProcessAction(backend, "stop")}
-                            disabled={rowBusy || procStopping}
-                            title="Stop launch command"
-                            aria-label="Stop {backend.name} process"
-                            class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-fg-muted transition-colors cursor-pointer hover:bg-bg-elevated hover:text-danger disabled:pointer-events-none disabled:opacity-40"
-                          >
-                            <Square size={11} />
-                          </button>
-                        {:else}
-                          <button
-                            type="button"
-                            onclick={() => handleBackendProcessAction(backend, "start")}
-                            disabled={rowBusy || !backend.isEnabled}
-                            title={backend.isEnabled
-                              ? "Start launch command"
-                              : "Enable backend to start its command"}
-                            aria-label="Start {backend.name} process"
-                            class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-fg-muted transition-colors cursor-pointer hover:bg-bg-elevated hover:text-success disabled:pointer-events-none disabled:opacity-40"
-                          >
-                            <Play size={11} />
-                          </button>
-                          {#if backend.stopCommand}
-                            <button
-                              type="button"
-                              onclick={() => handleBackendProcessAction(backend, "stop")}
-                              disabled={rowBusy || procStopping}
-                              title="Run stop command"
-                              aria-label="Stop {backend.name} process"
-                              class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-fg-muted transition-colors cursor-pointer hover:bg-bg-elevated hover:text-danger disabled:pointer-events-none disabled:opacity-40"
-                            >
-                              <Square size={11} />
-                            </button>
-                          {/if}
-                        {/if}
-                      {:else if backend.stopCommand}
-                        <button
-                          type="button"
-                          onclick={() => handleBackendProcessAction(backend, "stop")}
-                          disabled={rowBusy || procStopping}
-                          title="Run stop command"
-                          aria-label="Stop {backend.name} process"
-                          class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-fg-muted transition-colors cursor-pointer hover:bg-bg-elevated hover:text-danger disabled:pointer-events-none disabled:opacity-40"
-                        >
-                          <Square size={11} />
-                        </button>
-                      {/if}
-                      <button
-                        type="button"
-                        onclick={() =>
-                          (openBackendLogsId = openBackendLogsId === backend.id ? null : backend.id)}
-                        title="Toggle process logs"
-                        aria-label="Toggle logs for {backend.name}"
-                        class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] transition-colors cursor-pointer hover:bg-bg-elevated {openBackendLogsId ===
-                        backend.id
-                          ? 'bg-bg-elevated text-accent'
-                          : 'text-fg-muted hover:text-fg'}"
-                      >
-                        <Terminal size={11} />
-                        <span>Logs</span>
-                      </button>
-                    </div>
-                  </div>
-                {/if}
-              </div>
-            {/each}
-          {/if}
-        </div>
-      {/if}
-    </div>
+    <SidebarBackendsSection onError={(msg) => (sidebarError = msg)} />
   </div>
 
   <!-- Footer -->
@@ -1538,121 +1018,3 @@
   onclose={() => (moveTargetIds = null)}
 />
 
-<Modal
-  isOpen={openBackendLogsId !== null}
-  title="{logsBackend?.name ?? 'Backend'} Process Logs"
-  maxWidth="max-w-2xl"
-  onclose={() => (openBackendLogsId = null)}
->
-  {#if logsBackend}
-    {@const modalBusy = Boolean(busyBackendIds[logsBackend.id])}
-    {@const modalRunning = logsBackend.process?.state === "running"}
-    {@const modalStopping = logsBackend.process?.state === "stopping"}
-    <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-bg-elevated px-3 py-2 text-xs">
-      <div class="flex min-w-0 flex-1 items-center gap-2">
-        <span
-          class="shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] {modalRunning
-            ? 'bg-success/15 text-success'
-            : logsBackend.process?.state === 'failed' ||
-                logsBackend.process?.state === 'exited'
-              ? 'bg-danger/15 text-danger'
-              : 'bg-bg text-fg-subtle'}"
-        >
-          {backendProcessLabel(logsBackend)}
-        </span>
-        {#if logsBackend.launchCommand}
-          <span class="truncate font-mono text-[11px] text-fg-muted" title={logsBackend.launchCommand}>
-            $ {logsBackend.launchCommand}
-          </span>
-        {:else if logsBackend.stopCommand}
-          <span class="truncate font-mono text-[11px] text-fg-muted" title={logsBackend.stopCommand}>
-            $ {logsBackend.stopCommand}
-          </span>
-        {/if}
-      </div>
-      <div class="flex shrink-0 items-center gap-1">
-        {#if logsBackend.launchCommand}
-          {#if modalRunning || modalStopping}
-            <button
-              type="button"
-              onclick={() => handleBackendProcessAction(logsBackend, "restart")}
-              disabled={modalBusy || !logsBackend.isEnabled}
-              title="Restart launch command"
-              aria-label="Restart {logsBackend.name} process"
-              class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-fg-muted transition-colors cursor-pointer hover:bg-bg hover:text-fg disabled:pointer-events-none disabled:opacity-40"
-            >
-              <RotateCw size={11} />
-            </button>
-            <button
-              type="button"
-              onclick={() => handleBackendProcessAction(logsBackend, "stop")}
-              disabled={modalBusy || modalStopping}
-              title="Stop launch command"
-              aria-label="Stop {logsBackend.name} process"
-              class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-fg-muted transition-colors cursor-pointer hover:bg-bg hover:text-danger disabled:pointer-events-none disabled:opacity-40"
-            >
-              <Square size={11} />
-            </button>
-          {:else}
-            <button
-              type="button"
-              onclick={() => handleBackendProcessAction(logsBackend, "start")}
-              disabled={modalBusy || !logsBackend.isEnabled}
-              title={logsBackend.isEnabled
-                ? "Start launch command"
-                : "Enable backend to start its command"}
-              aria-label="Start {logsBackend.name} process"
-              class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-fg-muted transition-colors cursor-pointer hover:bg-bg hover:text-success disabled:pointer-events-none disabled:opacity-40"
-            >
-              <Play size={11} />
-            </button>
-            {#if logsBackend.stopCommand}
-              <button
-                type="button"
-                onclick={() => handleBackendProcessAction(logsBackend, "stop")}
-                disabled={modalBusy || modalStopping}
-                title="Run stop command"
-                aria-label="Stop {logsBackend.name} process"
-                class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-fg-muted transition-colors cursor-pointer hover:bg-bg hover:text-danger disabled:pointer-events-none disabled:opacity-40"
-              >
-                <Square size={11} />
-              </button>
-            {/if}
-          {/if}
-        {:else if logsBackend.stopCommand}
-          <button
-            type="button"
-            onclick={() => handleBackendProcessAction(logsBackend, "stop")}
-            disabled={modalBusy || modalStopping}
-            title="Run stop command"
-            aria-label="Stop {logsBackend.name} process"
-            class="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-fg-muted transition-colors cursor-pointer hover:bg-bg hover:text-danger disabled:pointer-events-none disabled:opacity-40"
-          >
-            <Square size={11} />
-          </button>
-        {/if}
-      </div>
-    </div>
-  {/if}
-
-  <div
-    data-sidebar-backend-logs
-    class="rounded-md border border-line bg-bg-inset p-3 font-mono text-[11px] text-fg-muted"
-  >
-    {#if backendLogsQuery.isLoading}
-      <p class="text-fg-subtle">Loading logs...</p>
-    {:else if (backendLogsQuery.data?.lines ?? []).length === 0}
-      <p class="text-fg-subtle">No process output yet.</p>
-    {:else}
-      <pre class="max-h-80 overflow-auto whitespace-pre-wrap break-all">{(
-          backendLogsQuery.data?.lines ?? []
-        ).join("\n")}</pre>
-    {/if}
-  </div>
-
-  {#snippet footer()}
-    <Button variant="ghost" outline size="sm" onclick={() => (openBackendLogsId = null)}>
-      Close
-    </Button>
-  {/snippet}
-</Modal>

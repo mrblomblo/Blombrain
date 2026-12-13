@@ -103,25 +103,34 @@
   );
 
   let commandApprovalOptions = $derived.by(() => {
-    const opts: Array<{ key: CommandOptionKey; label: string; sublabel?: string; showNetTag?: boolean }> = [
+    const opts: Array<{
+      key: CommandOptionKey;
+      scopePrefix?: string;
+      label: string;
+      sublabel?: string;
+      showNetTag?: boolean;
+    }> = [
       { key: "once", label: "Yes, allow this time" },
       {
         key: "conversation",
-        label: `Yes, and always allow '${shortPatternLabel}' in this conversation`,
+        scopePrefix: "This chat",
+        label: `Always allow '${shortPatternLabel}'`,
         showNetTag: true,
       },
     ];
     if (execution?.folderId) {
       opts.push({
         key: "folder",
-        label: `Yes, and always allow '${shortPatternLabel}' in folder "${execution.folderName || "this folder"}"`,
+        scopePrefix: `Folder: ${execution.folderName || "this folder"}`,
+        label: `Always allow '${shortPatternLabel}'`,
         showNetTag: true,
       });
     }
     opts.push(
       {
         key: "global",
-        label: `Yes, and always allow '${shortPatternLabel}'`,
+        scopePrefix: "Always",
+        label: `Allow '${shortPatternLabel}' everywhere`,
         showNetTag: true,
       },
       {
@@ -577,6 +586,7 @@
       <button
         type="button"
         onclick={() => (isExpanded = !isExpanded)}
+        aria-expanded={isExpanded}
         class="flex flex-1 min-w-0 items-center gap-1 text-fg-muted transition-colors hover:text-fg font-medium cursor-pointer"
       >
         <ChevronRight
@@ -622,7 +632,7 @@
             </span>
           {/if}
           {#if displayName === "spawn_subagent"}
-            <span class="hidden sm:inline-flex shrink-0 items-center rounded border border-line bg-bg-inset px-1.5 py-0.2 text-[10px] text-fg-subtle">
+            <span class="hidden sm:inline-flex shrink-0 items-center rounded border border-line bg-bg-inset px-1.5 py-0.5 text-[10px] text-fg-subtle">
               {execution.args?.allow_writes || linkedSubagent?.allowWrites ? "Read-write" : "Read-only"}
             </span>
           {/if}
@@ -634,7 +644,7 @@
           {/if}
           {#if execution.commandEdited}
             <span
-              class="shrink-0 inline-flex items-center gap-0.5 rounded bg-accent/15 border border-accent/30 px-1.5 py-0.2 text-[10px] font-medium text-accent"
+              class="shrink-0 inline-flex items-center gap-0.5 rounded bg-accent/15 border border-accent/30 px-1.5 py-0.5 text-[10px] font-medium text-accent"
               title={execution.originalCommand ? `Original: ${execution.originalCommand}` : "Command edited before running"}
             >
               <Pencil size={9} />
@@ -643,7 +653,7 @@
           {/if}
           {#if execution.sandboxKind && execution.status !== "awaiting_approval"}
             <span
-              class="hidden sm:inline-flex shrink-0 items-center rounded border px-1.5 py-0.2 font-mono text-[10px] {execution.sandboxKind === 'unsandboxed'
+              class="hidden sm:inline-flex shrink-0 items-center rounded border px-1.5 py-0.5 font-mono text-[10px] {execution.sandboxKind === 'unsandboxed'
                 ? 'border-danger/40 bg-danger/10 text-danger'
                 : 'border-line bg-bg-inset text-fg-subtle'}"
             >
@@ -841,7 +851,7 @@
                 <span>Allow network</span>
               </label>
               {#if execution.networkHint && !allowNetworkChoice}
-                <span class="rounded bg-warning/15 border border-warning/30 px-1.5 py-0.2 text-[10px] text-warning">
+                <span class="rounded bg-warning/15 border border-warning/30 px-1.5 py-0.5 text-[10px] text-warning">
                   Looks network-bound
                 </span>
               {/if}
@@ -859,26 +869,33 @@
                   aria-checked={isSelected}
                   data-approval-option={opt.key}
                   onclick={() => (selectedCommandOption = opt.key)}
-                  class="flex w-full items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer {isSelected
+                  class="flex w-full items-start sm:items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer {isSelected
                     ? 'border-accent bg-accent/15 text-fg font-medium shadow-xs'
                     : 'border-line/70 bg-bg-elevated text-fg-muted hover:bg-bg-hover/70 hover:border-line hover:text-fg'}"
                 >
                   <span
-                    class="flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded border font-mono text-[10px] {isSelected
+                    class="mt-0.5 sm:mt-0 flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded border font-mono text-[10px] {isSelected
                       ? 'border-accent/60 bg-accent/20 text-accent'
                       : 'border-line bg-bg text-fg-subtle'}"
                   >
                     {idx + 1}
                   </span>
-                  <span class="min-w-0 flex-1 truncate">
-                    {opt.label}
+                  <span class="min-w-0 flex-1 whitespace-normal leading-snug [overflow-wrap:anywhere]">
+                    {#if opt.scopePrefix}
+                      <span
+                        class="mr-1.5 inline-block max-w-full truncate align-bottom rounded border border-line/80 bg-bg-inset px-1.5 py-0.5 text-[10px] font-semibold text-fg"
+                      >
+                        {opt.scopePrefix}
+                      </span>
+                    {/if}
+                    <span>{opt.label}</span>
                     {#if opt.sublabel}
                       <span class="text-fg-subtle font-normal ml-1">{opt.sublabel}</span>
                     {/if}
                   </span>
                   {#if opt.showNetTag}
                     <span
-                      class="shrink-0 rounded px-1.5 py-0.2 font-mono text-[10px] {allowNetworkChoice
+                      class="mt-0.5 sm:mt-0 shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] {allowNetworkChoice
                         ? 'bg-accent/15 text-accent'
                         : 'bg-bg-inset text-fg-subtle'}"
                     >
@@ -912,7 +929,7 @@
           <!-- Command action footer -->
           <div
             data-approval-actions
-            class="flex items-center justify-end gap-2 pt-1.5 border-t border-line/50"
+            class="flex flex-wrap items-center justify-end gap-2 pt-1.5 border-t border-line/50"
           >
             <button
               type="button"
@@ -945,7 +962,7 @@
             >
               {#each extractedDiffLines as dLine}
                 <div
-                  class="whitespace-pre-wrap break-all px-1.5 py-0.2 rounded-xs {dLine.startsWith('+') &&
+                  class="whitespace-pre-wrap break-all px-1.5 py-0.5 rounded-xs {dLine.startsWith('+') &&
                   !dLine.startsWith('+++')
                     ? 'bg-success/15 text-success'
                     : dLine.startsWith('-') && !dLine.startsWith('---')
@@ -1126,7 +1143,7 @@
               >
                 {#each extractedDiffLines as dLine}
                   <div
-                    class="whitespace-pre-wrap break-all px-1.5 py-0.2 rounded-xs {dLine.startsWith('+') &&
+                    class="whitespace-pre-wrap break-all px-1.5 py-0.5 rounded-xs {dLine.startsWith('+') &&
                     !dLine.startsWith('+++')
                       ? 'bg-success/15 text-success'
                       : dLine.startsWith('-') && !dLine.startsWith('---')

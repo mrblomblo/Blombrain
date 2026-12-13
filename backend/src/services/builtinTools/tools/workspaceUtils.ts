@@ -131,6 +131,49 @@ export function validateWorkspaceDirectory(
     realTmp && (normalizedUnix === realTmp || normalizedUnix.startsWith(realTmp + "/"))
   );
 
+  // Unconditionally block sensitive home subdirectories (~/.ssh, ~/.gnupg, ~/.aws) and symlinks to them
+  const sensitiveHomeSubdirs = [".ssh", ".gnupg", ".aws"];
+  const homeCandidates = new Set<string>();
+  for (const rawHome of [os.homedir(), process.env.HOME, process.env.USERPROFILE]) {
+    if (rawHome && rawHome.trim()) {
+      homeCandidates.add(path.resolve(rawHome.trim()));
+      try {
+        homeCandidates.add(fs.realpathSync(rawHome.trim()));
+      } catch { }
+    }
+  }
+  const normalizedRealLower = normalizedUnix.toLowerCase();
+  for (const homeDir of homeCandidates) {
+    for (const sub of sensitiveHomeSubdirs) {
+      const candidate = path.resolve(homeDir, sub);
+      const variants = [candidate];
+      try {
+        variants.push(fs.realpathSync(candidate));
+      } catch { }
+      for (const variant of variants) {
+        const normSensitive = variant.replace(/\\/g, "/").replace(/\/+$/, "");
+        if (
+          normalizedUnix === normSensitive ||
+          normalizedUnix.startsWith(normSensitive + "/") ||
+          (process.platform === "win32" &&
+            (normalizedRealLower === normSensitive.toLowerCase() ||
+              normalizedRealLower.startsWith(normSensitive.toLowerCase() + "/")))
+        ) {
+          return {
+            ok: false,
+            error: `Attaching sensitive directory '${realDir}' as a workspace is not allowed for security reasons.`,
+          };
+        }
+      }
+    }
+  }
+  if (/^\/(?:home|Users)\/[^/]+\/\.(?:ssh|gnupg|aws)(?:\/|$)/.test(normalizedUnix)) {
+    return {
+      ok: false,
+      error: `Attaching sensitive directory '${realDir}' as a workspace is not allowed for security reasons.`,
+    };
+  }
+
   if (!isInsideTmp) {
     if (EXACT_BLOCKED_PATHS.has(normalizedUnix)) {
       return {
@@ -1268,6 +1311,25 @@ export function revertWorkspaceCheckpoint(
       newRelPath: row.rel_path,
       newAbsPath: target.absPath,
     });
+    if (row.new_content && row.new_content.startsWith('{"__blombrainOverwrittenDest":true')) {
+      try {
+        const snap = JSON.parse(row.new_content);
+        if (snap && snap.__blombrainOverwrittenDest === true && typeof snap.data === "string") {
+          fs.mkdirSync(path.dirname(destTarget.absPath), { recursive: true });
+          resolveWorkspacePath(row.workspace_root, row.dest_rel_path, { allowMissingLeaf: true });
+          if (snap.encoding === "base64") {
+            fs.writeFileSync(destTarget.absPath, Buffer.from(snap.data, "base64"));
+          } else {
+            fs.writeFileSync(destTarget.absPath, snap.data, "utf-8");
+          }
+          syncExistingWorkspaceFileArtifact({
+            conversationId,
+            relPath: row.dest_rel_path,
+            absPath: destTarget.absPath,
+          });
+        }
+      } catch { }
+    }
   }
 
   db.prepare("UPDATE workspace_checkpoints SET is_reverted = 1 WHERE id = ?").run(row.id);

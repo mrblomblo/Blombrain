@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, onDestroy } from "svelte";
   import type { Snippet } from "svelte";
 
   interface Props {
@@ -13,9 +13,18 @@
   let isRendered = $state(true);
   let height = $state(0);
   let observer: IntersectionObserver | null = null;
+  let rafId: number | null = null;
+
+  function cancelPendingRaf() {
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+  }
 
   $effect(() => {
-    if (keepMounted && !isVisible) {
+    if (keepMounted && (!isVisible || !isRendered)) {
+      cancelPendingRaf();
       isVisible = true;
       isRendered = true;
     }
@@ -41,12 +50,17 @@
           if (entry.isIntersecting) {
             if (!isVisible) {
               isVisible = true;
-              requestAnimationFrame(() => {
-                isRendered = true;
+              cancelPendingRaf();
+              rafId = requestAnimationFrame(() => {
+                rafId = null;
+                if (isVisible) {
+                  isRendered = true;
+                }
               });
             }
           } else {
             if (isVisible && !keepMounted) {
+              cancelPendingRaf();
               if (el) {
                 height = el.getBoundingClientRect().height;
               }
@@ -63,7 +77,15 @@
     );
 
     observer.observe(el);
-    return () => observer?.disconnect();
+    return () => {
+      cancelPendingRaf();
+      observer?.disconnect();
+    };
+  });
+
+  onDestroy(() => {
+    cancelPendingRaf();
+    observer?.disconnect();
   });
 </script>
 

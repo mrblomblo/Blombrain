@@ -12,6 +12,7 @@ import {
   searchChatHistory,
 } from "../../memory.js";
 import db from "../../../db.js";
+import { parseBooleanArg } from "./argParsers.js";
 
 function isPersistentMemoryAllowed(ctx?: BuiltInToolContext): boolean {
   if (ctx?.memoryEnabled !== undefined) return ctx.memoryEnabled;
@@ -239,7 +240,8 @@ export const scratchpadUpdateToolDef: BuiltInToolDefinition = {
           isError: true,
         };
       }
-      nextContent = args.replace_all
+      const replaceAll = parseBooleanArg(args.replace_all, false);
+      nextContent = replaceAll
         ? nextContent.split(oldText).join(newText)
         : nextContent.replace(oldText, newText);
     } else if (hasAppend) {
@@ -311,7 +313,7 @@ export const scratchpadDeleteToolDef: BuiltInToolDefinition = {
       return { content: "Error: conversationId is missing.", isError: true };
     }
 
-    if (args.all === true) {
+    if (parseBooleanArg(args.all, false)) {
       const existingCount = getScratchpadEntries(convId).length;
       clearScratchpad(convId);
       ctx.emitEvent?.("scratchpad_updated", {
@@ -638,10 +640,11 @@ export const chatHistorySearchToolDef: BuiltInToolDefinition = {
       return { content: "Error: query is required.", isError: true };
     }
 
+    const defaultIncludeArchived = shouldIncludeArchivedChats(ctx);
     const includeArchived =
-      typeof args.include_archived === "boolean"
-        ? args.include_archived && shouldIncludeArchivedChats(ctx)
-        : shouldIncludeArchivedChats(ctx);
+      args.include_archived !== undefined && args.include_archived !== null
+        ? parseBooleanArg(args.include_archived, defaultIncludeArchived) && defaultIncludeArchived
+        : defaultIncludeArchived;
     const limit = Math.max(1, Math.min(20, Number(args.limit) || 8));
 
     const hits = searchChatHistory({

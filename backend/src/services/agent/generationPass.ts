@@ -1,5 +1,5 @@
 import { Readable } from "node:stream";
-import type { ApiAdapter } from "../../adapters/types.js";
+import type { ApiAdapter, StreamEvent } from "../../adapters/types.js";
 import type { StreamLoopDetection, StreamLoopDetector } from "./loopDetector.js";
 
 export const THINK_TAGS = ["think", "thought", "reason", "reasoning"];
@@ -72,7 +72,7 @@ export function extractTextToolCalls(
         return match;
       }
       const args: any = {};
-      const attrRegex = /([a-zA-Z0-9_-]+)=("[^"]*"|'[^']*'|[[^\]]*])/g;
+      const attrRegex = /([a-zA-Z0-9_-]+)=("[^"]*"|'[^']*'|\[[^\]]*\])/g;
       let attrMatch;
       while ((attrMatch = attrRegex.exec(attrString)) !== null) {
         const key = attrMatch[1];
@@ -181,7 +181,7 @@ export function extractTextToolCalls(
 
   // Restore protected code blocks
   codePlaceholders.forEach((block, idx) => {
-    cleanContent = cleanContent.replace(`__CODE_BLOCK_${idx}__`, block);
+    cleanContent = cleanContent.replace(`__CODE_BLOCK_${idx}__`, () => block);
   });
 
   return { cleanContent: cleanContent.trim(), toolCalls };
@@ -410,9 +410,8 @@ export async function runGenerationPass(opts: RunGenerationPassOptions): Promise
         });
       };
 
-      nodeStream.on("data", (chunk: Buffer) => {
-        if (loopDetected) return;
-        const events = parser(chunk);
+      let resolved = false;
+      const processEvents = (events: StreamEvent[]) => {
         for (const ev of events) {
           if (loopDetected) return;
           if (ev.error) streamError = ev.error;
@@ -672,11 +671,10 @@ export async function runGenerationPass(opts: RunGenerationPassOptions): Promise
           return;
         }
       }
-    });
+      };
 
     // Guard: `end`, `close`, and `error` can all fire for the same stream.
     // Without this flag we flush pendingToolCalls multiple times, duplicating every tool call.
-      let resolved = false;
       const done = (err?: string) => {
         if (resolved) return;
         resolved = true;
@@ -731,7 +729,16 @@ export async function runGenerationPass(opts: RunGenerationPassOptions): Promise
       resolve();
     };
 
-      nodeStream.on("end", () => done());
+      nodeStream.on("data", (chunk: Buffer) => {
+        if (loopDetected || resolved) return;
+        processEvents(parser(chunk));
+      });
+      nodeStream.on("end", () => {
+        if (!loopDetected && !resolved) {
+          processEvents(parser("", true));
+        }
+        done();
+      });
       nodeStream.on("error", (err) => done(String(err)));
       nodeStream.on("close", () => done());
     });

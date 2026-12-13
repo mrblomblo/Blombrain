@@ -8,6 +8,12 @@ import { resolveSandboxedPath } from "./artifactUtils.js";
 import { resolveWorkspacePath, upsertWorkspaceFileArtifact } from "./workspaceUtils.js";
 import { extractDocumentTextAsync } from "../../documentExtractor.js";
 import { getSkillFiles, resolveSkillFilePath } from "../../skills.js";
+import {
+  compileSafeRegex,
+  MAX_REGEX_INPUT_LENGTH,
+  MAX_REGEX_LINE_LENGTH,
+  parseBooleanArg,
+} from "./argParsers.js";
 
 function getLanguageFromFilename(filename: string): string {
   const ext = path.extname(filename).toLowerCase();
@@ -388,7 +394,20 @@ export const writeFileToolDef: BuiltInToolDefinition = {
       return { content: `Error: File '${filename}' not found. Use create_artifact to create a new file.`, isError: true };
     }
 
-    if (resolved.type === "attachment" && resolved.attachmentRow) {
+    if (resolved.type === "skill") {
+      return {
+        content: `Error: Cannot overwrite read-only skill companion file '${resolved.skillLabel || filename}'. Skill files are read-only.`,
+        isError: true,
+      };
+    }
+
+    if (resolved.type === "attachment") {
+      if (!resolved.attachmentRow) {
+        return {
+          content: `Error: Attachment metadata for '${filename}' is missing.`,
+          isError: true,
+        };
+      }
       if (isBinaryUploadForTextEdit(resolved.diskPath, resolved.attachmentRow.mime_type)) {
         return {
           content: `Error: Cannot overwrite binary file '${filename}' (${resolved.attachmentRow.mime_type}) with text.`,
@@ -405,7 +424,7 @@ export const writeFileToolDef: BuiltInToolDefinition = {
       }
     }
 
-    const artifactRow = resolved.artifactRow!;
+    const artifactRow = resolved.artifactRow;
     const uploadsRoot = path.resolve(DATA_DIR, "uploads") + path.sep;
     const isUploadedArtifact = path.resolve(resolved.diskPath).startsWith(uploadsRoot);
     if (!isUploadedArtifact && !ctx.workspaceWriteEnabled) {
@@ -422,8 +441,10 @@ export const writeFileToolDef: BuiltInToolDefinition = {
       const stat = fs.statSync(filePath);
       const now = Date.now();
 
-      db.prepare("UPDATE artifacts SET size_bytes = ?, updated_at = ? WHERE id = ?").run(stat.size, now, artifactRow.id);
-      ctx.emitEvent?.("artifact_updated", { artifactId: artifactRow.id, conversationId: convId, filename, title: artifactRow.title, language: artifactRow.language });
+      if (artifactRow) {
+        db.prepare("UPDATE artifacts SET size_bytes = ?, updated_at = ? WHERE id = ?").run(stat.size, now, artifactRow.id);
+        ctx.emitEvent?.("artifact_updated", { artifactId: artifactRow.id, conversationId: convId, filename, title: artifactRow.title, language: artifactRow.language });
+      }
 
       return { content: `Artifact '${filename}' fully overwritten (${stat.size} bytes).` };
     } catch (err) {
@@ -460,10 +481,17 @@ export const editFileToolDef: BuiltInToolDefinition = {
       return { content: `Error: File '${filename}' not found.`, isError: true };
     }
 
-    if (resolved.type === "attachment" && resolved.attachmentRow) {
-      if (isBinaryUploadForTextEdit(resolved.diskPath, resolved.attachmentRow.mime_type)) {
+    if (resolved.type === "skill") {
+      return {
+        content: `Error: Cannot edit read-only skill companion file '${resolved.skillLabel || filename}'. Skill files are read-only.`,
+        isError: true,
+      };
+    }
+
+    if (resolved.type === "attachment") {
+      if (isBinaryUploadForTextEdit(resolved.diskPath, resolved.attachmentRow?.mime_type)) {
         return {
-          content: `Error: Cannot text-edit binary file '${filename}' (${resolved.attachmentRow.mime_type}).`,
+          content: `Error: Cannot text-edit binary file '${filename}' (${resolved.attachmentRow?.mime_type || "binary"}).`,
           isError: true,
         };
       }
@@ -505,7 +533,7 @@ export const editFileToolDef: BuiltInToolDefinition = {
       }
 
       // Replace only the first occurrence to prevent accidental mass replacements
-      content = content.replace(matchedOldText, matchedNewText);
+      content = content.replace(matchedOldText, () => matchedNewText);
       fs.writeFileSync(filePath, content, "utf-8");
 
       const stat = fs.statSync(filePath);
@@ -555,8 +583,8 @@ export const findInFileToolDef: BuiltInToolDefinition = {
 
     const filename = String(args.filename || args.name || "").trim();
     const patternStr = String(args.pattern || "");
-    const isRegex = !!args.is_regex;
-    const caseInsensitive = !!args.case_insensitive;
+    const isRegex = parseBooleanArg(args.is_regex, false);
+    const caseInsensitive = parseBooleanArg(args.case_insensitive, false);
     const contextCount = Math.max(0, parseInt(args.context_lines, 10) || 2);
 
     const resolved = resolveFile(convId, filename, ctx);
@@ -575,12 +603,19 @@ export const findInFileToolDef: BuiltInToolDefinition = {
         };
       }
       const fullText = extracted.text;
+      if (isRegex && fullText.length > MAX_REGEX_INPUT_LENGTH) {
+        return {
+          content: `Error: File '${filename}' exceeds maximum regex search size (${MAX_REGEX_INPUT_LENGTH} chars).`,
+          isError: true,
+        };
+      }
       const lines = fullText.split("\n");
 
       let matcher: (line: string) => boolean;
       if (isRegex) {
-        const regex = new RegExp(patternStr, caseInsensitive ? "i" : "");
-        matcher = (line) => regex.test(line);
+        const regex = compileSafeRegex(patternStr, caseInsensitive ? "i" : "");
+        matcher = (line) =>
+          regex.test(line.length > MAX_REGEX_LINE_LENGTH ? line.slice(0, MAX_REGEX_LINE_LENGTH) : line);
       } else {
         const target = caseInsensitive ? patternStr.toLowerCase() : patternStr;
         matcher = (line) => (caseInsensitive ? line.toLowerCase() : line).includes(target);

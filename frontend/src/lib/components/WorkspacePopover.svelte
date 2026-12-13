@@ -441,6 +441,19 @@
       openPopover();
     }
   }
+
+  $effect(() => {
+    if (!isOpen || typeof document === "undefined") return;
+    const onKeydown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        isOpen = false;
+      }
+    };
+    document.addEventListener("keydown", onKeydown);
+    return () => document.removeEventListener("keydown", onKeydown);
+  });
 </script>
 
 <div class="relative shrink-0">
@@ -462,13 +475,13 @@
       <span class="hidden @[680px]:inline max-w-28 truncate font-medium">{basename}</span>
       {#if source === "folder"}
         <span
-          class="hidden @[780px]:inline rounded bg-bg-inset px-1 py-0.2 font-mono text-[9px] text-fg-subtle border border-line"
+          class="hidden @[780px]:inline rounded bg-bg-inset px-1 py-0.5 font-mono text-[9px] text-fg-subtle border border-line"
         >
           Folder
         </span>
       {/if}
       <span
-        class="hidden @[680px]:inline rounded px-1 py-0.2 font-mono text-[9px] font-semibold {!effectiveWrite
+        class="hidden @[680px]:inline rounded px-1 py-0.5 font-mono text-[9px] font-semibold {!effectiveWrite
           ? 'bg-bg-inset text-fg-subtle'
           : effectiveApproval === 'ask'
             ? 'bg-accent/20 text-accent'
@@ -493,7 +506,7 @@
     <div
       data-tauri-drag-region={desktopWindow.isTauri ? "false" : undefined}
       transition:fly={{ y: -6, duration: 150 }}
-      class="fixed inset-x-2 top-15 z-50 w-auto sm:absolute sm:inset-x-auto sm:left-0 sm:top-full sm:mt-1.5 sm:w-[420px] max-h-[calc(100vh-5rem)] overflow-y-auto rounded-xl border border-line bg-bg-elevated p-3.5 shadow-2xl space-y-3 text-xs"
+      class="fixed inset-x-2 top-15 z-50 w-auto @[540px]:absolute @[540px]:inset-x-auto @[540px]:left-0 @[540px]:top-full @[540px]:mt-1.5 @[540px]:w-[420px] max-w-[calc(100vw-1rem)] max-h-[calc(100dvh-5rem)] overflow-y-auto rounded-xl border border-line bg-bg-elevated p-3.5 shadow-2xl space-y-3 text-xs"
     >
       <div class="flex items-center justify-between border-b border-line pb-2">
         <div class="flex items-center gap-1.5">
@@ -595,7 +608,7 @@
                     </span>
                   {/if}
                   {#if gitStatus.files.length > 0}
-                    <span class="rounded bg-warning/15 px-1 py-0.2 text-[9px] font-semibold text-warning">
+                    <span class="rounded bg-warning/15 px-1 py-0.5 text-[9px] font-semibold text-warning">
                       {gitStatus.files.length} changed
                     </span>
                   {:else}
@@ -796,7 +809,7 @@
                     {#if gitCode}
                       <span
                         title="Git status: {gitCode}"
-                        class="shrink-0 rounded px-1 py-0.2 font-mono text-[9px] font-bold {gitCode === 'A' || gitCode === '?'
+                        class="shrink-0 rounded px-1 py-0.5 font-mono text-[9px] font-bold {gitCode === 'A' || gitCode === '?'
                           ? 'bg-success/15 text-success'
                           : gitCode === 'D'
                             ? 'bg-danger/15 text-danger'
@@ -884,7 +897,7 @@
                     {#if gitCode}
                       <span
                         title="Git status: {gitCode}"
-                        class="shrink-0 rounded px-1 py-0.2 font-mono text-[9px] font-bold {gitCode === 'A' || gitCode === '?'
+                        class="shrink-0 rounded px-1 py-0.5 font-mono text-[9px] font-bold {gitCode === 'A' || gitCode === '?'
                           ? 'bg-success/15 text-success'
                           : gitCode === 'D'
                             ? 'bg-danger/15 text-danger'
@@ -936,7 +949,7 @@
               <div class="flex items-center justify-between gap-2 rounded-md border border-line/60 bg-bg-elevated px-2.5 py-1.5">
                 <div class="min-w-0 flex-1">
                   <div class="flex items-center gap-1.5">
-                    <span class="rounded bg-accent/15 px-1 py-0.2 font-mono text-[9px] font-semibold uppercase text-accent">
+                    <span class="rounded bg-accent/15 px-1 py-0.5 font-mono text-[9px] font-semibold uppercase text-accent">
                       {cp.action}
                     </span>
                     <span class="truncate font-mono text-[11px] text-fg">

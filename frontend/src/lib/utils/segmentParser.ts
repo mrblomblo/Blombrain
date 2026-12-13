@@ -768,27 +768,241 @@ export function summarizeWorkItems(items: MessageSegment[]): {
   };
 }
 
+interface RawContentToken {
+  kind: "internal" | "text";
+  tagType?: "notice" | "router" | "think" | "tool";
+  rawText: string;
+  innerThinkText?: string;
+}
+
+const ARTIFACT_CARD_TAG_RE = /<artifact-card\s+[^>]*?filename="([^"]*)"[^>]*?>\s*<\/artifact-card>/gi;
+const ARTIFACT_PLACEHOLDER_RE = /\[artifact:\s*([^\]\n]+)\]/gi;
+
+function findTagOutsideCode(
+  str: string,
+  tags: readonly string[],
+  startPos: number,
+  codeRanges: Array<[number, number]>,
+): { pos: number; len: number; tag: string } | null {
+  let searchFrom = startPos;
+  while (searchFrom < str.length) {
+    const p = str.indexOf("<", searchFrom);
+    if (p === -1) return null;
+    if (!isPosInsideRanges(p, codeRanges)) {
+      for (const tag of tags) {
+        if (str.length - p >= tag.length && str.slice(p, p + tag.length).toLowerCase() === tag) {
+          return { pos: p, len: tag.length, tag };
+        }
+      }
+    }
+    searchFrom = p + 1;
+  }
+  return null;
+}
+
+function findClosingStructuredTag(str: string, closeTag: string, startPos: number): number {
+  let searchFrom = startPos;
+  while (searchFrom < str.length) {
+    const p = str.indexOf("<", searchFrom);
+    if (p === -1) return -1;
+    if (str.length - p >= closeTag.length && str.slice(p, p + closeTag.length).toLowerCase() === closeTag) {
+      return p;
+    }
+    searchFrom = p + 1;
+  }
+  return -1;
+}
+
+function tokenizeRawContentForEdit(raw: string): RawContentToken[] {
+  if (!raw) return [];
+  const codeRanges = computeCodeRanges(raw);
+  const tokens: RawContentToken[] = [];
+  const allOpenTags = [
+    "<context_notice>",
+    "<router_execution>",
+    "<tool_execution>",
+    ...OPEN_TAGS,
+  ] as const;
+
+  let pos = 0;
+  let lastTagType: "notice" | "router" | "think" | "tool" | null = null;
+
+  while (pos < raw.length) {
+    const openHit = findTagOutsideCode(raw, allOpenTags, pos, codeRanges);
+    const closeThinkHit = findTagOutsideCode(raw, CLOSE_TAGS, pos, codeRanges);
+
+    if (closeThinkHit && (!openHit || closeThinkHit.pos < openHit.pos)) {
+      const endOfClose = closeThinkHit.pos + closeThinkHit.len;
+      if (lastTagType === null || lastTagType === "router") {
+        tokens.push({
+          kind: "internal",
+          tagType: "think",
+          rawText: raw.slice(pos, endOfClose),
+          innerThinkText: raw.slice(pos, closeThinkHit.pos).trim(),
+        });
+        lastTagType = "think";
+      } else {
+        const priorText = raw.slice(pos, closeThinkHit.pos);
+        if (priorText) {
+          tokens.push({ kind: "text", rawText: priorText });
+        }
+      }
+      pos = endOfClose;
+      continue;
+    }
+
+    if (!openHit) {
+      const tail = raw.slice(pos);
+      if (tail) {
+        tokens.push({ kind: "text", rawText: tail });
+      }
+      break;
+    }
+
+    if (openHit.pos > pos) {
+      tokens.push({ kind: "text", rawText: raw.slice(pos, openHit.pos) });
+    }
+
+    if (
+      openHit.tag === "<context_notice>" ||
+      openHit.tag === "<router_execution>" ||
+      openHit.tag === "<tool_execution>"
+    ) {
+      const tagType =
+        openHit.tag === "<context_notice>"
+          ? "notice"
+          : openHit.tag === "<router_execution>"
+            ? "router"
+            : "tool";
+      const closeTag =
+        tagType === "notice"
+          ? "</context_notice>"
+          : tagType === "router"
+            ? "</router_execution>"
+            : "</tool_execution>";
+      const endIdx = findClosingStructuredTag(raw, closeTag, openHit.pos + openHit.len);
+      if (endIdx === -1) {
+        tokens.push({ kind: "internal", tagType, rawText: raw.slice(openHit.pos) });
+        pos = raw.length;
+        lastTagType = tagType;
+        break;
+      }
+      const blockEnd = endIdx + closeTag.length;
+      tokens.push({ kind: "internal", tagType, rawText: raw.slice(openHit.pos, blockEnd) });
+      pos = blockEnd;
+      lastTagType = tagType;
+    } else {
+      const contentStart = openHit.pos + openHit.len;
+      const closeInfo = findTagOutsideCode(raw, CLOSE_TAGS, contentStart, codeRanges);
+      if (!closeInfo) {
+        tokens.push({
+          kind: "internal",
+          tagType: "think",
+          rawText: raw.slice(openHit.pos),
+          innerThinkText: raw.slice(contentStart).trim(),
+        });
+        pos = raw.length;
+        lastTagType = "think";
+        break;
+      }
+      const blockEnd = closeInfo.pos + closeInfo.len;
+      tokens.push({
+        kind: "internal",
+        tagType: "think",
+        rawText: raw.slice(openHit.pos, blockEnd),
+        innerThinkText: raw.slice(contentStart, closeInfo.pos).trim(),
+      });
+      pos = blockEnd;
+      lastTagType = "think";
+    }
+  }
+
+  return tokens;
+}
+
+function replaceArtifactCardsOutsideCode(text: string): string {
+  if (!text) return text;
+  const codeRanges = computeCodeRanges(text);
+  return text.replace(ARTIFACT_CARD_TAG_RE, (match, filename: string, offset: number) => {
+    if (isPosInsideRanges(offset, codeRanges)) {
+      return match;
+    }
+    return `[artifact: ${filename}]`;
+  });
+}
+
+function extractArtifactCardsFromTextTokens(tokens: RawContentToken[]): {
+  queues: Map<string, string[]>;
+  lastByKey: Map<string, string>;
+} {
+  const queues = new Map<string, string[]>();
+  const lastByKey = new Map<string, string>();
+  for (const tok of tokens) {
+    if (tok.kind !== "text") continue;
+    const codeRanges = computeCodeRanges(tok.rawText);
+    const re = new RegExp(ARTIFACT_CARD_TAG_RE.source, "gi");
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(tok.rawText)) !== null) {
+      if (isPosInsideRanges(m.index, codeRanges)) continue;
+      const key = (m[1] || "").trim().toLowerCase();
+      if (!key) continue;
+      const list = queues.get(key) ?? [];
+      list.push(m[0]);
+      queues.set(key, list);
+      lastByKey.set(key, m[0]);
+    }
+  }
+  return { queues, lastByKey };
+}
+
+function restoreArtifactCardsOutsideCode(
+  text: string,
+  cards: { queues: Map<string, string[]>; lastByKey: Map<string, string> },
+): string {
+  if (!text || cards.lastByKey.size === 0) return text;
+  const codeRanges = computeCodeRanges(text);
+  return text.replace(ARTIFACT_PLACEHOLDER_RE, (match, rawFilename: string, offset: number) => {
+    if (isPosInsideRanges(offset, codeRanges)) {
+      return match;
+    }
+    const key = String(rawFilename || "").trim().toLowerCase();
+    const queue = cards.queues.get(key);
+    if (queue && queue.length > 0) {
+      return queue.shift()!;
+    }
+    return cards.lastByKey.get(key) ?? match;
+  });
+}
+
+function stripInternalTagsOutsideCode(text: string): string {
+  if (!text) return "";
+  const tokens = tokenizeRawContentForEdit(text);
+  return tokens
+    .filter((t) => t.kind === "text")
+    .map((t) => t.rawText)
+    .join("");
+}
+
 /**
  * Strips internal `<router_execution>`, `<think>`, and `<tool_execution>` blocks,
  * converting `<artifact-card>` tags back to `[artifact: filename]` placeholders.
+ * Respects fenced code blocks, inline code, and `<tool_execution>` boundaries.
  * Used for clean clipboard copying and message editing.
  */
-export function getCleanVisibleText(rawContent: string, fallbackThinking?: string): string {
-  if (!rawContent) return fallbackThinking ?? "";
+export function getCleanVisibleText(
+  rawContent: string,
+  fallbackThinking?: string,
+  options?: { includeThinkingFallback?: boolean },
+): string {
+  const includeThinkingFallback = options?.includeThinkingFallback ?? true;
+  if (!rawContent) {
+    return includeThinkingFallback ? (fallbackThinking ?? "") : "";
+  }
 
-  let cleaned = rawContent
-    .replace(/<context_notice>[\s\S]*?<\/context_notice>/gi, "")
-    .replace(/<router_execution>[\s\S]*?<\/router_execution>/gi, "")
-    .replace(/<tool_execution>[\s\S]*?<\/tool_execution>/gi, "")
-    .replace(/<(?:think|thought|reason|reasoning)>[\s\S]*?<\/(?:think|thought|reason|reasoning)>/gi, "")
-    .replace(/<(?:think|thought|reason|reasoning)>[\s\S]*$/gi, "")
-    .replace(
-      /<artifact-card\s+[^>]*?filename="([^"]*)"[^>]*?>\s*<\/artifact-card>/gi,
-      "[artifact: $1]",
-    )
-    .trim();
+  const visibleRaw = stripInternalTagsOutsideCode(rawContent);
+  const cleaned = replaceArtifactCardsOutsideCode(visibleRaw).trim();
 
-  if (!cleaned && fallbackThinking) {
+  if (!cleaned && fallbackThinking && includeThinkingFallback) {
     return fallbackThinking.trim();
   }
   return cleaned;
@@ -796,8 +1010,9 @@ export function getCleanVisibleText(rawContent: string, fallbackThinking?: strin
 
 /**
  * Reconstructs the stored assistant message content after the user edits the visible text,
- * preserving `<router_execution>`, `<think>`, and `<tool_execution>` blocks in place
- * without duplicating thinking blocks or destroying tool execution history.
+ * preserving `<router_execution>`, `<think>`, and `<tool_execution>` blocks in their original
+ * chronological order without corrupting code blocks, duplicating thinking-only messages,
+ * or losing `<artifact-card>` tags.
  */
 export function reconstructEditedMessageContent(
   originalRawContent: string,
@@ -805,43 +1020,153 @@ export function reconstructEditedMessageContent(
   loadedThinkingContent?: string,
 ): string {
   const raw = originalRawContent || "";
-  const preservedPrefixBlocks: string[] = [];
+  const tokens = tokenizeRawContentForEdit(raw);
+  const artifactCards = extractArtifactCardsFromTextTokens(tokens);
 
-  const noticeMatches = raw.match(/<context_notice>[\s\S]*?<\/context_notice>/gi);
-  if (noticeMatches) {
-    preservedPrefixBlocks.push(...noticeMatches);
+  // Strip internal tags pasted into newVisibleText only outside code blocks/inline code
+  let cleanUserEdit = stripInternalTagsOutsideCode(newVisibleText || "").trim();
+  cleanUserEdit = restoreArtifactCardsOutsideCode(cleanUserEdit, artifactCards).trim();
+
+  const textTokenIndices: number[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i].kind === "text" && tokens[i].rawText.trim().length > 0) {
+      textTokenIndices.push(i);
+    }
+  }
+  const hasOriginalVisibleText = textTokenIndices.length > 0;
+
+  // Prevent thinking-only message duplication if a caller passed fallback thinking as newVisibleText
+  if (!hasOriginalVisibleText && cleanUserEdit) {
+    const thinkTexts = tokens
+      .filter((t) => t.kind === "internal" && t.tagType === "think")
+      .map((t) => t.innerThinkText ?? "")
+      .filter((t) => t.length > 0);
+    const combinedThink = thinkTexts.join("\n\n---\n\n").trim();
+    const trimmedLoaded = loadedThinkingContent?.trim() ?? "";
+    if (
+      (trimmedLoaded && cleanUserEdit === trimmedLoaded) ||
+      (combinedThink && cleanUserEdit === combinedThink) ||
+      (thinkTexts.length === 1 && cleanUserEdit === thinkTexts[0])
+    ) {
+      cleanUserEdit = "";
+    }
   }
 
-  const routerMatches = raw.match(/<router_execution>[\s\S]*?<\/router_execution>/gi);
-  if (routerMatches) {
-    preservedPrefixBlocks.push(...routerMatches);
-  }
-
-  const thinkMatches = raw.match(
-    /<(?:think|thought|reason|reasoning)>[\s\S]*?<\/(?:think|thought|reason|reasoning)>/gi,
+  // If no <think> tags exist in raw content, preserve pre-parsed loadedThinkingContent
+  // (after leading notice/router blocks, before tool/text blocks) unless user wrote a <think> tag outside code.
+  const hasThinkInRaw = tokens.some((t) => t.kind === "internal" && t.tagType === "think");
+  const editCodeRanges = computeCodeRanges(newVisibleText || "");
+  const userHasThinkTagOutsideCode = Boolean(
+    findTagOutsideCode(newVisibleText || "", OPEN_TAGS, 0, editCodeRanges),
   );
-  if (thinkMatches && thinkMatches.length > 0) {
-    preservedPrefixBlocks.push(...thinkMatches);
-  } else if (loadedThinkingContent && !/<(?:think|thought|reason|reasoning)>/i.test(newVisibleText)) {
-    preservedPrefixBlocks.push(`<think>\n${loadedThinkingContent}\n</think>`);
+  if (!hasThinkInRaw && loadedThinkingContent && !userHasThinkTagOutsideCode) {
+    let insertIdx = 0;
+    while (
+      insertIdx < tokens.length &&
+      tokens[insertIdx].kind === "internal" &&
+      (tokens[insertIdx].tagType === "notice" || tokens[insertIdx].tagType === "router")
+    ) {
+      insertIdx++;
+    }
+    tokens.splice(insertIdx, 0, {
+      kind: "internal",
+      tagType: "think",
+      rawText: `<think>\n${loadedThinkingContent}\n</think>`,
+      innerThinkText: loadedThinkingContent.trim(),
+    });
+    // Adjust indices after insertion
+    for (let i = 0; i < textTokenIndices.length; i++) {
+      if (textTokenIndices[i] >= insertIdx) {
+        textTokenIndices[i]++;
+      }
+    }
   }
 
-  const toolMatches = raw.match(/<tool_execution>[\s\S]*?<\/tool_execution>/gi);
-  if (toolMatches) {
-    preservedPrefixBlocks.push(...toolMatches);
+  // Build output chunks in chronological order
+  const outputChunks: string[] = [];
+
+  if (!cleanUserEdit) {
+    for (const tok of tokens) {
+      if (tok.kind === "internal") {
+        outputChunks.push(tok.rawText);
+      }
+    }
+    return outputChunks.join("\n");
   }
 
-  // Strip any internal tags if the user pasted them into newVisibleText to prevent duplication
-  const cleanUserEdit = newVisibleText
-    .replace(/<context_notice>[\s\S]*?<\/context_notice>/gi, "")
-    .replace(/<router_execution>[\s\S]*?<\/router_execution>/gi, "")
-    .replace(/<tool_execution>[\s\S]*?<\/tool_execution>/gi, "")
-    .replace(/<(?:think|thought|reason|reasoning)>[\s\S]*?<\/(?:think|thought|reason|reasoning)>/gi, "")
-    .trim();
-
-  if (preservedPrefixBlocks.length === 0) {
-    return cleanUserEdit;
+  if (textTokenIndices.length === 0) {
+    for (const tok of tokens) {
+      if (tok.kind === "internal") {
+        if (
+          tok.tagType === "think" &&
+          !/<\/(?:think|thought|reason|reasoning)>\s*$/i.test(tok.rawText)
+        ) {
+          outputChunks.push(`${tok.rawText}\n</think>`);
+        } else {
+          outputChunks.push(tok.rawText);
+        }
+      }
+    }
+    outputChunks.push(cleanUserEdit);
+    return outputChunks.join("\n");
   }
 
-  return `${preservedPrefixBlocks.join("\n")}\n${cleanUserEdit}`;
+  if (textTokenIndices.length === 1) {
+    const singleIdx = textTokenIndices[0];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (i === singleIdx) {
+        outputChunks.push(cleanUserEdit);
+      } else if (tok.kind === "internal") {
+        if (
+          tok.tagType === "think" &&
+          i < singleIdx &&
+          !/<\/(?:think|thought|reason|reasoning)>\s*$/i.test(tok.rawText)
+        ) {
+          outputChunks.push(`${tok.rawText}\n</think>`);
+        } else {
+          outputChunks.push(tok.rawText);
+        }
+      }
+    }
+    return outputChunks.join("\n");
+  }
+
+  // Multiple visible text segments (e.g., intermediate notes + final reply):
+  // Keep unchanged leading text segments in place; place edited remainder in the last text slot.
+  let remaining = cleanUserEdit;
+  const keptTextOverrides = new Map<number, string>();
+  let prefixMatching = true;
+
+  for (let k = 0; k < textTokenIndices.length - 1; k++) {
+    const idx = textTokenIndices[k];
+    if (!prefixMatching) continue;
+    const origChunk = tokens[idx].rawText.trim();
+    if (
+      origChunk &&
+      remaining.startsWith(origChunk) &&
+      (remaining.length === origChunk.length || /\s/.test(remaining[origChunk.length]))
+    ) {
+      keptTextOverrides.set(idx, origChunk);
+      remaining = remaining.slice(origChunk.length).trimStart();
+    } else {
+      prefixMatching = false;
+    }
+  }
+
+  const lastTextIdx = textTokenIndices[textTokenIndices.length - 1];
+  if (remaining) {
+    keptTextOverrides.set(lastTextIdx, remaining);
+  }
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.kind === "internal") {
+      outputChunks.push(tok.rawText);
+    } else if (keptTextOverrides.has(i)) {
+      outputChunks.push(keptTextOverrides.get(i)!);
+    }
+  }
+
+  return outputChunks.join("\n");
 }

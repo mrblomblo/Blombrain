@@ -445,10 +445,10 @@
       <div
         in:fly={{ y: 40, duration: 350, opacity: 0, easing: quintOut }}
         out:fly={{ y: 40, duration: 300, opacity: 0, easing: quintOut }}
-        class="absolute inset-0 flex flex-col items-center justify-center gap-6 px-2 sm:px-6 overflow-y-auto scrollbar-gutter-both py-8"
+        class="absolute inset-0 flex flex-col items-center gap-6 px-2 sm:px-6 overflow-y-auto scrollbar-gutter-both py-8"
       >
         {#if activeFolder}
-          <div class="w-full max-w-3xl lg:max-w-4xl xl:max-w-5xl flex flex-col gap-5">
+          <div class="my-auto w-full max-w-3xl lg:max-w-4xl xl:max-w-5xl flex flex-col gap-5">
             <div class="flex items-start justify-between gap-3 px-1">
               <div class="flex items-start gap-3 min-w-0">
                 <div class="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-line bg-bg-elevated text-accent shadow-xs">
@@ -468,11 +468,21 @@
                     </p>
                   {/if}
                   {#if activeFolder.workspacePath}
-                    <div class="mt-1.5 inline-flex items-center gap-1.5 rounded-md border border-accent/30 bg-accent/10 px-2 py-0.5 text-[11px] text-accent">
+                    <div class="mt-1.5 inline-flex max-w-full items-center gap-1.5 rounded-md border border-accent/30 bg-accent/10 px-2 py-0.5 text-[11px] text-accent">
                       <FolderOpen size={12} class="shrink-0" />
-                      <span class="font-mono truncate max-w-md">{activeFolder.workspacePath}</span>
-                      <span class="rounded bg-bg-inset px-1 py-0.2 font-mono text-[9px] font-semibold {activeFolder.workspaceWriteEnabled ? 'text-warning' : 'text-fg-subtle'}">
-                        {activeFolder.workspaceWriteEnabled ? "RW" : "RO"}
+                      <span class="min-w-0 font-mono truncate max-w-md">{activeFolder.workspacePath}</span>
+                      <span
+                        class="shrink-0 rounded bg-bg-inset px-1 py-0.5 font-mono text-[9px] font-semibold {!activeFolder.workspaceWriteEnabled
+                          ? 'text-fg-subtle'
+                          : activeFolder.workspaceApprovalMode === 'ask'
+                            ? 'text-accent'
+                            : 'text-warning'}"
+                      >
+                        {!activeFolder.workspaceWriteEnabled
+                          ? "RO"
+                          : activeFolder.workspaceApprovalMode === "ask"
+                            ? "ASK"
+                            : "RW"}
                       </span>
                     </div>
                   {/if}
@@ -521,35 +531,37 @@
             </div>
           </div>
         {:else}
-          <div
-            class="flex flex-col items-center justify-center gap-3 text-center select-none"
-          >
-            {#if currentModel?.icon}
-              <img
-                src={currentModel.icon}
-                alt="Model Icon"
-                class="h-12 w-12 rounded-xl object-cover border border-line shadow-md"
-              />
-            {:else}
-              <img
-                src="/Blombrain.png"
-                alt="Blombrain"
-                class="h-12 w-12 rounded-xl object-cover border border-line shadow-md"
-              />
-            {/if}
-            <div>
-              <h2 class="text-base font-semibold text-fg">
-                {currentModel?.name || "Blombrain Assistant"}
-              </h2>
-              <p class="text-xs text-fg-muted mt-1 max-w-sm">
-                Send a message, paste code, or attach files to begin chatting.
-              </p>
+          <div class="my-auto flex w-full max-w-3xl lg:max-w-4xl xl:max-w-5xl flex-col items-center gap-6">
+            <div
+              class="flex flex-col items-center justify-center gap-3 text-center select-none"
+            >
+              {#if currentModel?.icon}
+                <img
+                  src={currentModel.icon}
+                  alt="Model Icon"
+                  class="h-12 w-12 rounded-xl object-cover border border-line shadow-md"
+                />
+              {:else}
+                <img
+                  src="/Blombrain.png"
+                  alt="Blombrain"
+                  class="h-12 w-12 rounded-xl object-cover border border-line shadow-md"
+                />
+              {/if}
+              <div>
+                <h2 class="text-base font-semibold text-fg">
+                  {currentModel?.name || "Blombrain Assistant"}
+                </h2>
+                <p class="text-xs text-fg-muted mt-1 max-w-sm">
+                  Send a message, paste code, or attach files to begin chatting.
+                </p>
+              </div>
             </div>
-          </div>
 
-          <!-- Floating Chat Input -->
-          <div class="w-full max-w-3xl lg:max-w-4xl xl:max-w-5xl">
-            <ChatInput floating={true} />
+            <!-- Floating Chat Input -->
+            <div class="w-full">
+              <ChatInput floating={true} />
+            </div>
           </div>
         {/if}
       </div>

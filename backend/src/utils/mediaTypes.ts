@@ -75,6 +75,25 @@ export function detectLlmInspectableMedia(
   };
 }
 
+function getRawStreamCsp(contentType: string): string {
+  const baseMime = contentType.split(";")[0].trim().toLowerCase();
+  if (baseMime === "application/pdf") {
+    return "default-src 'none'; object-src 'self'; style-src 'unsafe-inline'";
+  }
+  if (
+    baseMime === "text/html" ||
+    baseMime === "application/xhtml+xml" ||
+    baseMime === "image/svg+xml" ||
+    baseMime === "application/xml" ||
+    baseMime === "text/xml" ||
+    baseMime === "application/octet-stream" ||
+    baseMime.endsWith("+xml")
+  ) {
+    return "sandbox; default-src 'none'; style-src 'unsafe-inline'";
+  }
+  return "default-src 'none'; style-src 'unsafe-inline'";
+}
+
 export function streamFileWithRange(
   req: FastifyRequest,
   reply: FastifyReply,
@@ -91,24 +110,52 @@ export function streamFileWithRange(
   reply.header("Content-Disposition", `inline; filename="${encodeURIComponent(path.basename(filename))}"`);
   reply.header("Cache-Control", "no-store");
   reply.header("X-Content-Type-Options", "nosniff");
+  reply.header("Content-Security-Policy", getRawStreamCsp(contentType));
 
-  if (rangeHeader && rangeHeader.startsWith("bytes=") && totalSize > 0) {
-    const parts = rangeHeader.slice("bytes=".length).split(",")[0]?.trim().split("-") ?? [];
-    let start = parts[0] ? Number.parseInt(parts[0], 10) : 0;
-    let end = parts[1] ? Number.parseInt(parts[1], 10) : totalSize - 1;
+  if (rangeHeader && /^bytes=/i.test(rangeHeader) && totalSize > 0) {
+    const firstRange = rangeHeader.replace(/^bytes=/i, "").split(",")[0]?.trim() ?? "";
+    const parts = firstRange.split("-");
+    const isDigits = (s: string) => /^\d+$/.test(s);
 
-    if (Number.isNaN(start) && !Number.isNaN(end)) {
-      // Suffix byte range: bytes=-500
-      start = Math.max(0, totalSize - end);
-      end = totalSize - 1;
-    } else if (Number.isNaN(end)) {
-      end = totalSize - 1;
+    let start = NaN;
+    let end = NaN;
+
+    if (parts.length === 2) {
+      const rawStart = parts[0].trim();
+      const rawEnd = parts[1].trim();
+
+      if (rawStart === "" && rawEnd !== "") {
+        // Suffix byte range: bytes=-500 -> last N bytes, clamped to totalSize
+        if (isDigits(rawEnd)) {
+          const suffixLen = Number.parseInt(rawEnd, 10);
+          if (suffixLen > 0) {
+            start = Math.max(0, totalSize - suffixLen);
+            end = totalSize - 1;
+          }
+        }
+      } else if (rawStart !== "" && rawEnd === "") {
+        // Open-ended byte range: bytes=500-
+        if (isDigits(rawStart)) {
+          start = Number.parseInt(rawStart, 10);
+          end = totalSize - 1;
+        }
+      } else if (rawStart !== "" && rawEnd !== "") {
+        // Explicit byte range: bytes=0-499
+        if (isDigits(rawStart) && isDigits(rawEnd)) {
+          start = Number.parseInt(rawStart, 10);
+          end = Number.parseInt(rawEnd, 10);
+          if (start < totalSize) {
+            end = Math.min(end, totalSize - 1);
+          }
+        }
+      }
     }
 
     if (
-      Number.isNaN(start) ||
-      Number.isNaN(end) ||
+      !Number.isFinite(start) ||
+      !Number.isFinite(end) ||
       start < 0 ||
+      start >= totalSize ||
       end >= totalSize ||
       start > end
     ) {

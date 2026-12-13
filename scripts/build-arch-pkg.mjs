@@ -27,7 +27,7 @@ function getLinuxTriple() {
 }
 
 const pkgJson = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf-8"));
-const version = String(pkgJson.version || "0.8.6");
+const version = String(pkgJson.version || "0.9.0");
 const triple = getLinuxTriple();
 
 if (!skipBuild) {

@@ -104,6 +104,29 @@ function buildCommonDockerArgs(opts: {
   return args;
 }
 
+const PRESERVED_DOCKER_ENV_KEYS = [
+  "HOME",
+  "DOCKER_HOST",
+  "DOCKER_CONTEXT",
+  "DOCKER_CONFIG",
+  "DOCKER_TLS_VERIFY",
+  "DOCKER_CERT_PATH",
+  "XDG_RUNTIME_DIR",
+] as const;
+
+function buildDockerSpawnEnv(): Record<string, string> {
+  const env: Record<string, string> = {
+    PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
+  };
+  for (const key of PRESERVED_DOCKER_ENV_KEYS) {
+    const val = process.env[key];
+    if (val !== undefined && val !== "") {
+      env[key] = val;
+    }
+  }
+  return env;
+}
+
 export class DockerSandboxProvider implements SandboxProvider {
   readonly kind = "docker" as const;
 
@@ -149,7 +172,7 @@ export class DockerSandboxProvider implements SandboxProvider {
       binary: "docker",
       args: [...common, "sh", "-c", opts.command],
       cwd: opts.workspaceRoot,
-      env: { PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin" },
+      env: buildDockerSpawnEnv(),
     };
   }
 
@@ -168,7 +191,7 @@ export class DockerSandboxProvider implements SandboxProvider {
       binary: "docker",
       args: [...common, "sh", "-i"],
       cwd: opts.workspaceRoot,
-      env: { PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin" },
+      env: buildDockerSpawnEnv(),
     };
   }
 }

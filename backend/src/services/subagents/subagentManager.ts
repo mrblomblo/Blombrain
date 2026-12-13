@@ -21,6 +21,8 @@ import type {
   SpawnSubagentResult,
 } from "../builtinTools/types.js";
 import { filterBuiltInToolsForSubagent } from "../builtinTools/tools/subagentTools.js";
+import { parseBooleanArg } from "../builtinTools/tools/argParsers.js";
+import { resolveActiveSandbox } from "../sandbox/index.js";
 import type { McpToolDefinition } from "../mcp.js";
 import {
   runAgentLoop,
@@ -80,13 +82,14 @@ interface ActiveSubagentRun {
   liveTranscript: string;
   activeToolExecutions: Map<string, Record<string, any>>;
   abortController: AbortController;
-  /** Manual "break the loop" handle: stops tool use and forces a final report. */
+  /** Manual loop-recovery handle: aborts the current pass, discards its output, and retries with tools enabled and a recovery nudge. */
   interrupt: RunInterruptHandle;
   abortReason: "stopped_by_user" | "timeout" | "cancelled" | null;
   subscribers: Set<FastifyReply>;
   isDone: boolean;
   lastDbFlushAt: number;
   dirty: boolean;
+  needsParentMessageLink: boolean;
 }
 
 interface SemaphoreWaiter {
@@ -117,6 +120,183 @@ function mcpToolsToOpenAIFormat(mcpTools: McpToolDefinition[]) {
       parameters: t.inputSchema ?? { type: "object", properties: {} },
     },
   }));
+}
+
+const MUTATING_MCP_NAME_TOKENS = new Set([
+  "write",
+  "edit",
+  "update",
+  "patch",
+  "create",
+  "delete",
+  "remove",
+  "rm",
+  "del",
+  "insert",
+  "upsert",
+  "append",
+  "set",
+  "put",
+  "post",
+  "exec",
+  "execute",
+  "run",
+  "eval",
+  "shell",
+  "bash",
+  "cmd",
+  "command",
+  "kill",
+  "stop",
+  "restart",
+  "deploy",
+  "publish",
+  "push",
+  "commit",
+  "merge",
+  "send",
+  "upload",
+  "move",
+  "mv",
+  "rename",
+  "copy",
+  "cp",
+  "mkdir",
+  "rmdir",
+  "chmod",
+  "chown",
+  "drop",
+  "truncate",
+  "alter",
+  "install",
+  "uninstall",
+  "start",
+  "trigger",
+  "cancel",
+  "abort",
+  "save",
+  "clear",
+  "reset",
+  "modify",
+  "add",
+  "grant",
+  "revoke",
+  "approve",
+  "reject",
+  "mutate",
+  "destroy",
+  "purge",
+  "wipe",
+  "apply",
+]);
+
+const MUTATING_MCP_DESCRIPTION_RX =
+  /\b(?:write|writes|writing|overwrite|overwrites|edit|edits|editing|modify|modifies|modifying|mutate|mutates|create|creates|creating|delete|deletes|deleting|remove|removes|removing|destroy|destroys|drop|drops|truncate|alter|insert|upsert|append|update|updates|updating|patch|patches|execute|executes|executing|eval|evaluate|run|runs|running|shell|command|spawn|kill|terminate|restart|deploy|publish|push|commit|merge|upload|send|rename|move|mkdir|rmdir|chmod|chown|install|uninstall|trigger|grant|revoke|wipe|purge)\b/i;
+
+const LOCAL_ORIGIN_REGEX =
+  /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$|^tauri:\/\/localhost$|^https?:\/\/tauri\.localhost$/i;
+
+function buildSseCorsHeaders(reply: FastifyReply): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (typeof reply.getHeaders === "function") {
+    for (const [key, val] of Object.entries(reply.getHeaders())) {
+      const lower = key.toLowerCase();
+      if (lower.startsWith("access-control-") || lower === "vary") {
+        if (typeof val === "string") headers[key] = val;
+        else if (Array.isArray(val)) headers[key] = val.join(", ");
+      }
+    }
+  }
+  if (!headers["access-control-allow-origin"] && !headers["Access-Control-Allow-Origin"]) {
+    const origin =
+      typeof reply.request?.headers?.origin === "string"
+        ? reply.request.headers.origin
+        : undefined;
+    if (origin) {
+      const envCors = process.env.CORS_ORIGIN?.trim();
+      let allowed = false;
+      if (envCors) {
+        allowed = envCors === "*" || envCors.split(",").map((o) => o.trim()).includes(origin);
+      } else if (LOCAL_ORIGIN_REGEX.test(origin)) {
+        allowed = true;
+      } else {
+        const reqHost = reply.request?.headers?.host?.trim().toLowerCase();
+        if (reqHost) {
+          try {
+            if (new URL(origin).host.toLowerCase() === reqHost) allowed = true;
+          } catch { }
+        }
+      }
+      if (allowed) {
+        headers["Access-Control-Allow-Origin"] = origin;
+        headers["Access-Control-Allow-Credentials"] = "true";
+        headers["Vary"] = "Origin";
+      }
+    }
+  }
+  return headers;
+}
+
+function isRawWritable(raw: FastifyReply["raw"]): boolean {
+  return !raw.destroyed && !raw.writableEnded && !(raw as any).writableDestroyed;
+}
+
+function getKnownMcpServerNames(): string[] {
+  try {
+    const rows = db.prepare<[], { name: string }>("SELECT name FROM mcp_servers").all();
+    return rows
+      .map((r) => r.name)
+      .filter((n): n is string => typeof n === "string" && n.length > 0)
+      .sort((a, b) => b.length - a.length);
+  } catch {
+    return [];
+  }
+}
+
+export function isMcpToolAllowedForReadOnlySubagent(tool: McpToolDefinition): boolean {
+  if (tool.annotations?.destructiveHint === true) {
+    return false;
+  }
+  if (tool.annotations?.readOnlyHint === false) {
+    return false;
+  }
+  if (tool.annotations?.readOnlyHint === true) {
+    return true;
+  }
+
+  let rawName = tool.name;
+  const prefix = tool.serverName ? `${tool.serverName}__` : "";
+  if (prefix && tool.name.startsWith(prefix)) {
+    rawName = tool.name.slice(prefix.length);
+  } else if (prefix && tool.name.toLowerCase().startsWith(prefix.toLowerCase())) {
+    rawName = tool.name.slice(prefix.length);
+  } else {
+    const knownServers = getKnownMcpServerNames();
+    const matchedServer = knownServers.find(
+      (srv) =>
+        tool.name.startsWith(`${srv}__`) ||
+        tool.name.toLowerCase().startsWith(`${srv.toLowerCase()}__`)
+    );
+    if (matchedServer) {
+      rawName = tool.name.slice(matchedServer.length + 2);
+    } else if (tool.name.includes("__")) {
+      rawName = tool.name.slice(tool.name.indexOf("__") + 2);
+    }
+  }
+
+  const tokens = rawName
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+
+  if (tokens.some((tok) => MUTATING_MCP_NAME_TOKENS.has(tok))) {
+    return false;
+  }
+  if (tool.description && MUTATING_MCP_DESCRIPTION_RX.test(tool.description)) {
+    return false;
+  }
+  return true;
 }
 
 function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
@@ -267,8 +447,14 @@ export class SubagentManager {
       ? `data: ${JSON.stringify(payload)}\n\n${SSE_FLUSH_PADDING}`
       : `data: ${JSON.stringify(payload)}\n\n`;
     for (const sub of active.subscribers) {
-      if (!sub.raw.writableEnded) {
+      if (!isRawWritable(sub.raw)) {
+        active.subscribers.delete(sub);
+        continue;
+      }
+      try {
         sub.raw.write(line);
+      } catch {
+        active.subscribers.delete(sub);
       }
     }
   }
@@ -288,8 +474,14 @@ export class SubagentManager {
         active.dirty = true;
         return;
       }
-      active.lastDbFlushAt = now;
-      active.dirty = false;
+      const parentMsgExists = active.summary.parentMessageId
+        ? Boolean(
+            db
+              .prepare<[string], { id: string }>("SELECT id FROM messages WHERE id = ?")
+              .get(active.summary.parentMessageId)
+          )
+        : false;
+      const effectiveParentMsgId = parentMsgExists ? active.summary.parentMessageId : null;
       db.prepare(
         `INSERT INTO subagent_runs (
            id, conversation_id, parent_message_id, parent_call_id,
@@ -297,6 +489,7 @@ export class SubagentManager {
            report, transcript, files_changed, stats, error, started_at, finished_at
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
+           parent_message_id = COALESCE(excluded.parent_message_id, subagent_runs.parent_message_id),
            status = excluded.status,
            report = excluded.report,
            transcript = excluded.transcript,
@@ -308,7 +501,7 @@ export class SubagentManager {
       ).run(
         active.summary.id,
         active.summary.conversationId,
-        active.summary.parentMessageId,
+        effectiveParentMsgId,
         active.summary.parentCallId,
         active.summary.title,
         active.summary.instructions,
@@ -323,15 +516,24 @@ export class SubagentManager {
         active.summary.startedAt,
         active.summary.finishedAt
       );
+      active.lastDbFlushAt = now;
+      active.dirty = false;
+      active.needsParentMessageLink = Boolean(active.summary.parentMessageId && !parentMsgExists);
     } catch (err) {
+      active.dirty = true;
       console.error(`[subagent] Failed to persist snapshot for ${active.summary.id}:`, err);
     }
   }
 
   public flushPendingForConversation(conversationId: string) {
-    for (const active of this.activeRuns.values()) {
-      if (active.summary.conversationId === conversationId && active.dirty) {
-        this.flushRunSnapshotToDb(active, true);
+    for (const [runId, active] of this.activeRuns.entries()) {
+      if (active.summary.conversationId === conversationId) {
+        if (active.dirty || active.needsParentMessageLink) {
+          this.flushRunSnapshotToDb(active, true);
+        }
+        if (active.isDone && !active.dirty) {
+          this.activeRuns.delete(runId);
+        }
       }
     }
   }
@@ -350,7 +552,7 @@ export class SubagentManager {
 
     // Resolve backend & adapter before inserting so invalid model errors fail cleanly
     const resolvedModel = this.resolveModelImpl(chosenModelId);
-    const effectiveAllowWrites = Boolean(args.allowWrites);
+    const effectiveAllowWrites = parseBooleanArg(args.allowWrites, false);
     const effectiveWorkspaceWriteEnabled = Boolean(
       parentCtx.workspacePath && parentCtx.workspaceWriteEnabled && effectiveAllowWrites
     );
@@ -390,6 +592,7 @@ export class SubagentManager {
       isDone: false,
       lastDbFlushAt: startedAt,
       dirty: false,
+      needsParentMessageLink: false,
     };
 
     const onParentAbort = () => {
@@ -464,7 +667,7 @@ export class SubagentManager {
 
       const inheritedSkills = Array.isArray(parentCtx.activeSkills) ? parentCtx.activeSkills : [];
 
-      const subagentBuiltInCtx: BuiltInToolContext = {
+      const subagentBuiltInCtx: BuiltInToolContext & { subagentAllowWrites?: boolean } = {
         conversationId: parentCtx.conversationId,
         folderId: parentCtx.folderId ?? null,
         folderName: parentCtx.folderName ?? null,
@@ -484,8 +687,10 @@ export class SubagentManager {
         subagentId: runId,
         subagentTitle: args.title,
         subagentsEnabled: false,
+        subagentAllowWrites: effectiveAllowWrites,
       };
 
+      const resolvedSandbox = await resolveActiveSandbox();
       const allowedBuiltIns = filterBuiltInToolsForSubagent(
         builtInToolRegistry.getAllTools(),
         subagentBuiltInCtx,
@@ -496,11 +701,15 @@ export class SubagentManager {
           parentHasWritableWorkspace: Boolean(
             parentCtx.workspacePath && parentCtx.workspaceWriteEnabled
           ),
+          sandboxKind: resolvedSandbox.kind,
         }
       );
 
       const allowedBuiltInNames = new Set(allowedBuiltIns.map((t) => t.name));
-      const allowedMcpTools = parentCtx.settings.allowMcp ? parentCtx.mcpTools : [];
+      const rawAllowedMcpTools = parentCtx.settings.allowMcp ? parentCtx.mcpTools : [];
+      const allowedMcpTools = effectiveAllowWrites
+        ? rawAllowedMcpTools
+        : rawAllowedMcpTools.filter(isMcpToolAllowedForReadOnlySubagent);
 
       const toolDefinitions: any[] = [];
       if (allowedMcpTools.length > 0) {
@@ -701,6 +910,7 @@ export class SubagentManager {
         builtInCtx: subagentBuiltInCtx,
         mcpTools: allowedMcpTools,
         contextLimit: dynamicContextLimit,
+        getContextLimit: () => dynamicContextLimit,
         completionReserve: resolvedModel.settingRow?.max_tokens ?? 2048,
         overflowBehavior: parentCtx.overflowBehavior,
         maxToolRounds: Math.max(1, parentCtx.settings.maxToolRounds),
@@ -731,9 +941,10 @@ export class SubagentManager {
         transcriptContent: active.liveTranscript,
         filesChanged: [],
         stats: {
-          toolCallCount: 0,
-          passes: 0,
-          durationMs: Math.max(0, Date.now() - startedAt),
+          ...(active.summary.stats ?? {}),
+          toolCallCount: active.summary.stats?.toolCallCount ?? 0,
+          passes: active.summary.stats?.passes ?? 0,
+          durationMs: Math.max(0, Date.now() - (active.summary.startedAt || startedAt)),
         },
         status,
         error: isAbort ? null : err instanceof Error ? err.message : String(err),
@@ -784,15 +995,20 @@ export class SubagentManager {
 
     this.writeToSubscribers(active, finishedPayload, true);
     for (const sub of active.subscribers) {
-      if (!sub.raw.writableEnded) {
-        sub.raw.write("data: [DONE]\n\n");
-        sub.raw.end();
-      }
+      try {
+        if (isRawWritable(sub.raw)) {
+          sub.raw.write("data: [DONE]\n\n");
+          sub.raw.end();
+        }
+      } catch { }
     }
     active.subscribers.clear();
 
     const cleanupTimer = setTimeout(() => {
-      this.activeRuns.delete(runId);
+      const current = this.activeRuns.get(runId);
+      if (current === active && !current.dirty && !current.needsParentMessageLink) {
+        this.activeRuns.delete(runId);
+      }
     }, 5000);
     cleanupTimer.unref?.();
 
@@ -820,8 +1036,9 @@ export class SubagentManager {
   }
 
   /**
-   * Manual "break the loop": ends the subagent's tool use and forces it to write a final report from
-   * what it has already gathered, instead of killing it like `stop`. Only valid for a running subagent.
+   * Manual loop-recovery interrupt: aborts only the current generation pass or tool round, discards
+   * that pass, and retries with tools still enabled and a loop-recovery nudge (unlike `stop`, which
+   * terminates the subagent). Only valid for a running subagent.
    */
   public interrupt(runId: string): boolean {
     const active = this.activeRuns.get(runId);
@@ -857,6 +1074,26 @@ export class SubagentManager {
       }
     }
     return count;
+  }
+
+  public stopAll(): void {
+    for (const active of this.activeRuns.values()) {
+      if (!active.isDone) {
+        active.abortReason = "cancelled";
+        if (!active.abortController.signal.aborted) {
+          active.abortController.abort();
+        }
+      }
+      for (const sub of active.subscribers) {
+        try {
+          if (isRawWritable(sub.raw)) {
+            sub.raw.write("data: [DONE]\n\n");
+            sub.raw.end();
+          }
+        } catch { }
+      }
+      active.subscribers.clear();
+    }
   }
 
   public listByConversation(conversationId: string): SubagentRunSummary[] {
@@ -916,6 +1153,7 @@ export class SubagentManager {
 
     reply.hijack();
     reply.raw.writeHead(200, {
+      ...buildSseCorsHeaders(reply),
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",
       Connection: "keep-alive",
@@ -930,8 +1168,12 @@ export class SubagentManager {
         transcript: live.liveTranscript,
         activeToolExecutions: Array.from(live.activeToolExecutions.values()),
       };
-      reply.raw.write(`data: ${JSON.stringify(snapshot)}\n\n${SSE_FLUSH_PADDING}`);
-      live.subscribers.add(reply);
+      try {
+        if (isRawWritable(reply.raw)) {
+          reply.raw.write(`data: ${JSON.stringify(snapshot)}\n\n${SSE_FLUSH_PADDING}`);
+          live.subscribers.add(reply);
+        }
+      } catch { }
       const onClose = () => {
         live.subscribers.delete(reply);
       };
@@ -948,9 +1190,13 @@ export class SubagentManager {
       transcript: detail.transcript,
       activeToolExecutions: [],
     };
-    reply.raw.write(`data: ${JSON.stringify(snapshot)}\n\n`);
-    reply.raw.write("data: [DONE]\n\n");
-    reply.raw.end();
+    try {
+      if (isRawWritable(reply.raw)) {
+        reply.raw.write(`data: ${JSON.stringify(snapshot)}\n\n`);
+        reply.raw.write("data: [DONE]\n\n");
+        reply.raw.end();
+      }
+    } catch { }
     return true;
   }
 

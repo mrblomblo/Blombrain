@@ -753,6 +753,24 @@
     tooltip.x = rect.left + rect.width / 2;
     tooltip.y = rect.top - 8;
   }
+
+  $effect(() => {
+    if (!tooltip.visible || typeof window === "undefined") return;
+    const dismissTooltip = () => {
+      activeInlineCodeEl = null;
+      tooltip.visible = false;
+      tooltip.copied = false;
+      tooltip.text = "Copy";
+      if (tooltipTimer) {
+        clearTimeout(tooltipTimer);
+        tooltipTimer = null;
+      }
+    };
+    window.addEventListener("scroll", dismissTooltip, { capture: true, passive: true });
+    return () => {
+      window.removeEventListener("scroll", dismissTooltip, { capture: true });
+    };
+  });
 </script>
 
 <!-- Floating Dynamic Tooltip for Inline Code -->

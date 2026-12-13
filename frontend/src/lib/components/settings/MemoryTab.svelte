@@ -27,6 +27,7 @@
   const queryClient = useQueryClient();
 
   let searchQuery = $state("");
+  let debouncedSearchQuery = $state("");
   let isAdding = $state(false);
   let editingId = $state<string | null>(null);
 
@@ -36,9 +37,21 @@
   let formError = $state<string | null>(null);
   let formBusy = $state(false);
 
+  $effect(() => {
+    const q = searchQuery.trim();
+    if (!q) {
+      debouncedSearchQuery = "";
+      return;
+    }
+    const timer = setTimeout(() => {
+      debouncedSearchQuery = q;
+    }, 300);
+    return () => clearTimeout(timer);
+  });
+
   const memoriesQuery = createQuery(() => ({
-    queryKey: ["memories", searchQuery.trim()],
-    queryFn: () => fetchMemories(searchQuery.trim() || undefined),
+    queryKey: ["memories", debouncedSearchQuery],
+    queryFn: () => fetchMemories(debouncedSearchQuery || undefined),
   }));
 
   function resetForm() {
@@ -96,6 +109,7 @@
   }
 
   async function handleToggleEnabled(mem: MemoryInfo, checked: boolean) {
+    formError = null;
     try {
       await updateMemoryApi(mem.id, { isEnabled: checked });
       await queryClient.invalidateQueries({ queryKey: ["memories"] });
@@ -116,6 +130,7 @@
     });
     if (!confirmed) return;
 
+    formError = null;
     try {
       await deleteMemoryApi(mem.id);
       await queryClient.invalidateQueries({ queryKey: ["memories"] });
@@ -136,6 +151,7 @@
     });
     if (!confirmed) return;
 
+    formError = null;
     try {
       await clearAllMemoriesApi();
       await queryClient.invalidateQueries({ queryKey: ["memories"] });
@@ -259,13 +275,37 @@
           </Button>
         {/if}
         {#if !isAdding}
-          <Button variant="accent" size="sm" onclick={() => (isAdding = true)}>
+          <Button
+            variant="accent"
+            size="sm"
+            onclick={() => {
+              formError = null;
+              isAdding = true;
+            }}
+          >
             <Plus size={13} />
             <span>Add Memory</span>
           </Button>
         {/if}
       </div>
     </div>
+
+    {#if formError && !isAdding}
+      <div
+        role="alert"
+        class="flex items-center justify-between gap-2 rounded-md border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger"
+      >
+        <span>{formError}</span>
+        <button
+          type="button"
+          onclick={() => (formError = null)}
+          aria-label="Dismiss error"
+          class="shrink-0 rounded-sm p-0.5 hover:bg-danger/20 cursor-pointer"
+        >
+          <X size={12} />
+        </button>
+      </div>
+    {/if}
 
     {#if isAdding}
       <div
@@ -352,13 +392,32 @@
 
     {#if memoriesQuery.isLoading}
       <p class="text-xs text-fg-muted py-4 text-center">Loading memories…</p>
+    {:else if memoriesQuery.isError}
+      <div
+        role="alert"
+        class="rounded-lg border border-danger/40 bg-danger/10 p-4 text-center text-xs text-danger"
+      >
+        <p class="font-medium">Failed to load memories</p>
+        <p class="mt-1 text-[11px] opacity-90">
+          {memoriesQuery.error instanceof Error
+            ? memoriesQuery.error.message
+            : "An unexpected error occurred."}
+        </p>
+      </div>
     {:else if (memoriesQuery.data ?? []).length === 0}
       <div class="rounded-lg border border-dashed border-line p-6 text-center text-fg-subtle">
         <Brain size={26} class="mx-auto mb-2 opacity-50" />
-        <p class="text-xs font-medium text-fg">No memories stored yet</p>
-        <p class="text-[11px] mt-1">
-          Add memories manually above or ask the assistant to remember facts during chat.
-        </p>
+        {#if debouncedSearchQuery}
+          <p class="text-xs font-medium text-fg">No matching memories found</p>
+          <p class="text-[11px] mt-1">
+            No memories matched "{debouncedSearchQuery}". Try a different keyword or clear the search.
+          </p>
+        {:else}
+          <p class="text-xs font-medium text-fg">No memories stored yet</p>
+          <p class="text-[11px] mt-1">
+            Add memories manually above or ask the assistant to remember facts during chat.
+          </p>
+        {/if}
       </div>
     {:else}
       <div class="flex flex-col gap-2">
@@ -383,7 +442,7 @@
                     #{tag}
                   </span>
                 {/each}
-                {#if mem.score !== undefined && searchQuery.trim()}
+                {#if mem.score !== undefined && debouncedSearchQuery}
                   <span class="text-[10px] font-mono text-fg-subtle">
                     score: {mem.score.toFixed(2)}
                   </span>

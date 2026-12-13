@@ -152,14 +152,14 @@ async function main() {
   const LOG_LEVEL = cli.logLevel ?? process.env.LOG_LEVEL ?? (IS_HEADLESS ? "warn" : "info");
 
   const MAX_UPLOAD_MB = Number(process.env.MAX_UPLOAD_MB ?? 100);
-  const TRUST_PROXY =
-    process.env.TRUST_PROXY !== undefined
-      ? process.env.TRUST_PROXY === "true" || process.env.TRUST_PROXY === "1"
-        ? true
-        : process.env.TRUST_PROXY === "false" || process.env.TRUST_PROXY === "0"
-          ? false
-          : process.env.TRUST_PROXY
-      : true;
+  const rawTrustProxy = process.env.TRUST_PROXY?.trim();
+  const TRUST_PROXY: boolean | string = rawTrustProxy
+    ? rawTrustProxy === "true" || rawTrustProxy === "1"
+      ? true
+      : rawTrustProxy === "false" || rawTrustProxy === "0"
+        ? false
+        : rawTrustProxy
+    : false;
 
   // Dynamic imports so --help/--version exit fast and --data-dir takes effect before db.ts opens SQLite.
   const [
@@ -175,6 +175,7 @@ async function main() {
     { terminalManager },
     { pruneOrphanedSandboxTmpDirs },
     { subagentManager },
+    { abortAllActiveStreams },
   ] = await Promise.all([
     import("./paths.js"),
     import("./db.js"),
@@ -188,6 +189,7 @@ async function main() {
     import("./services/terminalManager.js"),
     import("./services/sandbox/index.js"),
     import("./services/subagents/subagentManager.js"),
+    import("./routes/chat.js"),
   ]);
 
   let host: string;
@@ -263,6 +265,8 @@ async function main() {
     }, 6000);
     forceTimer.unref();
 
+    try { abortAllActiveStreams(); } catch { }
+    try { subagentManager.stopAll(); } catch { }
     try { stopModelSync(); } catch { }
     try { mcpManager.stopAllServers(); } catch { }
     try { terminalManager.killAllSessions(); } catch { }

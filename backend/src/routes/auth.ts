@@ -2,6 +2,11 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
 import db from "../db.js";
+import { parseWithSchema, z } from "../utils/validation.js";
+
+const loginBodySchema = z.object({
+  password: z.string().optional().default(""),
+});
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
@@ -16,20 +21,11 @@ interface LoginAttemptRecord {
 const loginAttempts = new Map<string, LoginAttemptRecord>();
 
 function getClientIp(req: FastifyRequest): string {
-  const forwarded = req.headers["x-forwarded-for"];
-  if (typeof forwarded === "string" && forwarded.trim()) {
-    return forwarded.split(",")[0].trim();
-  }
   return req.ip || "unknown";
 }
 
 function isSecureRequest(req: FastifyRequest): boolean {
-  if (req.protocol === "https") return true;
-  const proto = req.headers["x-forwarded-proto"];
-  if (typeof proto === "string" && proto.split(",")[0].trim().toLowerCase() === "https") {
-    return true;
-  }
-  return false;
+  return req.protocol === "https";
 }
 
 function getPasswordHash(): string | null {
@@ -117,8 +113,13 @@ export async function authRoutes(app: FastifyInstance) {
       }
     }
 
-    const body = req.body as { password?: string };
-    const password = body?.password ?? "";
+    const body = parseWithSchema(
+      loginBodySchema,
+      req.body === undefined ? {} : req.body,
+      reply
+    );
+    if (!body) return;
+    const password = body.password;
 
     const matches = await bcrypt.compare(password, passwordHash);
     if (!matches) {

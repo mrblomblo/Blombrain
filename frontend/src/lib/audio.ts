@@ -41,15 +41,26 @@ function audioBufferToWav(buffer: AudioBuffer): ArrayBuffer {
   const result = new Float32Array(buffer.length * numChannels);
 
   // Interleave channels
-  if (numChannels === 2) {
+  if (numChannels === 1) {
+    result.set(buffer.getChannelData(0));
+  } else if (numChannels === 2) {
     const left = buffer.getChannelData(0);
     const right = buffer.getChannelData(1);
     for (let i = 0; i < buffer.length; i++) {
       result[i * 2] = left[i];
       result[i * 2 + 1] = right[i];
     }
-  } else {
-    result.set(buffer.getChannelData(0));
+  } else if (numChannels > 2) {
+    const channels: Float32Array[] = [];
+    for (let ch = 0; ch < numChannels; ch++) {
+      channels.push(buffer.getChannelData(ch));
+    }
+    for (let i = 0; i < buffer.length; i++) {
+      const base = i * numChannels;
+      for (let ch = 0; ch < numChannels; ch++) {
+        result[base + ch] = channels[ch][i];
+      }
+    }
   }
 
   const byteRate = (sampleRate * numChannels * bitDepth) / 8;

@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import crypto from "node:crypto";
 import db from "../db.js";
 import type { PromptTemplateOut, PromptTemplateRow } from "../types.js";
+import { idParamSchema, parseWithSchema, z } from "../utils/validation.js";
 
 function rowToTemplate(row: PromptTemplateRow): PromptTemplateOut {
   return {
@@ -23,6 +24,34 @@ function normalizeTemplateName(raw: string): string {
     .replace(/^-+|-+$/g, "");
 }
 
+const promptTemplateIdParamSchema = idParamSchema("prompt template ID");
+
+const promptTemplateCreateBodySchema = z.object({
+  name: z
+    .string()
+    .transform(normalizeTemplateName)
+    .pipe(
+      z
+        .string()
+        .min(
+          1,
+          "Template command name is required (letters, numbers, hyphens, underscores)."
+        )
+    ),
+  content: z.string().trim().min(1, "Template content is required."),
+  description: z.string().nullable().optional(),
+});
+
+const promptTemplateUpdateBodySchema = z.object({
+  name: z
+    .string()
+    .transform(normalizeTemplateName)
+    .pipe(z.string().min(1, "Template name cannot be empty."))
+    .optional(),
+  content: z.string().trim().min(1, "Template content cannot be empty.").optional(),
+  description: z.string().nullable().optional(),
+});
+
 export function getAllPromptTemplates(): PromptTemplateOut[] {
   const rows = db
     .prepare<[], PromptTemplateRow>(
@@ -40,21 +69,9 @@ export async function promptTemplatesRoutes(app: FastifyInstance) {
 
   /** POST /api/prompt-templates -- create a new reusable slash prompt template. */
   app.post("/api/prompt-templates", async (req: FastifyRequest, reply: FastifyReply) => {
-    const body = (req.body ?? {}) as {
-      name?: string;
-      description?: string;
-      content?: string;
-    };
-    const name = typeof body.name === "string" ? normalizeTemplateName(body.name) : "";
-    if (!name) {
-      return reply
-        .code(400)
-        .send({ error: { message: "Template command name is required (letters, numbers, hyphens, underscores)." } });
-    }
-    const content = typeof body.content === "string" ? body.content.trim() : "";
-    if (!content) {
-      return reply.code(400).send({ error: { message: "Template content is required." } });
-    }
+    const body = parseWithSchema(promptTemplateCreateBodySchema, req.body, reply);
+    if (!body) return;
+    const { name, content } = body;
     const description = typeof body.description === "string" ? body.description.trim() : "";
 
     const existing = db
@@ -83,7 +100,10 @@ export async function promptTemplatesRoutes(app: FastifyInstance) {
 
   /** PUT /api/prompt-templates/:id -- update an existing prompt template. */
   app.put("/api/prompt-templates/:id", async (req: FastifyRequest, reply: FastifyReply) => {
-    const { id } = req.params as { id: string };
+    const params = parseWithSchema(promptTemplateIdParamSchema, req.params, reply);
+    if (!params) return;
+    const { id } = params;
+
     const existing = db
       .prepare<[string], PromptTemplateRow>("SELECT * FROM prompt_templates WHERE id = ?")
       .get(id);
@@ -91,23 +111,19 @@ export async function promptTemplatesRoutes(app: FastifyInstance) {
       return reply.code(404).send({ error: { message: `Prompt template "${id}" not found.` } });
     }
 
-    const body = (req.body ?? {}) as {
-      name?: string;
-      description?: string;
-      content?: string;
-    };
-    const nextName =
-      body.name !== undefined ? normalizeTemplateName(body.name) : existing.name;
-    if (!nextName) {
-      return reply.code(400).send({ error: { message: "Template name cannot be empty." } });
-    }
-    const nextContent =
-      body.content !== undefined ? body.content.trim() : existing.content;
-    if (!nextContent) {
-      return reply.code(400).send({ error: { message: "Template content cannot be empty." } });
-    }
+    const body = parseWithSchema(
+      promptTemplateUpdateBodySchema,
+      req.body === undefined ? {} : req.body,
+      reply
+    );
+    if (!body) return;
+
+    const nextName = body.name !== undefined ? body.name : existing.name;
+    const nextContent = body.content !== undefined ? body.content : existing.content;
     const nextDesc =
-      body.description !== undefined ? body.description.trim() : existing.description;
+      body.description !== undefined
+        ? (typeof body.description === "string" ? body.description.trim() : "")
+        : existing.description;
 
     const collision = db
       .prepare<[string, string], { id: string }>(
@@ -135,7 +151,10 @@ export async function promptTemplatesRoutes(app: FastifyInstance) {
 
   /** DELETE /api/prompt-templates/:id -- delete a prompt template. */
   app.delete("/api/prompt-templates/:id", async (req: FastifyRequest, reply: FastifyReply) => {
-    const { id } = req.params as { id: string };
+    const params = parseWithSchema(promptTemplateIdParamSchema, req.params, reply);
+    if (!params) return;
+    const { id } = params;
+
     const existing = db
       .prepare<[string], PromptTemplateRow>("SELECT * FROM prompt_templates WHERE id = ?")
       .get(id);

@@ -14,17 +14,68 @@ import {
   MAIN_MODEL_MAX_TOOL_ROUNDS,
   type GlobalSettingsRow,
   type GlobalSettingsOut,
-  type GlobalSettingsWriteBody,
   type AttachmentRow,
 } from "../types.js";
+import {
+  ctxOverflowBehaviorSchema,
+  parseWithSchema,
+  reasoningInjectionModeSchema,
+  stringArraySchema,
+  z,
+} from "../utils/validation.js";
+
+const sandboxStatusQuerySchema = z.object({
+  refresh: z.string().optional(),
+});
+
+const globalSettingsPatchBodySchema = z.object({
+  userName: z.string().optional(),
+  userAvatar: z.string().nullable().optional(),
+  theme: z.string().optional(),
+  autoNameMode: z.enum(["first_words", "active_model", "designated_model"]).optional(),
+  autoNameModel: z.string().nullable().optional(),
+  toolRoutingMode: z.enum(["off", "active_model", "designated_model"]).optional(),
+  toolRoutingModel: z.string().nullable().optional(),
+  ctxOverflowBehavior: ctxOverflowBehaviorSchema.optional(),
+  reasoningInjectionMode: reasoningInjectionModeSchema.optional(),
+  networkToolsEnabled: z.boolean().optional(),
+  artifactNetworkEnabled: z.boolean().optional(),
+  disabledBuiltInTools: stringArraySchema.optional(),
+  memoryEnabled: z.boolean().optional(),
+  crossChatRecallEnabled: z.boolean().optional(),
+  crossChatIncludeArchived: z.boolean().optional(),
+  embeddingModel: z.string().nullable().optional(),
+  sttProvider: z.enum(["browser", "openai_compatible", "local_cli"]).optional(),
+  sttEndpoint: z.string().nullable().optional(),
+  sttModel: z.string().nullable().optional(),
+  sttDevice: z.enum(["cpu", "gpu"]).optional(),
+  ttsProvider: z.enum(["browser", "openai_compatible", "local_cli"]).optional(),
+  ttsEndpoint: z.string().nullable().optional(),
+  ttsModel: z.string().nullable().optional(),
+  ttsVoice: z.string().nullable().optional(),
+  ttsDevice: z.enum(["cpu", "gpu"]).optional(),
+  speechIdleTimeoutSec: z.number().finite().optional(),
+  webEnabled: z.boolean().optional(),
+  webHost: z.string().optional(),
+  webPort: z.number().int().min(1).max(65535).optional(),
+  sandboxProvider: z.enum(["auto", "bwrap", "seatbelt", "docker"]).optional(),
+  sandboxDockerImage: z.string().optional(),
+  sandboxAllowUnsandboxed: z.boolean().optional(),
+  subagentsEnabled: z.boolean().optional(),
+  subagentMaxConcurrent: z.number().finite().optional(),
+  subagentMaxToolRounds: z.number().finite().optional(),
+  subagentTimeoutSec: z.number().finite().optional(),
+  subagentAllowedModels: stringArraySchema.optional(),
+  subagentDefaultModel: z.string().nullable().optional(),
+  subagentAllowMcp: z.boolean().optional(),
+  loopDetectionEnabled: z.boolean().optional(),
+  loopDetectionSensitivity: z.enum(["relaxed", "balanced", "strict"]).optional(),
+  password: z.string().optional(),
+  currentPassword: z.string().optional(),
+});
 
 function isSecureRequest(req: FastifyRequest): boolean {
-  if (req.protocol === "https") return true;
-  const proto = req.headers["x-forwarded-proto"];
-  if (typeof proto === "string" && proto.split(",")[0].trim().toLowerCase() === "https") {
-    return true;
-  }
-  return false;
+  return req.protocol === "https";
 }
 
 function rowToSettings(row: GlobalSettingsRow): GlobalSettingsOut {
@@ -112,8 +163,10 @@ export async function settingsRoutes(app: FastifyInstance) {
     return reply.send(webServerManager.getStatus());
   });
   // GET /api/settings/sandbox-status
-  app.get<{ Querystring: { refresh?: string } }>("/api/settings/sandbox-status", async (req, reply) => {
-    const forceRefresh = req.query?.refresh === "1" || req.query?.refresh === "true";
+  app.get("/api/settings/sandbox-status", async (req, reply) => {
+    const query = parseWithSchema(sandboxStatusQuerySchema, req.query ?? {}, reply);
+    if (!query) return;
+    const forceRefresh = query.refresh === "1" || query.refresh === "true";
     const status = await getSandboxStatus(forceRefresh);
     return reply.send(status);
   });
@@ -143,13 +196,28 @@ export async function settingsRoutes(app: FastifyInstance) {
 
   // PATCH /api/settings
   app.patch("/api/settings", async (req, reply) => {
-    const body = req.body as GlobalSettingsWriteBody;
+    const body = parseWithSchema(globalSettingsPatchBodySchema, req.body, reply);
+    if (!body) return;
+
     const current = db
       .prepare<[string], GlobalSettingsRow>("SELECT * FROM global_settings WHERE id = ?")
       .get("default");
 
     if (!current) {
       return reply.code(404).send({ error: { message: "Settings not found" } });
+    }
+
+    if (body.password !== undefined) {
+      if (current.password_hash) {
+        if (
+          typeof body.currentPassword !== "string" ||
+          !(await bcrypt.compare(body.currentPassword, current.password_hash))
+        ) {
+          return reply.code(403).send({
+            error: { message: "Current password is incorrect" },
+          });
+        }
+      }
     }
 
     const userName = body.userName !== undefined ? body.userName : current.user_name;
@@ -211,7 +279,7 @@ export async function settingsRoutes(app: FastifyInstance) {
 
     let webHost = current.web_host || "127.0.0.1";
     if (body.webHost !== undefined) {
-      const cleaned = validateWebHost(String(body.webHost));
+      const cleaned = validateWebHost(body.webHost);
       if (!cleaned) {
         return reply.code(400).send({
           error: {
@@ -233,22 +301,40 @@ export async function settingsRoutes(app: FastifyInstance) {
       webPort = parsedPort;
     }
 
-    // Mark new avatar attachment as purpose = 'avatar', and clean up old avatar if replaced
+    // Validate new userAvatar URL encoding before mutating DB/filesystem
+    let newAvatarId: string | null = null;
     if (body.userAvatar !== undefined && body.userAvatar !== current.user_avatar) {
       if (body.userAvatar && body.userAvatar.startsWith("/api/uploads/")) {
-        const newAvatarId = decodeURIComponent(body.userAvatar.replace("/api/uploads/", ""));
+        try {
+          newAvatarId = decodeURIComponent(body.userAvatar.replace("/api/uploads/", ""));
+        } catch {
+          return reply.code(400).send({ error: { message: "Invalid userAvatar URL encoding" } });
+        }
+      }
+    }
+
+    // Mark new avatar attachment as purpose = 'avatar', and clean up old avatar if replaced
+    if (body.userAvatar !== undefined && body.userAvatar !== current.user_avatar) {
+      if (newAvatarId) {
         db.prepare("UPDATE attachments SET purpose = 'avatar' WHERE id = ?").run(newAvatarId);
       }
       if (current.user_avatar && current.user_avatar.startsWith("/api/uploads/")) {
-        const oldAvatarId = decodeURIComponent(current.user_avatar.replace("/api/uploads/", ""));
-        const stillUsedByModel = db.prepare("SELECT 1 FROM model_settings WHERE icon = ?").get(current.user_avatar);
-        if (!stillUsedByModel) {
-          const oldRow = db.prepare("SELECT * FROM attachments WHERE id = ? AND message_id IS NULL").get(oldAvatarId) as AttachmentRow | undefined;
-          if (oldRow) {
-            try {
-              if (fs.existsSync(oldRow.disk_path)) fs.unlinkSync(oldRow.disk_path);
-            } catch { }
-            db.prepare("DELETE FROM attachments WHERE id = ?").run(oldAvatarId);
+        let oldAvatarId: string | null = null;
+        try {
+          oldAvatarId = decodeURIComponent(current.user_avatar.replace("/api/uploads/", ""));
+        } catch {
+          oldAvatarId = null;
+        }
+        if (oldAvatarId) {
+          const stillUsedByModel = db.prepare("SELECT 1 FROM model_settings WHERE icon = ?").get(current.user_avatar);
+          if (!stillUsedByModel) {
+            const oldRow = db.prepare("SELECT * FROM attachments WHERE id = ? AND message_id IS NULL").get(oldAvatarId) as AttachmentRow | undefined;
+            if (oldRow) {
+              try {
+                if (fs.existsSync(oldRow.disk_path)) fs.unlinkSync(oldRow.disk_path);
+              } catch { }
+              db.prepare("DELETE FROM attachments WHERE id = ?").run(oldAvatarId);
+            }
           }
         }
       }

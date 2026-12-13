@@ -1,4 +1,5 @@
 import { authStore } from "./stores/auth.svelte";
+import { runSseStreamRequest } from "./utils/sseStreamParser";
 import type {
   BackendInfo,
   BackendCreateBody,
@@ -111,23 +112,13 @@ export async function saveBytesDownload(
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
   return true;
 }
 
 export async function triggerDownload(url: string, fallbackFilename = "download"): Promise<boolean> {
   const invoke =
     typeof window !== "undefined" ? (window as any).__TAURI_INTERNALS__?.invoke : null;
-
-  if (!invoke) {
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = fallbackFilename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    return true;
-  }
 
   const res = await apiFetch(url);
   if (!res.ok) {
@@ -137,6 +128,20 @@ export async function triggerDownload(url: string, fallbackFilename = "download"
 
   const headerName = parseContentDispositionFilename(res.headers.get("content-disposition"));
   const filename = headerName || fallbackFilename;
+
+  if (!invoke) {
+    const blob = await res.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objectUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+    return true;
+  }
+
   const buf = await res.arrayBuffer();
 
   return Boolean(
@@ -921,213 +926,174 @@ export async function streamChatCompletion(opts: StreamChatOptions): Promise<voi
     onError,
   } = opts;
 
-  let res: Response;
-  try {
-    res = await apiFetch("/api/chat/completions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model,
-        messages,
-        temperature,
-        conversationId,
-        userMessageId,
-        userParentId,
-        assistantMessageId,
-        isContinue,
-        isReconnect: opts.isReconnect,
-        attachments: attachmentIds,
-        toolsEnabled: opts.toolsEnabled,
-        excludedMcps: opts.excludedMcps,
-        excludedSkills: opts.excludedSkills,
-        forcedTools: opts.forcedTools,
-        injectedTools: opts.injectedTools,
-        memoryEnabled: opts.memoryEnabled,
-        systemPromptOverride: opts.systemPromptOverride,
-        samplingOverrides: opts.samplingOverrides,
-        stream: true,
-      }),
-      signal,
-    });
-  } catch (err) {
-    if (err instanceof DOMException && err.name === "AbortError") {
-      onError("Operation aborted");
-      onDone();
-      return;
-    }
-    onError(err instanceof Error ? err.message : "Network request failed");
-    onDone();
-    return;
-  }
-
-  if (!res.ok || !res.body) {
-    const body = await res.text().catch(() => "");
-    onError(`${res.status} ${res.statusText}${body ? `: ${body}` : ""}`);
-    onDone();
-    return;
-  }
-
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
   let reasoningMode: "oob" | "inband" | null = null;
 
-  try {
-    for (; ;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
+  await runSseStreamRequest({
+    signal,
+    fetchResponse: () =>
+      apiFetch("/api/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model,
+          messages,
+          temperature,
+          conversationId,
+          userMessageId,
+          userParentId,
+          assistantMessageId,
+          isContinue,
+          isReconnect: opts.isReconnect,
+          attachments: attachmentIds,
+          toolsEnabled: opts.toolsEnabled,
+          excludedMcps: opts.excludedMcps,
+          excludedSkills: opts.excludedSkills,
+          forcedTools: opts.forcedTools,
+          injectedTools: opts.injectedTools,
+          memoryEnabled: opts.memoryEnabled,
+          systemPromptOverride: opts.systemPromptOverride,
+          samplingOverrides: opts.samplingOverrides,
+          stream: true,
+        }),
+        signal,
+      }),
+    onPayload: (payload, reportError) => {
+      try {
+        const parsed = JSON.parse(payload);
 
-      let sepIndex: number;
-      while ((sepIndex = buffer.indexOf("\n\n")) !== -1) {
-        const rawEvent = buffer.slice(0, sepIndex);
-        buffer = buffer.slice(sepIndex + 2);
-        for (const line of rawEvent.split("\n")) {
-          const trimmed = line.trim();
-          if (!trimmed.startsWith("data:")) continue;
-          const payload = trimmed.slice(5).trim();
-          if (payload === "[DONE]") continue;
-
-          try {
-            const parsed = JSON.parse(payload);
-
-            if (parsed?.type === "meta") {
-              onMeta(parsed);
-              continue;
-            }
-            if (parsed?.type === "status") {
-              opts.onStatus?.(parsed.status);
-              continue;
-            }
-            if (parsed?.type === "error") {
-              const errPayload = parsed.error;
-              const errMsg = typeof errPayload === 'string'
-                ? errPayload
-                : errPayload?.message;
-              if (errMsg) onError(errMsg);
-              continue;
-            }
-            if (parsed?.type === "router_token") {
-              opts.onRouterToken?.(parsed.text);
-              continue;
-            }
-            if (parsed?.type === "tool_execution") {
-              if (reasoningMode === "oob") {
-                reasoningMode = null;
-                onToken("\n</think>\n");
-              }
-              opts.onToolExecution?.(parsed);
-              continue;
-            }
-            if (parsed?.type === "tool_progress") {
-              opts.onToolProgress?.(parsed);
-              continue;
-            }
-            if (parsed?.type === "content_replace") {
-              reasoningMode = null;
-              opts.onContentReplace?.(parsed.content, Array.isArray(parsed.clearCallIds) ? parsed.clearCallIds : undefined);
-              continue;
-            }
-            if (parsed?.type === "context_trimmed") {
-              opts.onContextTrimmed?.(parsed);
-              continue;
-            }
-            if (parsed?.type === "context_compacted") {
-              opts.onContextCompacted?.(parsed);
-              continue;
-            }
-            if (parsed?.type === "context_overflow") {
-              opts.onContextOverflow?.(parsed);
-              continue;
-            }
-            if (parsed?.type === "tools_pruned") {
-              opts.onToolsPruned?.(parsed);
-              continue;
-            }
-            if (parsed?.type === "artifact_created") {
-              opts.onArtifactCreated?.(parsed);
-              continue;
-            }
-            if (parsed?.type === "artifact_Updated" || parsed?.type === "artifact_updated") {
-              opts.onArtifactUpdated?.(parsed);
-              continue;
-            }
-            if (parsed?.type === "scratchpad_updated") {
-              opts.onScratchpadUpdated?.(parsed);
-              continue;
-            }
-            if (parsed?.type === "checklist_updated") {
-              opts.onChecklistUpdated?.(parsed);
-              continue;
-            }
-            if (parsed?.type === "subagent_started") {
-              opts.onSubagentStarted?.(parsed);
-              continue;
-            }
-            if (parsed?.type === "subagent_event") {
-              opts.onSubagentEvent?.(parsed);
-              continue;
-            }
-            if (parsed?.type === "subagent_finished") {
-              opts.onSubagentFinished?.(parsed);
-              continue;
-            }
-
-            const delta: string | undefined = parsed?.choices?.[0]?.delta?.content;
-            const reasoning: string | undefined =
-              parsed?.choices?.[0]?.delta?.reasoning_content ||
-              parsed?.choices?.[0]?.delta?.reasoning ||
-              parsed?.choices?.[0]?.delta?.thinking_content ||
-              parsed?.choices?.[0]?.delta?.thinking;
-
-            if (reasoning) {
-              if (!reasoningMode) {
-                reasoningMode = "oob";
-                onToken("<think>\n");
-              }
-              onToken(reasoning);
-            }
-            if (delta) {
-              if (reasoningMode === "oob") {
-                reasoningMode = null;
-                onToken("\n</think>\n");
-              }
-              if (delta.includes("<think>")) {
-                reasoningMode = "inband";
-              }
-              if (reasoningMode === "inband" && delta.includes("</think>")) {
-                reasoningMode = null;
-              }
-              onToken(delta);
-            }
-
-            const rawError = parsed?.error;
-            let errMsg: string | undefined = undefined;
-            if (typeof rawError === 'string') {
-              errMsg = rawError;
-            } else if (rawError && typeof rawError.message === 'string') {
-              errMsg = rawError.message;
-            }
-            if (errMsg) onError(errMsg);
-          } catch {
-            // Ignore malformed/partial chunks.
-          }
+        if (parsed?.type === "meta") {
+          onMeta(parsed);
+          return;
         }
-      }
-    }
+        if (parsed?.type === "status") {
+          opts.onStatus?.(parsed.status);
+          return;
+        }
+        if (parsed?.type === "error") {
+          const errPayload = parsed.error;
+          const errMsg =
+            typeof errPayload === "string" ? errPayload : errPayload?.message;
+          if (errMsg) reportError(errMsg);
+          return;
+        }
+        if (parsed?.type === "router_token") {
+          opts.onRouterToken?.(parsed.text);
+          return;
+        }
+        if (parsed?.type === "tool_execution") {
+          if (reasoningMode === "oob") {
+            reasoningMode = null;
+            onToken("\n</think>\n");
+          }
+          opts.onToolExecution?.(parsed);
+          return;
+        }
+        if (parsed?.type === "tool_progress") {
+          opts.onToolProgress?.(parsed);
+          return;
+        }
+        if (parsed?.type === "content_replace") {
+          reasoningMode = null;
+          opts.onContentReplace?.(
+            parsed.content,
+            Array.isArray(parsed.clearCallIds) ? parsed.clearCallIds : undefined,
+          );
+          return;
+        }
+        if (parsed?.type === "context_trimmed") {
+          opts.onContextTrimmed?.(parsed);
+          return;
+        }
+        if (parsed?.type === "context_compacted") {
+          opts.onContextCompacted?.(parsed);
+          return;
+        }
+        if (parsed?.type === "context_overflow") {
+          opts.onContextOverflow?.(parsed);
+          return;
+        }
+        if (parsed?.type === "tools_pruned") {
+          opts.onToolsPruned?.(parsed);
+          return;
+        }
+        if (parsed?.type === "artifact_created") {
+          opts.onArtifactCreated?.(parsed);
+          return;
+        }
+        if (parsed?.type === "artifact_Updated" || parsed?.type === "artifact_updated") {
+          opts.onArtifactUpdated?.(parsed);
+          return;
+        }
+        if (parsed?.type === "scratchpad_updated") {
+          opts.onScratchpadUpdated?.(parsed);
+          return;
+        }
+        if (parsed?.type === "checklist_updated") {
+          opts.onChecklistUpdated?.(parsed);
+          return;
+        }
+        if (parsed?.type === "subagent_started") {
+          opts.onSubagentStarted?.(parsed);
+          return;
+        }
+        if (parsed?.type === "subagent_event") {
+          opts.onSubagentEvent?.(parsed);
+          return;
+        }
+        if (parsed?.type === "subagent_finished") {
+          opts.onSubagentFinished?.(parsed);
+          return;
+        }
 
-    if (reasoningMode === "oob") {
-      onToken("\n</think>");
-    }
-    onDone();
-  } catch (err) {
-    if (err instanceof DOMException && err.name === "AbortError") {
-      onDone();
-      return;
-    }
-    onError(err instanceof Error ? err.message : "Stream reading failed");
-    onDone();
-  }
+        const delta: string | undefined = parsed?.choices?.[0]?.delta?.content;
+        const reasoning: string | undefined =
+          parsed?.choices?.[0]?.delta?.reasoning_content ||
+          parsed?.choices?.[0]?.delta?.reasoning ||
+          parsed?.choices?.[0]?.delta?.thinking_content ||
+          parsed?.choices?.[0]?.delta?.thinking;
+
+        if (reasoning) {
+          if (!reasoningMode) {
+            reasoningMode = "oob";
+            onToken("<think>\n");
+          }
+          onToken(reasoning);
+        }
+        if (delta) {
+          if (reasoningMode === "oob") {
+            reasoningMode = null;
+            onToken("\n</think>\n");
+          }
+          if (delta.includes("<think>")) {
+            reasoningMode = "inband";
+          }
+          if (reasoningMode === "inband" && delta.includes("</think>")) {
+            reasoningMode = null;
+          }
+          onToken(delta);
+        }
+
+        const rawError = parsed?.error;
+        let errMsg: string | undefined = undefined;
+        if (typeof rawError === "string") {
+          errMsg = rawError;
+        } else if (rawError && typeof rawError.message === "string") {
+          errMsg = rawError.message;
+        }
+        if (errMsg) reportError(errMsg);
+      } catch {
+        // Ignore malformed/partial chunks.
+      }
+    },
+    onBeforeDone: () => {
+      if (reasoningMode === "oob") {
+        reasoningMode = null;
+        onToken("\n</think>");
+      }
+    },
+    onDone,
+    onError,
+  });
 }
 
 export async function stopChatCompletion(conversationId: string): Promise<void> {
@@ -1286,6 +1252,7 @@ export async function updateGlobalSettings(
     loopDetectionEnabled: boolean;
     loopDetectionSensitivity: "relaxed" | "balanced" | "strict";
     password?: string;
+    currentPassword?: string;
   }>,
 ): Promise<GlobalSettingsOut> {
   const res = await apiFetch("/api/settings", {
@@ -1621,57 +1588,51 @@ export async function streamSubagentRun(
     onEvent?: (evt: SubagentStreamEvent) => void;
     onFinished?: (evt: SubagentFinishedEvent) => void;
     onDone?: () => void;
+    onError?: (message: string) => void;
   },
 ): Promise<void> {
-  let res: Response;
-  try {
-    res = await apiFetch(`/api/subagents/${encodeURIComponent(runId)}/stream`, {
-      signal: opts.signal,
-    });
-  } catch {
-    opts.onDone?.();
-    return;
-  }
-
-  if (!res.ok || !res.body) {
-    opts.onDone?.();
-    return;
-  }
-
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-
-  try {
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-
-      let sepIndex: number;
-      while ((sepIndex = buffer.indexOf("\n\n")) !== -1) {
-        const rawEvent = buffer.slice(0, sepIndex);
-        buffer = buffer.slice(sepIndex + 2);
-        for (const line of rawEvent.split("\n")) {
-          const trimmed = line.trim();
-          if (!trimmed.startsWith("data:")) continue;
-          const payload = trimmed.slice(5).trim();
-          if (payload === "[DONE]") continue;
-          try {
-            const parsed = JSON.parse(payload);
-            if (parsed?.type === "subagent_snapshot") {
-              opts.onSnapshot?.(parsed as SubagentSnapshotEvent);
-            } else if (parsed?.type === "subagent_event") {
-              opts.onEvent?.(parsed as SubagentStreamEvent);
-            } else if (parsed?.type === "subagent_finished") {
-              opts.onFinished?.(parsed as SubagentFinishedEvent);
-            }
-          } catch { }
-        }
+  await runSseStreamRequest({
+    signal: opts.signal,
+    fetchResponse: () =>
+      apiFetch(`/api/subagents/${encodeURIComponent(runId)}/stream`, {
+        signal: opts.signal,
+      }),
+    formatHttpError: (res, bodyText) => {
+      if (bodyText) {
+        try {
+          const parsed = JSON.parse(bodyText);
+          const apiMsg = parsed?.error?.message ?? parsed?.error;
+          if (typeof apiMsg === "string" && apiMsg.trim()) {
+            return apiMsg;
+          }
+        } catch { }
       }
-    }
-  } catch {
-  } finally {
-    opts.onDone?.();
-  }
+      return `${res.status} ${res.statusText}${bodyText ? `: ${bodyText}` : ""}`;
+    },
+    networkErrorFallback: "Failed to connect to subagent stream",
+    readErrorFallback: "Subagent stream reading failed",
+    onPayload: (payload, reportError) => {
+      try {
+        const parsed = JSON.parse(payload);
+        if (parsed?.type === "subagent_snapshot") {
+          opts.onSnapshot?.(parsed as SubagentSnapshotEvent);
+        } else if (parsed?.type === "subagent_event") {
+          opts.onEvent?.(parsed as SubagentStreamEvent);
+        } else if (parsed?.type === "subagent_finished") {
+          opts.onFinished?.(parsed as SubagentFinishedEvent);
+        } else if (parsed?.type === "error" || parsed?.error) {
+          const rawErr = parsed?.error;
+          const errMsg =
+            typeof rawErr === "string"
+              ? rawErr
+              : typeof rawErr?.message === "string"
+                ? rawErr.message
+                : "Subagent stream error";
+          reportError(errMsg);
+        }
+      } catch { }
+    },
+    onDone: opts.onDone,
+    onError: opts.onError,
+  });
 }

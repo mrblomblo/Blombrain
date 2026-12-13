@@ -172,6 +172,15 @@ export async function artifactsRoutes(app: FastifyInstance) {
     return resolvedDiskPath;
   }
 
+  const VALID_HOST_HEADER_REGEX =
+    /^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?::\d{1,5})?$|^\[[0-9a-fA-F:]+\](?::\d{1,5})?$/;
+
+  const NETWORK_ON_CSP =
+    "default-src * 'unsafe-inline' 'unsafe-eval' data: blob:; script-src * 'unsafe-inline' 'unsafe-eval' data: blob:; style-src * 'unsafe-inline' data: blob:; img-src * data: blob:; font-src * data: blob:; media-src * data: blob:; connect-src * data: blob:; base-uri *; form-action 'none';";
+
+  const NETWORK_OFF_FAIL_CLOSED_CSP =
+    "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src 'none'; base-uri 'none'; form-action 'none';";
+
   function buildRenderedPreviewDocument(opts: {
     rawCode: string;
     relPath: string;
@@ -204,8 +213,8 @@ export async function artifactsRoutes(app: FastifyInstance) {
         );
 
     const CSP_META = networkAccess
-      ? `<meta http-equiv="Content-Security-Policy" content="default-src * 'unsafe-inline' 'unsafe-eval' data: blob:; script-src * 'unsafe-inline' 'unsafe-eval' data: blob:; style-src * 'unsafe-inline' data: blob:; img-src * data: blob:; font-src * data: blob:; media-src * data: blob:; connect-src * data: blob:; base-uri *; form-action 'none';">`
-      : `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' http: https:; style-src 'unsafe-inline' http: https:; img-src data: blob: http: https:; font-src data: blob: http: https:; media-src data: blob: http: https:; connect-src http: https:; base-uri http: https:; form-action 'none';">`;
+      ? `<meta http-equiv="Content-Security-Policy" content="${NETWORK_ON_CSP}">`
+      : `<meta http-equiv="Content-Security-Policy" content="${NETWORK_OFF_FAIL_CLOSED_CSP}">`;
 
     // Tighten CSP to ONLY this preview token's origin/path when networkAccess is off.
     // Note: in <meta> CSP, relative path prefixes require a scheme+host or `'self'` --
@@ -304,12 +313,21 @@ document.addEventListener('submit', function(e) {
     }
 
     if (isRenderRequest) {
+      const rawHostHeader = req.headers.host;
+      let validHost = "";
+      if (typeof rawHostHeader === "string" && rawHostHeader.length > 0) {
+        const trimmedHost = rawHostHeader.trim();
+        if (!VALID_HOST_HEADER_REGEX.test(trimmedHost)) {
+          return reply.status(400).send({ error: "Invalid Host header" });
+        }
+        validHost = trimmedHost;
+      }
+
       const rawCode = fs.readFileSync(resolvedDiskPath, "utf-8");
       const networkAccess = req.query.network === "1" || req.query.network === "true";
-      const hostHeader = req.headers.host || "";
-      const proto = req.protocol || "http";
-      const previewOriginPrefix = hostHeader
-        ? `${proto}://${hostHeader}/api/preview/${encodeURIComponent(req.params.token)}/`
+      const proto = req.protocol === "https" ? "https" : "http";
+      const previewOriginPrefix = validHost
+        ? `${proto}://${validHost}/api/preview/${encodeURIComponent(req.params.token)}/`
         : "";
 
       let htmlDoc = buildRenderedPreviewDocument({
@@ -321,15 +339,20 @@ document.addEventListener('submit', function(e) {
         fgColor: req.query.fg,
       });
 
+      let httpPolicy = networkAccess ? NETWORK_ON_CSP : NETWORK_OFF_FAIL_CLOSED_CSP;
+
       // When networkAccess is OFF and host is known, lock CSP strictly to this preview token's prefix
       if (!networkAccess && previewOriginPrefix) {
-        const strictCsp = `default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' ${previewOriginPrefix}; style-src 'unsafe-inline' ${previewOriginPrefix}; img-src data: blob: ${previewOriginPrefix}; font-src data: blob: ${previewOriginPrefix}; media-src data: blob: ${previewOriginPrefix}; connect-src ${previewOriginPrefix}; base-uri ${proto}://${hostHeader}; form-action 'none';`;
+        const strictCsp = `default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' ${previewOriginPrefix}; style-src 'unsafe-inline' ${previewOriginPrefix}; img-src data: blob: ${previewOriginPrefix}; font-src data: blob: ${previewOriginPrefix}; media-src data: blob: ${previewOriginPrefix}; connect-src ${previewOriginPrefix}; base-uri ${proto}://${validHost}; form-action 'none';`;
         htmlDoc = htmlDoc.replace(
           /<meta http-equiv="Content-Security-Policy" content="[^"]*">/,
           `<meta http-equiv="Content-Security-Policy" content="${strictCsp}">`
         );
-        reply.header("Content-Security-Policy", strictCsp);
+        httpPolicy = strictCsp;
       }
+
+      reply.header("Content-Security-Policy", `sandbox allow-scripts allow-forms; ${httpPolicy}`);
+      reply.header("X-Content-Type-Options", "nosniff");
 
       return reply
         .header("Content-Type", "text/html; charset=utf-8")
@@ -341,12 +364,27 @@ document.addEventListener('submit', function(e) {
     const contentType = PREVIEW_MIME_MAP[ext] || "application/octet-stream";
     const buf = fs.readFileSync(resolvedDiskPath);
 
-    return reply
+    reply
       .header("Content-Type", contentType)
       .header("Cache-Control", "no-store")
+      .header("X-Content-Type-Options", "nosniff")
       .header("Access-Control-Allow-Origin", "*")
-      .header("Cross-Origin-Resource-Policy", "cross-origin")
-      .send(buf);
+      .header("Cross-Origin-Resource-Policy", "cross-origin");
+
+    const baseMime = contentType.split(";")[0].trim().toLowerCase();
+    if (
+      baseMime === "text/html" ||
+      baseMime === "application/xhtml+xml" ||
+      baseMime === "image/svg+xml" ||
+      baseMime === "application/xml" ||
+      baseMime === "text/xml" ||
+      baseMime === "application/octet-stream" ||
+      baseMime.endsWith("+xml")
+    ) {
+      reply.header("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'");
+    }
+
+    return reply.send(buf);
   });
 
   // GET /api/artifacts?conversationId=...
@@ -455,11 +493,7 @@ document.addEventListener('submit', function(e) {
       const isUploadedArtifact = resolvedDiskPath.startsWith(uploadsRoot);
 
       try {
-        let previousContent: string | null = null;
-        if (fs.existsSync(resolvedDiskPath)) {
-          previousContent = fs.readFileSync(resolvedDiskPath, "utf-8");
-        }
-
+        let nextDiskPath = row.disk_path;
         if (!isUploadedArtifact) {
           const eff = resolveEffectiveWorkspace(row.conversation_id);
           if (!eff.path) {
@@ -472,8 +506,15 @@ document.addEventListener('submit', function(e) {
           }
           // Re-validate path stays inside the active workspace root
           const target = resolveWorkspacePath(eff.path, row.filename, { allowMissingLeaf: true });
+          let previousContent: string | null = null;
+          if (fs.existsSync(target.absPath)) {
+            previousContent = fs.readFileSync(target.absPath, "utf-8");
+          } else if (fs.existsSync(resolvedDiskPath)) {
+            previousContent = fs.readFileSync(resolvedDiskPath, "utf-8");
+          }
           fs.mkdirSync(path.dirname(target.absPath), { recursive: true });
           fs.writeFileSync(target.absPath, content, "utf-8");
+          nextDiskPath = target.absPath;
 
           recordWorkspaceCheckpoint({
             conversationId: row.conversation_id,
@@ -491,7 +532,8 @@ document.addEventListener('submit', function(e) {
 
         const sizeBytes = Buffer.byteLength(content, "utf-8");
         const now = Date.now();
-        db.prepare("UPDATE artifacts SET size_bytes = ?, updated_at = ? WHERE id = ?").run(
+        db.prepare("UPDATE artifacts SET disk_path = ?, size_bytes = ?, updated_at = ? WHERE id = ?").run(
+          nextDiskPath,
           sizeBytes,
           now,
           id

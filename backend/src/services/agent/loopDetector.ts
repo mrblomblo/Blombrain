@@ -779,8 +779,9 @@ export function applyLoopRecoveryToBuildParams(opts: {
 }
 
 /**
- * Manual "break the loop" handle shared between an HTTP route and a running generation loop.
- * `request()` aborts the in-flight generation pass (via `signal`) and flags the loop to wrap up.
+ * Manual loop-recovery handle shared between an HTTP route and a running generation loop.
+ * `request()` aborts the in-flight generation pass (via `signal`) so the loop discards that
+ * pass and retries with tools enabled and a recovery nudge.
  * The loop calls `consume()` once it has handled the request, which re-arms a fresh signal.
  */
 export class RunInterruptHandle {

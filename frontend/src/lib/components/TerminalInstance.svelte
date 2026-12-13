@@ -29,16 +29,43 @@
     const style = getComputedStyle(document.documentElement);
     const getVar = (name: string, fallback: string) =>
       style.getPropertyValue(name).trim() || fallback;
-    const bg = getVar("--bg-inset", "#161210");
-    const fg = getVar("--fg", "#ede0d0");
-    const accent = getVar("--accent", "#d4843e");
-    const selection = getVar("--bg-hover", "#342c27");
+    const isDark = themeStore.isDark;
+    const bgBase = getVar("--bg", isDark ? "#1a1815" : "#dce0e8");
+    const bgInset = getVar("--bg-inset", bgBase);
+    const fg = getVar("--fg", isDark ? "#ece6d8" : "#4c4f69");
+    const fgMuted = getVar("--fg-muted", fg);
+    const fgSubtle = getVar("--fg-subtle", fgMuted);
+    const accent = getVar("--accent", isDark ? "#d4741a" : "#993600");
+    const danger = getVar("--danger", isDark ? "#e06d58" : "#ae0a2d");
+    const success = getVar("--success", isDark ? "#879a39" : "#216414");
+    const warning = getVar("--warning", isDark ? "#d4741a" : "#993600");
+    const info = getVar("--info", isDark ? "#5da0a4" : "#134bbd");
+    const important = getVar("--important", isDark ? "#b67eb2" : "#6c24c9");
+    const selection = getVar("--bg-hover", isDark ? "#342c27" : "#acb0be");
+
     return {
-      background: bg,
+      background: bgInset,
       foreground: fg,
       cursor: accent,
-      cursorAccent: bg,
+      cursorAccent: bgInset,
       selectionBackground: selection,
+      selectionForeground: isDark ? undefined : fg,
+      black: isDark ? bgBase : fg,
+      red: danger,
+      green: success,
+      yellow: warning,
+      blue: info,
+      magenta: important,
+      cyan: info,
+      white: fgMuted,
+      brightBlack: fgSubtle,
+      brightRed: danger,
+      brightGreen: success,
+      brightYellow: warning,
+      brightBlue: info,
+      brightMagenta: important,
+      brightCyan: info,
+      brightWhite: fg,
     };
   }
 

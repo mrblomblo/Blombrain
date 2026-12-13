@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import {
     X,
     GripVertical,
@@ -29,14 +30,17 @@
   let items = $state<ModelInfo[]>([]);
   let isSaving = $state(false);
   let errorMsg = $state<string | null>(null);
+  let wasOpen = false;
 
-  // Sync internal state when opened or models change
+  // Sync internal state only when modal transitions from closed -> open
   $effect(() => {
-    if (open) {
-      items = [...models].sort(
-        (a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0),
+    if (open && !wasOpen) {
+      items = untrack(() =>
+        [...models].sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0)),
       );
+      errorMsg = null;
     }
+    wasOpen = open;
   });
 
   // Drag and drop state
@@ -126,17 +130,48 @@
 
   let modalEl: HTMLDivElement | undefined = $state();
 
+  function getFocusableElements(container: HTMLElement): HTMLElement[] {
+    const selector = [
+      "a[href]",
+      "button:not([disabled])",
+      'input:not([disabled]):not([type="hidden"])',
+      "select:not([disabled])",
+      "textarea:not([disabled])",
+      '[tabindex]:not([tabindex="-1"])',
+      '[contenteditable="true"]',
+    ].join(",");
+    return Array.from(container.querySelectorAll<HTMLElement>(selector)).filter(
+      (el) => {
+        if (
+          el.closest("[inert]") ||
+          el.closest("[hidden]") ||
+          el.closest('[aria-hidden="true"]')
+        ) {
+          return false;
+        }
+        const style = getComputedStyle(el);
+        if (style.display === "none" || style.visibility === "hidden") {
+          return false;
+        }
+        return el.getClientRects().length > 0;
+      },
+    );
+  }
+
   $effect(() => {
     if (open) {
       const unregisterModal = desktopWindow.registerActiveModal();
       const prevActive = document.activeElement as HTMLElement | null;
-      setTimeout(() => {
+      const focusTimer = setTimeout(() => {
         modalEl?.focus();
       }, 0);
 
       return () => {
+        clearTimeout(focusTimer);
         unregisterModal();
-        prevActive?.focus();
+        if (prevActive?.isConnected && typeof prevActive.focus === "function") {
+          prevActive.focus();
+        }
       };
     }
   });
@@ -146,6 +181,33 @@
       e.stopPropagation();
       e.stopImmediatePropagation();
       onClose();
+      return;
+    }
+    if (e.key === "Tab" && modalEl) {
+      e.stopPropagation();
+      const focusables = getFocusableElements(modalEl);
+      if (focusables.length === 0) {
+        e.preventDefault();
+        modalEl.focus();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement as HTMLElement | null;
+      if (e.shiftKey) {
+        if (
+          !active ||
+          active === modalEl ||
+          !modalEl.contains(active) ||
+          active === first
+        ) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (!active || !modalEl.contains(active) || active === last) {
+        e.preventDefault();
+        first.focus();
+      }
     }
   }
 </script>
@@ -162,13 +224,16 @@
     class="fixed inset-0 z-60 flex items-center justify-center bg-overlay backdrop-blur-xs focus:outline-hidden {desktopWindow.isTauri
       ? 'pt-14 pb-4 px-4'
       : 'p-4'}"
+    onclick={(e) => {
+      if (e.target === e.currentTarget) onClose();
+    }}
     onkeydown={handleKeydown}
   >
     <div
       role="presentation"
       transition:fly={{ y: 15, duration: 200 }}
       class="relative flex w-full max-w-lg max-h-full flex-col rounded-xl border border-line bg-bg shadow-2xl overflow-hidden"
-      style="max-height: min(85vh, 100%); height: min(85vh, 600px);"
+      style="max-height: min(85dvh, 100%); height: min(85dvh, 600px);"
       onclick={(e) => e.stopPropagation()}
     >
       <!-- Header -->
@@ -187,7 +252,7 @@
           type="button"
           onclick={onClose}
           aria-label="Close"
-          class="flex h-7 w-7 items-center justify-center rounded-md text-fg-muted transition-colors hover:bg-bg-elevated hover:text-fg"
+          class="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-fg-muted transition-colors hover:bg-bg-elevated hover:text-fg"
         >
           <X size={16} />
         </button>

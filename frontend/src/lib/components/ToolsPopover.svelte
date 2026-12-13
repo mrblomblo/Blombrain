@@ -77,6 +77,7 @@
 
   function handleKeydown(e: KeyboardEvent) {
     if (isOpen && e.key === "Escape") {
+      e.stopPropagation();
       isOpen = false;
     }
   }
@@ -87,8 +88,6 @@
 <div bind:this={wrapperEl} class="@[460px]:relative">
   <!-- Trigger Button (same style as the paperclip) -->
   <div class="relative {triggerClass}">
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <!-- svelte-ignore a11y_click_events_have_key_events -->
     <button
       type="button"
       onclick={toggleOpen}
@@ -96,7 +95,7 @@
       aria-haspopup="dialog"
       aria-expanded={isOpen}
       title="Manage tools & skills for this conversation"
-      class="inline-flex items-center justify-center rounded-md border text-fg h-8 w-8 text-xs shrink-0 p-0 transition-colors duration-200 cursor-pointer disabled:opacity-40 select-none focus-visible:border-none"
+      class="inline-flex items-center justify-center rounded-md border text-fg h-8 w-8 text-xs shrink-0 p-0 transition-colors duration-200 cursor-pointer disabled:opacity-40 select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent"
       class:border-line={!isOpen}
       class:bg-transparent={!isOpen}
       class:hover:bg-bg-hover={!isOpen}
@@ -166,12 +165,18 @@
         <div class="flex items-center gap-2">
           <Bot size={13} class="text-accent shrink-0" />
           <span class="text-xs font-medium text-fg">Subagents</span>
+          <span
+            class="rounded bg-bg-inset px-1.5 py-0.5 text-[10px] font-medium text-fg-subtle border border-line/60"
+            title="Applies globally across all conversations"
+          >
+            Global
+          </span>
         </div>
         <ToggleSwitch
           id="popover-subagents-enable-toggle"
           checked={settingsStore.subagentsEnabled}
           onchange={(checked) => void settingsStore.update({ subagentsEnabled: checked })}
-          label="Allow the model to spawn subagents"
+          label="Allow the model to spawn subagents (global setting)"
         />
       </div>
 
@@ -188,34 +193,37 @@
           {#each enabledMcps as server (server.id)}
             {@const excluded = chatStore.conversationExcludedMcps.includes(server.id)}
             {@const forced = chatStore.conversationForcedTools.includes(`mcp:${server.id}`)}
-            <!-- svelte-ignore a11y_no_static_element_interactions -->
-            <!-- svelte-ignore a11y_click_events_have_key_events -->
             <div
-              onclick={() => chatStore.toggleExcludedMcp(server.id)}
-              class="flex items-center gap-2.5 rounded-lg px-2 py-2 cursor-pointer transition-colors duration-100 select-none"
+              class="flex items-center gap-1.5 rounded-lg px-2 py-1.5 transition-colors duration-100 select-none"
               class:hover:bg-bg-hover={!excluded}
               class:hover:bg-bg={excluded}
               class:opacity-40={excluded}
             >
-              <div class="shrink-0 text-fg-subtle">
-                {#if excluded}
-                  <Square size={14} />
-                {:else}
-                  <CheckSquare size={14} class="text-accent" />
-                {/if}
-              </div>
-              <Server size={13} class="shrink-0 text-fg-muted" />
-              <div class="min-w-0 flex-1">
-                <p class="text-xs font-medium text-fg truncate">{server.name}</p>
-                <p class="text-[10px] text-fg-subtle font-mono truncate">{server.commandOrUrl}</p>
-              </div>
+              <button
+                type="button"
+                role="checkbox"
+                aria-checked={!excluded}
+                aria-label="Enable {server.name} MCP server"
+                onclick={() => chatStore.toggleExcludedMcp(server.id)}
+                class="flex min-w-0 flex-1 items-center gap-2.5 py-0.5 text-left cursor-pointer"
+              >
+                <span class="shrink-0 text-fg-subtle" aria-hidden="true">
+                  {#if excluded}
+                    <Square size={14} />
+                  {:else}
+                    <CheckSquare size={14} class="text-accent" />
+                  {/if}
+                </span>
+                <Server size={13} class="shrink-0 text-fg-muted" aria-hidden="true" />
+                <span class="min-w-0 flex-1 block">
+                  <span class="block text-xs font-medium text-fg truncate">{server.name}</span>
+                  <span class="block text-[10px] text-fg-subtle font-mono truncate">{server.commandOrUrl}</span>
+                </span>
+              </button>
               {#if !excluded}
                 <button
                   type="button"
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    chatStore.toggleForcedTool(`mcp:${server.id}`);
-                  }}
+                  onclick={() => chatStore.toggleForcedTool(`mcp:${server.id}`)}
                   aria-label={forced
                     ? `Unpin ${server.name}`
                     : `Pin ${server.name} to always include in tool routing`}
@@ -223,19 +231,19 @@
                   title={forced
                     ? "Pinned (always included, bypasses router filter)"
                     : "Pin to always include"}
-                  class="flex h-5 w-5 items-center justify-center rounded transition-colors cursor-pointer {forced
+                  class="flex h-6 w-6 shrink-0 items-center justify-center rounded transition-colors cursor-pointer {forced
                     ? 'text-accent bg-accent/15'
                     : 'text-fg-subtle hover:text-fg hover:bg-bg'}"
                 >
                   <Pin size={11} />
                 </button>
               {:else}
-                <span class="h-5 w-5 shrink-0" aria-hidden="true"></span>
+                <span class="h-6 w-6 shrink-0" aria-hidden="true"></span>
               {/if}
               {#if server.status === "connected"}
-                <span class="h-1.5 w-1.5 rounded-full bg-success shrink-0"></span>
+                <span class="h-1.5 w-1.5 rounded-full bg-success shrink-0" aria-hidden="true"></span>
               {:else if server.status === "error"}
-                <span class="h-1.5 w-1.5 rounded-full bg-danger shrink-0"></span>
+                <span class="h-1.5 w-1.5 rounded-full bg-danger shrink-0" aria-hidden="true"></span>
               {/if}
             </div>
           {/each}
@@ -251,34 +259,37 @@
           {#each enabledSkills as skill (skill.id)}
             {@const excluded = chatStore.conversationExcludedSkills.includes(skill.id)}
             {@const forced = chatStore.conversationForcedTools.includes(`skill:${skill.id}`)}
-            <!-- svelte-ignore a11y_no_static_element_interactions -->
-            <!-- svelte-ignore a11y_click_events_have_key_events -->
             <div
-              onclick={() => chatStore.toggleExcludedSkill(skill.id)}
-              class="flex items-center gap-2.5 rounded-lg px-2 py-2 cursor-pointer transition-colors duration-100 select-none"
+              class="flex items-center gap-1.5 rounded-lg px-2 py-1.5 transition-colors duration-100 select-none"
               class:hover:bg-bg-hover={!excluded}
               class:hover:bg-bg={excluded}
               class:opacity-40={excluded}
             >
-              <div class="shrink-0 text-fg-subtle">
-                {#if excluded}
-                  <Square size={14} />
-                {:else}
-                  <CheckSquare size={14} class="text-accent" />
-                {/if}
-              </div>
-              <BookOpen size={13} class="shrink-0 text-fg-muted" />
-              <div class="min-w-0 flex-1">
-                <p class="text-xs font-medium text-fg truncate">{skill.name}</p>
-                <p class="text-[10px] text-fg-subtle truncate">{skill.description}</p>
-              </div>
+              <button
+                type="button"
+                role="checkbox"
+                aria-checked={!excluded}
+                aria-label="Enable {skill.name} skill"
+                onclick={() => chatStore.toggleExcludedSkill(skill.id)}
+                class="flex min-w-0 flex-1 items-center gap-2.5 py-0.5 text-left cursor-pointer"
+              >
+                <span class="shrink-0 text-fg-subtle" aria-hidden="true">
+                  {#if excluded}
+                    <Square size={14} />
+                  {:else}
+                    <CheckSquare size={14} class="text-accent" />
+                  {/if}
+                </span>
+                <BookOpen size={13} class="shrink-0 text-fg-muted" aria-hidden="true" />
+                <span class="min-w-0 flex-1 block">
+                  <span class="block text-xs font-medium text-fg truncate">{skill.name}</span>
+                  <span class="block text-[10px] text-fg-subtle truncate">{skill.description}</span>
+                </span>
+              </button>
               {#if !excluded}
                 <button
                   type="button"
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    chatStore.toggleForcedTool(`skill:${skill.id}`);
-                  }}
+                  onclick={() => chatStore.toggleForcedTool(`skill:${skill.id}`)}
                   aria-label={forced
                     ? `Unpin ${skill.name}`
                     : `Pin ${skill.name} to always include in tool routing`}
@@ -286,14 +297,14 @@
                   title={forced
                     ? "Pinned (always included, bypasses router filter)"
                     : "Pin to always include"}
-                  class="flex h-5 w-5 items-center justify-center rounded transition-colors cursor-pointer {forced
+                  class="flex h-6 w-6 shrink-0 items-center justify-center rounded transition-colors cursor-pointer {forced
                     ? 'text-accent bg-accent/15'
                     : 'text-fg-subtle hover:text-fg hover:bg-bg'}"
                 >
                   <Pin size={11} />
                 </button>
               {:else}
-                <span class="h-5 w-5 shrink-0" aria-hidden="true"></span>
+                <span class="h-6 w-6 shrink-0" aria-hidden="true"></span>
               {/if}
             </div>
           {/each}

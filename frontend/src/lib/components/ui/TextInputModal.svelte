@@ -40,6 +40,7 @@
 
   function handleKeydown(e: KeyboardEvent) {
     if (e.key === "Enter" && !e.isComposing) {
+      e.preventDefault();
       handleSubmit();
     }
   }

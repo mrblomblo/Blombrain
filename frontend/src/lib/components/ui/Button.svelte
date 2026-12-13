@@ -24,13 +24,14 @@
     variant = "default",
     outline = false,
     size = "md",
+    type = "button",
     class: className = "",
     children,
     ...rest
   }: Props = $props();
 
   const base =
-    "inline-flex items-center justify-center gap-1.5 rounded-md font-medium transition-colors duration-200 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed select-none focus-visible:border-none";
+    "inline-flex items-center justify-center gap-1.5 rounded-md font-medium transition-colors duration-200 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
 
   const sizes: Record<ButtonSize, string> = {
     sm: "h-7 px-2.5 text-xs",
@@ -74,7 +75,7 @@
   let computedVariant = $derived(getVariantClasses(variant, outline));
 </script>
 
-<button class="{base} {sizes[size]} {computedVariant} {className}" {...rest}>
+<button {type} class="{base} {sizes[size]} {computedVariant} {className}" {...rest}>
   {#if children}
     {@render children()}
   {/if}

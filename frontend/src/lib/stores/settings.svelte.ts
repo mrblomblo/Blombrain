@@ -155,142 +155,80 @@ class SettingsStore {
       loopDetectionEnabled: boolean;
       loopDetectionSensitivity: "relaxed" | "balanced" | "strict";
       password?: string;
+      currentPassword?: string;
     }>,
   ) {
-    const prev = {
-      userName: this.userName,
-      userAvatar: this.userAvatar,
-      theme: this.theme,
-      autoNameMode: this.autoNameMode,
-      autoNameModel: this.autoNameModel,
-      toolRoutingMode: this.toolRoutingMode,
-      toolRoutingModel: this.toolRoutingModel,
-      ctxOverflowBehavior: this.ctxOverflowBehavior,
-      reasoningInjectionMode: this.reasoningInjectionMode,
-      networkToolsEnabled: this.networkToolsEnabled,
-      artifactNetworkEnabled: this.artifactNetworkEnabled,
-      disabledBuiltInTools: [...this.disabledBuiltInTools],
-      memoryEnabled: this.memoryEnabled,
-      crossChatRecallEnabled: this.crossChatRecallEnabled,
-      crossChatIncludeArchived: this.crossChatIncludeArchived,
-      embeddingModel: this.embeddingModel,
-      sttProvider: this.sttProvider,
-      sttEndpoint: this.sttEndpoint,
-      sttModel: this.sttModel,
-      sttDevice: this.sttDevice,
-      ttsProvider: this.ttsProvider,
-      ttsEndpoint: this.ttsEndpoint,
-      ttsModel: this.ttsModel,
-      ttsVoice: this.ttsVoice,
-      ttsDevice: this.ttsDevice,
-      speechIdleTimeoutSec: this.speechIdleTimeoutSec,
-      webEnabled: this.webEnabled,
-      webHost: this.webHost,
-      webPort: this.webPort,
-      sandboxProvider: this.sandboxProvider,
-      sandboxDockerImage: this.sandboxDockerImage,
-      sandboxAllowUnsandboxed: this.sandboxAllowUnsandboxed,
-      subagentsEnabled: this.subagentsEnabled,
-      subagentMaxConcurrent: this.subagentMaxConcurrent,
-      subagentMaxToolRounds: this.subagentMaxToolRounds,
-      subagentTimeoutSec: this.subagentTimeoutSec,
-      subagentAllowedModels: [...this.subagentAllowedModels],
-      subagentDefaultModel: this.subagentDefaultModel,
-      subagentAllowMcp: this.subagentAllowMcp,
-      loopDetectionEnabled: this.loopDetectionEnabled,
-      loopDetectionSensitivity: this.loopDetectionSensitivity,
+    const rollbacks: Array<() => void> = [];
+    const applyKey = <
+      K extends Exclude<keyof typeof patch, "password" | "currentPassword">
+    >(
+      key: K,
+      onApply?: (val: NonNullable<(typeof patch)[K]>) => void,
+    ) => {
+      const next = patch[key];
+      if (next === undefined) return;
+      const store = this as Record<string, unknown>;
+      const prevRaw = store[key];
+      const prevVal = Array.isArray(prevRaw) ? [...prevRaw] : prevRaw;
+      const appliedVal = Array.isArray(next) ? [...next] : next;
+      store[key] = appliedVal;
+      onApply?.(appliedVal as NonNullable<(typeof patch)[K]>);
+      rollbacks.push(() => {
+        if (store[key] === appliedVal) {
+          store[key] = prevVal;
+          onApply?.(prevVal as NonNullable<(typeof patch)[K]>);
+        }
+      });
     };
 
-    if (patch.userName !== undefined) this.userName = patch.userName;
-    if (patch.userAvatar !== undefined) this.userAvatar = patch.userAvatar;
-    if (patch.theme !== undefined) {
-      this.theme = patch.theme;
-      themeStore.set(patch.theme);
-    }
-    if (patch.autoNameMode !== undefined) this.autoNameMode = patch.autoNameMode;
-    if (patch.autoNameModel !== undefined) this.autoNameModel = patch.autoNameModel;
-    if (patch.toolRoutingMode !== undefined) this.toolRoutingMode = patch.toolRoutingMode;
-    if (patch.toolRoutingModel !== undefined) this.toolRoutingModel = patch.toolRoutingModel;
-    if (patch.ctxOverflowBehavior !== undefined) this.ctxOverflowBehavior = patch.ctxOverflowBehavior;
-    if (patch.reasoningInjectionMode !== undefined) this.reasoningInjectionMode = patch.reasoningInjectionMode;
-    if (patch.networkToolsEnabled !== undefined) this.networkToolsEnabled = patch.networkToolsEnabled;
-    if (patch.artifactNetworkEnabled !== undefined) this.artifactNetworkEnabled = patch.artifactNetworkEnabled;
-    if (patch.disabledBuiltInTools !== undefined) this.disabledBuiltInTools = patch.disabledBuiltInTools;
-    if (patch.memoryEnabled !== undefined) this.memoryEnabled = patch.memoryEnabled;
-    if (patch.crossChatRecallEnabled !== undefined) this.crossChatRecallEnabled = patch.crossChatRecallEnabled;
-    if (patch.crossChatIncludeArchived !== undefined) this.crossChatIncludeArchived = patch.crossChatIncludeArchived;
-    if (patch.embeddingModel !== undefined) this.embeddingModel = patch.embeddingModel;
-    if (patch.sttProvider !== undefined) this.sttProvider = patch.sttProvider;
-    if (patch.sttEndpoint !== undefined) this.sttEndpoint = patch.sttEndpoint;
-    if (patch.sttModel !== undefined) this.sttModel = patch.sttModel;
-    if (patch.sttDevice !== undefined) this.sttDevice = patch.sttDevice;
-    if (patch.ttsProvider !== undefined) this.ttsProvider = patch.ttsProvider;
-    if (patch.ttsEndpoint !== undefined) this.ttsEndpoint = patch.ttsEndpoint;
-    if (patch.ttsModel !== undefined) this.ttsModel = patch.ttsModel;
-    if (patch.ttsVoice !== undefined) this.ttsVoice = patch.ttsVoice;
-    if (patch.ttsDevice !== undefined) this.ttsDevice = patch.ttsDevice;
-    if (patch.speechIdleTimeoutSec !== undefined) this.speechIdleTimeoutSec = patch.speechIdleTimeoutSec;
-    if (patch.webEnabled !== undefined) this.webEnabled = patch.webEnabled;
-    if (patch.webHost !== undefined) this.webHost = patch.webHost;
-    if (patch.webPort !== undefined) this.webPort = patch.webPort;
-    if (patch.sandboxProvider !== undefined) this.sandboxProvider = patch.sandboxProvider;
-    if (patch.sandboxDockerImage !== undefined) this.sandboxDockerImage = patch.sandboxDockerImage;
-    if (patch.sandboxAllowUnsandboxed !== undefined) this.sandboxAllowUnsandboxed = patch.sandboxAllowUnsandboxed;
-    if (patch.subagentsEnabled !== undefined) this.subagentsEnabled = patch.subagentsEnabled;
-    if (patch.subagentMaxConcurrent !== undefined) this.subagentMaxConcurrent = patch.subagentMaxConcurrent;
-    if (patch.subagentMaxToolRounds !== undefined) this.subagentMaxToolRounds = patch.subagentMaxToolRounds;
-    if (patch.subagentTimeoutSec !== undefined) this.subagentTimeoutSec = patch.subagentTimeoutSec;
-    if (patch.subagentAllowedModels !== undefined) this.subagentAllowedModels = [...patch.subagentAllowedModels];
-    if (patch.subagentDefaultModel !== undefined) this.subagentDefaultModel = patch.subagentDefaultModel;
-    if (patch.subagentAllowMcp !== undefined) this.subagentAllowMcp = patch.subagentAllowMcp;
-    if (patch.loopDetectionEnabled !== undefined) this.loopDetectionEnabled = patch.loopDetectionEnabled;
-    if (patch.loopDetectionSensitivity !== undefined) this.loopDetectionSensitivity = patch.loopDetectionSensitivity;
+    applyKey("userName");
+    applyKey("userAvatar");
+    applyKey("theme", (t) => themeStore.set(t));
+    applyKey("autoNameMode");
+    applyKey("autoNameModel");
+    applyKey("toolRoutingMode");
+    applyKey("toolRoutingModel");
+    applyKey("ctxOverflowBehavior");
+    applyKey("reasoningInjectionMode");
+    applyKey("networkToolsEnabled");
+    applyKey("artifactNetworkEnabled");
+    applyKey("disabledBuiltInTools");
+    applyKey("memoryEnabled");
+    applyKey("crossChatRecallEnabled");
+    applyKey("crossChatIncludeArchived");
+    applyKey("embeddingModel");
+    applyKey("sttProvider");
+    applyKey("sttEndpoint");
+    applyKey("sttModel");
+    applyKey("sttDevice");
+    applyKey("ttsProvider");
+    applyKey("ttsEndpoint");
+    applyKey("ttsModel");
+    applyKey("ttsVoice");
+    applyKey("ttsDevice");
+    applyKey("speechIdleTimeoutSec");
+    applyKey("webEnabled");
+    applyKey("webHost");
+    applyKey("webPort");
+    applyKey("sandboxProvider");
+    applyKey("sandboxDockerImage");
+    applyKey("sandboxAllowUnsandboxed");
+    applyKey("subagentsEnabled");
+    applyKey("subagentMaxConcurrent");
+    applyKey("subagentMaxToolRounds");
+    applyKey("subagentTimeoutSec");
+    applyKey("subagentAllowedModels");
+    applyKey("subagentDefaultModel");
+    applyKey("subagentAllowMcp");
+    applyKey("loopDetectionEnabled");
+    applyKey("loopDetectionSensitivity");
 
     try {
       await updateGlobalSettings(patch);
     } catch (err) {
-      this.userName = prev.userName;
-      this.userAvatar = prev.userAvatar;
-      this.theme = prev.theme;
-      themeStore.set(prev.theme);
-      this.autoNameMode = prev.autoNameMode;
-      this.autoNameModel = prev.autoNameModel;
-      this.toolRoutingMode = prev.toolRoutingMode;
-      this.toolRoutingModel = prev.toolRoutingModel;
-      this.ctxOverflowBehavior = prev.ctxOverflowBehavior;
-      this.reasoningInjectionMode = prev.reasoningInjectionMode;
-      this.networkToolsEnabled = prev.networkToolsEnabled;
-      this.artifactNetworkEnabled = prev.artifactNetworkEnabled;
-      this.disabledBuiltInTools = prev.disabledBuiltInTools;
-      this.memoryEnabled = prev.memoryEnabled;
-      this.crossChatRecallEnabled = prev.crossChatRecallEnabled;
-      this.crossChatIncludeArchived = prev.crossChatIncludeArchived;
-      this.embeddingModel = prev.embeddingModel;
-      this.sttProvider = prev.sttProvider;
-      this.sttEndpoint = prev.sttEndpoint;
-      this.sttModel = prev.sttModel;
-      this.sttDevice = prev.sttDevice;
-      this.ttsProvider = prev.ttsProvider;
-      this.ttsEndpoint = prev.ttsEndpoint;
-      this.ttsModel = prev.ttsModel;
-      this.ttsVoice = prev.ttsVoice;
-      this.ttsDevice = prev.ttsDevice;
-      this.speechIdleTimeoutSec = prev.speechIdleTimeoutSec;
-      this.webEnabled = prev.webEnabled;
-      this.webHost = prev.webHost;
-      this.webPort = prev.webPort;
-      this.sandboxProvider = prev.sandboxProvider;
-      this.sandboxDockerImage = prev.sandboxDockerImage;
-      this.sandboxAllowUnsandboxed = prev.sandboxAllowUnsandboxed;
-      this.subagentsEnabled = prev.subagentsEnabled;
-      this.subagentMaxConcurrent = prev.subagentMaxConcurrent;
-      this.subagentMaxToolRounds = prev.subagentMaxToolRounds;
-      this.subagentTimeoutSec = prev.subagentTimeoutSec;
-      this.subagentAllowedModels = prev.subagentAllowedModels;
-      this.subagentDefaultModel = prev.subagentDefaultModel;
-      this.subagentAllowMcp = prev.subagentAllowMcp;
-      this.loopDetectionEnabled = prev.loopDetectionEnabled;
-      this.loopDetectionSensitivity = prev.loopDetectionSensitivity;
+      for (const rollback of rollbacks) {
+        rollback();
+      }
       console.error("Failed to persist settings to server:", err);
       throw err;
     }

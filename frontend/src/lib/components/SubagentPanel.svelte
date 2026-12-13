@@ -68,8 +68,10 @@
   });
   let fileOpenError = $state<string | null>(null);
   let showRunStats = $state(false);
+  let runStatsOpenedByHover = $state(false);
   let runStatsCopied = $state(false);
   let runStatsCopyTimer: ReturnType<typeof setTimeout> | null = null;
+  let runStatsContainerEl = $state<HTMLDivElement | null>(null);
 
   let hasSwitcher = $derived(
     subagentStore.hasRuns &&
@@ -110,8 +112,34 @@
       showInstructions = false;
       fileOpenError = null;
       showRunStats = false;
+      runStatsOpenedByHover = false;
       runStatsCopied = false;
     }
+  });
+
+  $effect(() => {
+    if (!showRunStats) return;
+    const onOutsidePointerDown = (e: PointerEvent) => {
+      if (runStatsContainerEl && !runStatsContainerEl.contains(e.target as Node)) {
+        showRunStats = false;
+        runStatsOpenedByHover = false;
+      }
+    };
+    const onKeydown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (document.querySelector('[role="dialog"]')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        showRunStats = false;
+        runStatsOpenedByHover = false;
+      }
+    };
+    document.addEventListener("pointerdown", onOutsidePointerDown, true);
+    document.addEventListener("keydown", onKeydown, true);
+    return () => {
+      document.removeEventListener("pointerdown", onOutsidePointerDown, true);
+      document.removeEventListener("keydown", onKeydown, true);
+    };
   });
 
   $effect(() => {
@@ -270,7 +298,12 @@
 
   async function handleCopyRunStats(e: MouseEvent) {
     e.stopPropagation();
+    if (showRunStats && !runStatsOpenedByHover) {
+      showRunStats = false;
+      return;
+    }
     showRunStats = true;
+    runStatsOpenedByHover = false;
     if (selectedRunStatsLines.length === 0) return;
     const copied = await copyToClipboard(selectedRunStatsLines.join("\n"));
     if (copied) {
@@ -412,7 +445,7 @@
           <div class="flex @[560px]:hidden items-center gap-1.5 min-w-0">
             <Bot size={15} class="text-accent shrink-0" aria-hidden="true" />
             <span class="text-sm font-semibold text-fg truncate">Subagents</span>
-            <span class="rounded-full bg-bg-inset px-1.5 py-0.2 font-mono text-[10px] text-fg-subtle border border-line/60">
+            <span class="rounded-full bg-bg-inset px-1.5 py-0.5 font-mono text-[10px] text-fg-subtle border border-line/60">
               {subagentStore.runs.length}
             </span>
           </div>
@@ -421,7 +454,7 @@
         <div class="flex items-center gap-1.5 min-w-0">
           <Bot size={15} class="text-accent shrink-0" aria-hidden="true" />
           <h2 class="text-sm font-semibold text-fg truncate">Subagents</h2>
-          <span class="rounded-full bg-bg-inset px-1.5 py-0.2 font-mono text-[10px] text-fg-subtle border border-line/60">
+          <span class="rounded-full bg-bg-inset px-1.5 py-0.5 font-mono text-[10px] text-fg-subtle border border-line/60">
             {subagentStore.runs.length}
           </span>
         </div>
@@ -647,7 +680,7 @@
                       class="inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap"
                     >
                       <span
-                        class="inline-flex items-center gap-1 rounded-full border px-1.5 py-0.2 text-[10px] font-medium {statusBadgeClass(
+                        class="inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-medium {statusBadgeClass(
                           run.status,
                         )}"
                       >
@@ -663,14 +696,14 @@
                         <span>{statusLabel(run.status)}</span>
                       </span>
                       <span
-                        class="rounded border border-line bg-bg-inset px-1.5 py-0.2 text-[10px] text-fg-subtle"
+                        class="rounded border border-line bg-bg-inset px-1.5 py-0.5 text-[10px] text-fg-subtle"
                       >
                         {run.allowWrites ? "Read-write" : "Read-only"}
                       </span>
                     </span>
                     {#if hasPendingApproval}
                       <span
-                        class="inline-flex items-center gap-1 rounded border border-warning/50 bg-warning/15 px-1.5 py-0.2 text-[10px] font-semibold text-warning"
+                        class="inline-flex items-center gap-1 rounded border border-warning/50 bg-warning/15 px-1.5 py-0.5 text-[10px] font-semibold text-warning"
                       >
                         <ShieldAlert size={10} aria-hidden="true" />
                         <span>Needs approval</span>
@@ -796,9 +829,20 @@
           {#if selectedRunStatsLines.length > 0}
             <!-- svelte-ignore a11y_no_static_element_interactions -->
             <div
+              bind:this={runStatsContainerEl}
               class="relative ml-auto shrink-0"
-              onmouseenter={() => (showRunStats = true)}
-              onmouseleave={() => (showRunStats = false)}
+              onpointerenter={(e) => {
+                if (e.pointerType === "mouse") {
+                  showRunStats = true;
+                  runStatsOpenedByHover = true;
+                }
+              }}
+              onpointerleave={(e) => {
+                if (e.pointerType === "mouse") {
+                  showRunStats = false;
+                  runStatsOpenedByHover = false;
+                }
+              }}
             >
               <button
                 type="button"
@@ -807,21 +851,21 @@
                 aria-expanded={showRunStats}
                 title={runStatsCopied ? "Copied stats to clipboard" : "Click to copy subagent response stats"}
                 onclick={handleCopyRunStats}
-                class="flex h-5 w-5 items-center justify-center rounded transition-colors cursor-pointer {runStatsCopied
+                class="flex h-6 w-6 items-center justify-center rounded transition-colors cursor-pointer {runStatsCopied
                   ? 'text-success'
                   : 'text-fg-subtle hover:text-fg hover:bg-bg-hover'}"
               >
                 {#if runStatsCopied}
-                  <Check size={12} />
+                  <Check size={12} aria-hidden="true" />
                 {:else}
-                  <Info size={12} />
+                  <Info size={12} aria-hidden="true" />
                 {/if}
               </button>
               {#if showRunStats}
                 <div
                   transition:fly={{ y: 4, duration: 140 }}
                   data-subagent-stats-tooltip
-                  class="absolute top-full right-0 mt-1.5 z-40 flex flex-col gap-1 whitespace-nowrap rounded-lg border border-line bg-bg-elevated px-3 py-2 shadow-xl text-[11px] font-mono text-fg-muted"
+                  class="absolute top-full right-0 mt-1.5 z-40 flex flex-col gap-1 whitespace-nowrap rounded-lg border border-line bg-bg-elevated px-3 py-2 shadow-xl text-[11px] font-mono text-fg-muted max-w-[calc(100vw-2rem)]"
                 >
                   {#each selectedRunStatsLines as line}
                     <span>{line}</span>

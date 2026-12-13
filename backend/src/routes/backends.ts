@@ -8,6 +8,54 @@ import {
   clearBackendStatus,
 } from "../services/modelSync.js";
 import { backendProcessManager } from "../services/backendProcesses.js";
+import {
+  idParamSchema,
+  nonEmptyIdSchema,
+  nonEmptyTrimmedString,
+  parseWithSchema,
+  z,
+} from "../utils/validation.js";
+
+const backendsQuerySchema = z.object({
+  refresh: z.string().optional(),
+});
+
+const backendIdParamSchema = idParamSchema("backend ID");
+
+const backendProcessParamsSchema = z.object({
+  id: nonEmptyIdSchema("backend ID"),
+  action: z.enum(["start", "stop", "restart"]),
+});
+
+const backendCreateBodySchema = z.object({
+  id: nonEmptyTrimmedString("id"),
+  name: nonEmptyTrimmedString("name"),
+  baseUrl: nonEmptyTrimmedString("baseUrl"),
+  prefix: nonEmptyTrimmedString("prefix"),
+  apiKey: z.string().nullable().optional(),
+  apiType: z.enum(["openai", "ollama", "lmstudio"]).optional(),
+  launchCommand: z.string().nullable().optional(),
+  stopCommand: z.string().nullable().optional(),
+  launchCwd: z.string().nullable().optional(),
+  isEnabled: z.boolean().optional(),
+});
+
+const backendUpdateBodySchema = z.object({
+  id: z.string().optional(),
+  name: nonEmptyTrimmedString("name"),
+  baseUrl: nonEmptyTrimmedString("baseUrl"),
+  prefix: nonEmptyTrimmedString("prefix"),
+  apiKey: z.string().nullable().optional(),
+  apiType: z.enum(["openai", "ollama", "lmstudio"]).optional(),
+  launchCommand: z.string().nullable().optional(),
+  stopCommand: z.string().nullable().optional(),
+  launchCwd: z.string().nullable().optional(),
+  isEnabled: z.boolean().optional(),
+});
+
+const backendEnabledBodySchema = z.object({
+  enabled: z.boolean(),
+});
 
 function toBackendInfo(b: ResolvedBackend, status: BackendInfo["status"] = "unknown"): BackendInfo {
   return {
@@ -79,9 +127,11 @@ export async function backendsRoutes(app: FastifyInstance) {
   });
 
   /** GET /api/backends -- list all backends using cached sync status (or ping if not yet synced). */
-  app.get("/api/backends", async (req: FastifyRequest) => {
+  app.get("/api/backends", async (req: FastifyRequest, reply: FastifyReply) => {
+    const query = parseWithSchema(backendsQuerySchema, req.query ?? {}, reply);
+    if (!query) return;
     const backends = backendRegistry.getAll();
-    const forceLive = (req.query as { refresh?: string } | undefined)?.refresh === "1";
+    const forceLive = query.refresh === "1";
     const statuses = await Promise.all(
       backends.map(async (b): Promise<BackendInfo["status"]> => {
         if (!b.isEnabled) return "disabled";
@@ -97,13 +147,12 @@ export async function backendsRoutes(app: FastifyInstance) {
 
   /** POST /api/backends -- create a new backend. */
   app.post("/api/backends", async (req: FastifyRequest, reply: FastifyReply) => {
-    const body = req.body as BackendWriteBody;
-
-    if (!body?.id || !body.name || !body.baseUrl || !body.prefix) {
-      return reply
-        .code(400)
-        .send({ error: { message: "Request body must include id, name, baseUrl, and prefix." } });
-    }
+    const parsed = parseWithSchema(backendCreateBodySchema, req.body, reply);
+    if (!parsed) return;
+    const body: BackendWriteBody & { id: string } = {
+      ...parsed,
+      apiKey: parsed.apiKey ?? undefined,
+    };
 
     if (backendRegistry.getById(body.id)) {
       return reply.code(409).send({ error: { message: `A backend with id "${body.id}" already exists.` } });
@@ -115,7 +164,7 @@ export async function backendsRoutes(app: FastifyInstance) {
     }
 
     try {
-      const created = backendRegistry.add(body as BackendWriteBody & { id: string });
+      const created = backendRegistry.add(body);
       await applyLifecycle({ isEnabled: false, launchCommand: null, stopCommand: null, launchCwd: null }, created);
       const status = await syncSingleBackend(created);
       return reply.code(201).send(toBackendInfo(created, status));
@@ -128,14 +177,16 @@ export async function backendsRoutes(app: FastifyInstance) {
 
   /** PUT /api/backends/:id -- full replace of an existing backend. */
   app.put("/api/backends/:id", async (req: FastifyRequest, reply: FastifyReply) => {
-    const { id } = req.params as { id: string };
-    const body = req.body as BackendWriteBody;
+    const params = parseWithSchema(backendIdParamSchema, req.params, reply);
+    if (!params) return;
+    const { id } = params;
 
-    if (!body?.name || !body.baseUrl || !body.prefix) {
-      return reply
-        .code(400)
-        .send({ error: { message: "Request body must include name, baseUrl, and prefix." } });
-    }
+    const parsed = parseWithSchema(backendUpdateBodySchema, req.body, reply);
+    if (!parsed) return;
+    const body: BackendWriteBody = {
+      ...parsed,
+      apiKey: parsed.apiKey === null ? "" : parsed.apiKey,
+    };
 
     // Check prefix uniqueness -- allow keeping the same prefix.
     const byPrefix = backendRegistry.getByPrefix(body.prefix);
@@ -157,11 +208,13 @@ export async function backendsRoutes(app: FastifyInstance) {
 
   /** POST /api/backends/:id/enabled -- enable or disable a backend (starts / stops its launch command). */
   app.post("/api/backends/:id/enabled", async (req: FastifyRequest, reply: FastifyReply) => {
-    const { id } = req.params as { id: string };
-    const enabled = (req.body as { enabled?: unknown } | undefined)?.enabled;
-    if (typeof enabled !== "boolean") {
-      return reply.code(400).send({ error: { message: 'Request body must include a boolean "enabled".' } });
-    }
+    const params = parseWithSchema(backendIdParamSchema, req.params, reply);
+    if (!params) return;
+    const body = parseWithSchema(backendEnabledBodySchema, req.body, reply);
+    if (!body) return;
+    const { id } = params;
+    const { enabled } = body;
+
     const before = backendRegistry.getById(id);
     if (!before) {
       return reply.code(404).send({ error: { message: `Backend "${id}" not found.` } });
@@ -174,10 +227,10 @@ export async function backendsRoutes(app: FastifyInstance) {
 
   /** POST /api/backends/:id/process/:action -- manually start, stop, or restart the launch command. */
   app.post("/api/backends/:id/process/:action", async (req: FastifyRequest, reply: FastifyReply) => {
-    const { id, action } = req.params as { id: string; action: string };
-    if (action !== "start" && action !== "stop" && action !== "restart") {
-      return reply.code(400).send({ error: { message: `Unknown action "${action}".` } });
-    }
+    const params = parseWithSchema(backendProcessParamsSchema, req.params, reply);
+    if (!params) return;
+    const { id, action } = params;
+
     const backend = backendRegistry.getById(id);
     if (!backend) {
       return reply.code(404).send({ error: { message: `Backend "${id}" not found.` } });
@@ -194,7 +247,9 @@ export async function backendsRoutes(app: FastifyInstance) {
 
   /** GET /api/backends/:id/logs -- recent output of the launch command. */
   app.get("/api/backends/:id/logs", async (req: FastifyRequest, reply: FastifyReply) => {
-    const { id } = req.params as { id: string };
+    const params = parseWithSchema(backendIdParamSchema, req.params, reply);
+    if (!params) return;
+    const { id } = params;
     if (!backendRegistry.getById(id)) {
       return reply.code(404).send({ error: { message: `Backend "${id}" not found.` } });
     }
@@ -203,7 +258,9 @@ export async function backendsRoutes(app: FastifyInstance) {
 
   /** DELETE /api/backends/:id -- remove a backend (stopping its launch command / running stop command first). */
   app.delete("/api/backends/:id", async (req: FastifyRequest, reply: FastifyReply) => {
-    const { id } = req.params as { id: string };
+    const params = parseWithSchema(backendIdParamSchema, req.params, reply);
+    if (!params) return;
+    const { id } = params;
     const existing = backendRegistry.getById(id);
     if (existing && (existing.isEnabled || backendProcessManager.isRunning(id))) {
       await backendProcessManager.stop(id, undefined, {

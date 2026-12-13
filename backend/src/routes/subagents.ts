@@ -34,7 +34,7 @@ export async function subagentsRoutes(app: FastifyInstance) {
     }
   );
 
-  /** POST /api/subagents/:id/interrupt - break a loop: stop tool use and force a final report (does not kill the run) */
+  /** POST /api/subagents/:id/interrupt - abort and discard the current pass and retry with a loop-recovery nudge (does not kill the run) */
   app.post<{ Params: { id: string } }>(
     "/api/subagents/:id/interrupt",
     async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {

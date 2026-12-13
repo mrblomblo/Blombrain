@@ -48,8 +48,10 @@ function renderMermaidWrapperHtml(text: string): string {
   const lineCount = text.split("\n").length;
   let highlightedSource = escapeHtml(text);
   try {
-    if (hljs.getLanguage("markdown")) {
-      highlightedSource = hljs.highlight(text, { language: "mermaid" in hljs ? "mermaid" : "markdown" }).value;
+    if (hljs.getLanguage("mermaid")) {
+      highlightedSource = hljs.highlight(text, { language: "mermaid" }).value;
+    } else if (hljs.getLanguage("markdown")) {
+      highlightedSource = hljs.highlight(text, { language: "markdown" }).value;
     }
   } catch {
     highlightedSource = escapeHtml(text);
@@ -228,6 +230,11 @@ export function formatShortLanguageBadge(lang: string): string {
 function generateArtifactCardHtml(id: string, filename: string, title: string, lang: string): string {
   let cardTitle = title || filename;
   const shortLang = formatShortLanguageBadge(lang);
+  const safeId = escapeHtml(id);
+  const safeFilename = escapeHtml(filename);
+  const safeLang = escapeHtml(lang);
+  const safeCardTitle = escapeHtml(cardTitle);
+  const safeShortLang = escapeHtml(shortLang);
   let iconSvg = `<svg class="w-4 h-4 text-accent" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>`;
 
   if (lang === "svg") {
@@ -236,19 +243,19 @@ function generateArtifactCardHtml(id: string, filename: string, title: string, l
     iconSvg = `<svg class="w-4 h-4 text-accent" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>`;
   }
 
-  return `<div class="artifact-card @container relative my-4 rounded-xl border border-line bg-bg-elevated p-3 shadow-sm transition-all hover:border-accent group cursor-pointer flex flex-col gap-2.5" data-artifact-id="${id}" data-artifact-filename="${filename}" data-artifact-lang="${lang}" data-artifact-title="${cardTitle}">
+  return `<div class="artifact-card @container relative my-4 rounded-xl border border-line bg-bg-elevated p-3 shadow-sm transition-all hover:border-accent group cursor-pointer flex flex-col gap-2.5" data-artifact-id="${safeId}" data-artifact-filename="${safeFilename}" data-artifact-lang="${safeLang}" data-artifact-title="${safeCardTitle}">
   <div class="flex items-center justify-between w-full gap-2.5">
     <div class="flex items-center gap-2.5 min-w-0 flex-1">
       <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-accent/10 border border-accent/20">${iconSvg}</div>
       <div class="min-w-0 flex-1">
-        <div class="text-sm font-semibold text-fg truncate">${cardTitle}</div>
+        <div class="text-sm font-semibold text-fg truncate">${safeCardTitle}</div>
         <div class="flex text-xs text-fg-muted items-center gap-1.5 mt-0.5 min-w-0">
-          <span class="shrink-0 whitespace-nowrap font-mono text-[10px] leading-tight uppercase px-1.5 py-0.5 rounded bg-bg-inset border border-line">${shortLang}</span>
+          <span class="shrink-0 whitespace-nowrap font-mono text-[10px] leading-tight uppercase px-1.5 py-0.5 rounded bg-bg-inset border border-line">${safeShortLang}</span>
           <span class="artifact-click-label hidden @[440px]:inline truncate">Open in side panel</span>
         </div>
       </div>
     </div>
-    <button type="button" class="open-artifact-btn hidden @[340px]:inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg border border-accent/40 bg-accent/10 px-2.5 @[480px]:px-3 py-1.5 text-xs font-semibold text-accent transition-all hover:bg-accent hover:text-white shadow-xs">
+    <button type="button" class="open-artifact-btn hidden @[340px]:inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg border border-accent/40 bg-accent/10 px-2.5 @[480px]:px-3 py-1.5 text-xs font-semibold text-accent transition-all hover:bg-accent hover:text-accent-fg shadow-xs">
       <span class="btn-text-full hidden @[480px]:inline">View Artifact</span>
       <span class="btn-text-short @[480px]:hidden">View</span>
       <svg class="btn-icon w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" x2="21" y1="14" y2="3"/></svg>
@@ -256,7 +263,7 @@ function generateArtifactCardHtml(id: string, filename: string, title: string, l
   </div>
   <div class="flex @[340px]:hidden items-center justify-between gap-2 w-full border-t border-line/50 pt-2">
     <span class="text-xs text-fg-muted truncate artifact-mobile-click-label">Open in side panel</span>
-    <button type="button" class="open-artifact-btn shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 rounded-lg border border-accent/40 bg-accent/10 px-2.5 py-1 text-xs font-semibold text-accent transition-all hover:bg-accent hover:text-white shadow-xs">
+    <button type="button" class="open-artifact-btn shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 rounded-lg border border-accent/40 bg-accent/10 px-2.5 py-1 text-xs font-semibold text-accent transition-all hover:bg-accent hover:text-accent-fg shadow-xs">
       <span class="btn-text-short">View</span>
       <svg class="btn-icon w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" x2="21" y1="14" y2="3"/></svg>
     </button>
@@ -378,7 +385,7 @@ marked.use({
       return `<div class="code-block-wrapper relative my-4 rounded-md border border-line shadow-sm group" data-code="${encodeBase64(text)}">
   <div class="code-sticky-sentinel" aria-hidden="true" style="height:1px;margin-bottom:-1px;pointer-events:none;visibility:hidden;"></div>
   <div class="code-block-header sticky -top-px z-10 pl-4 pr-1.5 py-1.5 rounded-t-md border-b border-line/50 bg-bg text-[11px] font-mono text-fg-muted flex items-center justify-between gap-2">
-    <span class="truncate">${displayLang} <span class="text-fg-subtle/70">(${lineCount} line${lineCount === 1 ? "" : "s"})</span></span>
+    <span class="truncate">${escapeHtml(displayLang)} <span class="text-fg-subtle/70">(${lineCount} line${lineCount === 1 ? "" : "s"})</span></span>
     <div class="flex items-center gap-1 shrink-0">
       <button
         type="button"

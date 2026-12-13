@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import db, { DATA_DIR } from "../db.js";
 import type { SkillRow, SkillOut, SkillWriteBody } from "../types.js";
 import { parseSkillMarkdown } from "../utils/skillFrontmatter.js";
+import { assertSafeId, isContainedPath, resolveContainedPath } from "../utils/pathSafety.js";
 
 export { parseSkillMarkdown };
 
@@ -451,11 +452,11 @@ export function upsertSkill(body: SkillWriteBody): SkillOut {
         : true;
   const summary =
     body.summary !== undefined
-      ? (body.summary ? body.summary.trim() : null)
+      ? (typeof body.summary === "string" && body.summary.trim() ? body.summary.trim() : null)
       : (existing?.summary ?? null);
   const keywords =
     body.keywords !== undefined
-      ? (body.keywords ? body.keywords.trim() : null)
+      ? (typeof body.keywords === "string" && body.keywords.trim() ? body.keywords.trim() : null)
       : (existing?.keywords ?? null);
 
   if (existing) {
@@ -498,19 +499,23 @@ export function upsertSkill(body: SkillWriteBody): SkillOut {
 }
 
 export function deleteSkill(id: string): boolean {
+  assertSafeId(id, "skill ID");
   const existing = db.prepare("SELECT * FROM skills WHERE id = ?").get(id) as SkillRow | undefined;
+  if (!existing) {
+    return false;
+  }
   const res = db.prepare("DELETE FROM skills WHERE id = ?").run(id);
 
   // Clean up managed skill directory on disk
   const managedRoot = path.resolve(DATA_DIR, "skills");
-  const skillRootDir = path.join(managedRoot, id);
+  const skillRootDir = resolveContainedPath(managedRoot, id);
   try {
-    if (fs.existsSync(skillRootDir)) {
+    if (isContainedPath(managedRoot, skillRootDir) && fs.existsSync(skillRootDir)) {
       fs.rmSync(skillRootDir, { recursive: true, force: true });
     }
-    if (existing?.dir_path) {
+    if (existing.dir_path) {
       const resolvedDir = path.resolve(existing.dir_path);
-      if (resolvedDir.startsWith(managedRoot + path.sep) && fs.existsSync(resolvedDir)) {
+      if (isContainedPath(managedRoot, resolvedDir) && fs.existsSync(resolvedDir)) {
         fs.rmSync(resolvedDir, { recursive: true, force: true });
       }
     }
@@ -519,6 +524,55 @@ export function deleteSkill(id: string): boolean {
   }
 
   return res.changes > 0;
+}
+
+const MAX_SKILL_SCAN_DEPTH = 10;
+const MAX_SKILL_IMPORT_FILES = 200;
+const MAX_SKILL_IMPORT_BYTES = 20 * 1024 * 1024;
+const MAX_SKILL_SEARCH_ENTRIES = 5000;
+
+interface CopySkillState {
+  fileCount: number;
+  totalBytes: number;
+}
+
+function copySkillTreeSafely(
+  srcDir: string,
+  destDir: string,
+  depth = 0,
+  state: CopySkillState = { fileCount: 0, totalBytes: 0 }
+): void {
+  if (depth > MAX_SKILL_SCAN_DEPTH) {
+    throw new Error(`Skill folder exceeds maximum directory depth (${MAX_SKILL_SCAN_DEPTH}).`);
+  }
+  const entries = fs.readdirSync(srcDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (IGNORED_SKILL_DIRS.has(entry.name)) continue;
+    const srcPath = path.join(srcDir, entry.name);
+    let lstat: fs.Stats;
+    try {
+      lstat = fs.lstatSync(srcPath);
+    } catch {
+      continue;
+    }
+    if (lstat.isSymbolicLink()) continue;
+
+    const destPath = path.join(destDir, entry.name);
+    if (lstat.isDirectory()) {
+      copySkillTreeSafely(srcPath, destPath, depth + 1, state);
+    } else if (lstat.isFile()) {
+      state.fileCount++;
+      if (state.fileCount > MAX_SKILL_IMPORT_FILES) {
+        throw new Error(`Skill folder exceeds the maximum limit of ${MAX_SKILL_IMPORT_FILES} files.`);
+      }
+      state.totalBytes += lstat.size;
+      if (state.totalBytes > MAX_SKILL_IMPORT_BYTES) {
+        throw new Error(`Skill folder exceeds the maximum total size limit of ${MAX_SKILL_IMPORT_BYTES} bytes.`);
+      }
+      fs.mkdirSync(path.dirname(destPath), { recursive: true });
+      fs.copyFileSync(srcPath, destPath);
+    }
+  }
 }
 
 export function importSkillFromDirectory(sourcePath: string): SkillOut {
@@ -533,7 +587,11 @@ export function importSkillFromDirectory(sourcePath: string): SkillOut {
   }
 
   let skillMdPath: string | null = path.join(resolvedPath, "SKILL.md");
-  if (!fs.existsSync(skillMdPath)) {
+  try {
+    if (!fs.existsSync(skillMdPath) || fs.lstatSync(skillMdPath).isSymbolicLink()) {
+      skillMdPath = findSkillMdRecursively(resolvedPath);
+    }
+  } catch {
     skillMdPath = findSkillMdRecursively(resolvedPath);
   }
   if (!skillMdPath || !fs.existsSync(skillMdPath)) {
@@ -554,72 +612,119 @@ export function importSkillFromDirectory(sourcePath: string): SkillOut {
 
   const id = crypto.randomUUID();
   const destDir = path.join(DATA_DIR, "skills", id);
+  const copyState: CopySkillState = { fileCount: 0, totalBytes: 0 };
 
-  fs.mkdirSync(destDir, { recursive: true });
-  fs.cpSync(skillSourceRoot, destDir, { recursive: true });
+  try {
+    fs.mkdirSync(destDir, { recursive: true });
+    copySkillTreeSafely(skillSourceRoot, destDir, 0, copyState);
 
-  // If scripts/ was at the top of resolvedPath rather than skillSourceRoot, copy it too
-  if (skillSourceRoot !== resolvedPath) {
-    const outerScripts = path.join(resolvedPath, "scripts");
-    const innerScripts = path.join(destDir, "scripts");
-    if (fs.existsSync(outerScripts) && !fs.existsSync(innerScripts)) {
-      fs.cpSync(outerScripts, innerScripts, { recursive: true });
+    // If scripts/ was at the top of resolvedPath rather than skillSourceRoot, copy it too
+    if (skillSourceRoot !== resolvedPath) {
+      const outerScripts = path.join(resolvedPath, "scripts");
+      const innerScripts = path.join(destDir, "scripts");
+      if (fs.existsSync(outerScripts) && !fs.existsSync(innerScripts)) {
+        const outerStat = fs.lstatSync(outerScripts);
+        if (!outerStat.isSymbolicLink() && outerStat.isDirectory()) {
+          copySkillTreeSafely(outerScripts, innerScripts, 1, copyState);
+        }
+      }
+    }
+
+    return upsertSkill({
+      id,
+      name,
+      description,
+      instructions,
+      dirPath: destDir,
+    });
+  } catch (err) {
+    try {
+      fs.rmSync(destDir, { recursive: true, force: true });
+    } catch { }
+    throw err;
+  }
+}
+
+export function findSkillMdRecursively(
+  dir: string,
+  depth = 0,
+  state: { entriesScanned: number } = { entriesScanned: 0 }
+): string | null {
+  if (depth > MAX_SKILL_SCAN_DEPTH || state.entriesScanned >= MAX_SKILL_SEARCH_ENTRIES) {
+    return null;
+  }
+  if (!fs.existsSync(dir)) return null;
+
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+
+  const subDirs: string[] = [];
+  for (const entry of entries) {
+    if (state.entriesScanned >= MAX_SKILL_SEARCH_ENTRIES) return null;
+    state.entriesScanned++;
+    if (IGNORED_SKILL_DIRS.has(entry.name)) continue;
+
+    const fullPath = path.join(dir, entry.name);
+    let lstat: fs.Stats;
+    try {
+      lstat = fs.lstatSync(fullPath);
+    } catch {
+      continue;
+    }
+    if (lstat.isSymbolicLink()) continue;
+
+    if (lstat.isFile() && entry.name.toLowerCase() === "skill.md") {
+      return fullPath;
+    }
+    if (lstat.isDirectory()) {
+      subDirs.push(fullPath);
     }
   }
 
-  return upsertSkill({
-    id,
-    name,
-    description,
-    instructions,
-    dirPath: destDir,
-  });
-}
-
-export function findSkillMdRecursively(dir: string): string | null {
-  if (!fs.existsSync(dir)) return null;
-  const entries = fs.readdirSync(dir, { withFileTypes: true });
-  for (const entry of entries) {
-    const fullPath = path.join(dir, entry.name);
-    if (entry.isFile() && entry.name.toLowerCase() === "skill.md") {
-      return fullPath;
-    }
-    if (entry.isDirectory()) {
-      const res = findSkillMdRecursively(fullPath);
-      if (res) return res;
-    }
+  for (const subDir of subDirs) {
+    const res = findSkillMdRecursively(subDir, depth + 1, state);
+    if (res) return res;
   }
   return null;
 }
 
 export function finalizeUploadedSkillFolder(id: string, destDir: string): SkillOut {
-  const skillMdPath = findSkillMdRecursively(destDir);
-  if (!skillMdPath) {
-    fs.rmSync(destDir, { recursive: true, force: true });
-    throw new Error("SKILL.md not found in uploaded folder.");
+  try {
+    const skillMdPath = findSkillMdRecursively(destDir);
+    if (!skillMdPath) {
+      throw new Error("SKILL.md not found in uploaded folder.");
+    }
+
+    const markdownContent = fs.readFileSync(skillMdPath, "utf-8");
+    const parsed = parseSkillMarkdown(markdownContent);
+
+    const name = parsed.name.trim() || path.basename(destDir);
+    const description = parsed.description.trim() || `Uploaded skill`;
+    const instructions = parsed.instructions.trim();
+
+    if (!instructions) {
+      throw new Error("SKILL.md in uploaded folder has empty instructions.");
+    }
+
+    const effectiveDirPath = path.dirname(skillMdPath);
+
+    return upsertSkill({
+      id,
+      name,
+      description,
+      instructions,
+      dirPath: effectiveDirPath,
+    });
+  } catch (err) {
+    try {
+      fs.rmSync(destDir, { recursive: true, force: true });
+    } catch { }
+    throw err;
   }
-
-  const markdownContent = fs.readFileSync(skillMdPath, "utf-8");
-  const parsed = parseSkillMarkdown(markdownContent);
-
-  const name = parsed.name.trim() || path.basename(destDir);
-  const description = parsed.description.trim() || `Uploaded skill`;
-  const instructions = parsed.instructions.trim();
-
-  if (!instructions) {
-    fs.rmSync(destDir, { recursive: true, force: true });
-    throw new Error("SKILL.md in uploaded folder has empty instructions.");
-  }
-
-  const effectiveDirPath = path.dirname(skillMdPath);
-
-  return upsertSkill({
-    id,
-    name,
-    description,
-    instructions,
-    dirPath: effectiveDirPath,
-  });
 }
 
 /** Fallback tool declaration for loading a skill when the router is off */

@@ -335,7 +335,7 @@
 
     const CSP_META = artifactStore.networkAccess
       ? `<meta http-equiv="Content-Security-Policy" content="default-src * 'unsafe-inline' 'unsafe-eval' data: blob:; script-src * 'unsafe-inline' 'unsafe-eval' data: blob:; style-src * 'unsafe-inline' data: blob:; img-src * data: blob:; font-src * data: blob:; media-src * data: blob:; connect-src * data: blob:; base-uri ${assetBaseHref ? origin : "'none'"}; form-action 'none';">`
-      : `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'${scopeAllow}; style-src 'unsafe-inline'${scopeAllow}; img-src data: blob: https:${scopeAllow}; font-src data: blob: https:${scopeAllow}; media-src data: blob:${scopeAllow}; connect-src ${previewScopeOrigin || "'none'"}; base-uri ${assetBaseHref ? origin : "'none'"}; form-action 'none';">`;
+      : `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'${scopeAllow}; style-src 'unsafe-inline'${scopeAllow}; img-src data: blob:${scopeAllow}; font-src data: blob:${scopeAllow}; media-src data: blob:${scopeAllow}; connect-src ${previewScopeOrigin || "'none'"}; base-uri ${assetBaseHref ? origin : "'none'"}; form-action 'none';">`;
     const INTERCEPTOR_SCRIPT = `<script>
 document.addEventListener('click', function(e) {
   const a = e.target.closest('a');
@@ -367,7 +367,7 @@ document.addEventListener('submit', function(e) {
         bgColor = rootStyle.getPropertyValue("--bg").trim() || bgColor;
         fgColor = rootStyle.getPropertyValue("--fg").trim() || fgColor;
       }
-      return `<!DOCTYPE html><html><head><meta charset="utf-8"/>${HEAD_INJECTIONS}<style>body{margin:0;padding:24px;display:flex;align-items:center;justify-content:center;min-height:100vh;background-color:${bgColor};color:${fgColor};box-sizing:border-box;}svg{max-width:100%;height:auto;}</style></head><body>${code}</body></html>`;
+      return `<!DOCTYPE html><html><head><meta charset="utf-8"/>${HEAD_INJECTIONS}<style>body{margin:0;padding:24px;display:flex;align-items:center;justify-content:center;min-height:100dvh;background-color:${bgColor};color:${fgColor};box-sizing:border-box;}svg{max-width:100%;height:auto;}</style></head><body>${code}</body></html>`;
     }
 
     if (/<head[^>]*>/i.test(code)) {
@@ -601,7 +601,7 @@ document.addEventListener('submit', function(e) {
           <Code size={15} class="text-accent shrink-0" aria-hidden="true" />
           <span class="text-sm font-semibold text-fg truncate">Artifacts</span>
           {#if artifactStore.conversationArtifacts.length > 0}
-            <span class="rounded-full bg-bg-inset px-1.5 py-0.2 font-mono text-[10px] text-fg-subtle border border-line/60">
+            <span class="rounded-full bg-bg-inset px-1.5 py-0.5 font-mono text-[10px] text-fg-subtle border border-line/60">
               {artifactStore.conversationArtifacts.length}
             </span>
           {/if}
@@ -668,8 +668,8 @@ document.addEventListener('submit', function(e) {
           !hasVisualPreview
             ? 'opacity-40 cursor-not-allowed text-fg-muted'
             : viewMode === 'preview'
-              ? 'bg-bg-elevated text-fg shadow-xs font-semibold'
-              : 'text-fg-muted hover:text-fg'}"
+              ? 'bg-bg-elevated text-fg shadow-xs font-semibold cursor-pointer'
+              : 'text-fg-muted hover:text-fg cursor-pointer'}"
         >
           <Eye size={13} />
           {#if showViewLabels}
@@ -681,7 +681,7 @@ document.addEventListener('submit', function(e) {
           onclick={() => (viewMode = "code")}
           title="View Code"
           aria-label="View Code"
-          class="flex items-center justify-center gap-1.5 h-full rounded-md {showViewLabels ? 'px-2.5' : 'px-2'} text-xs font-medium transition-all {viewMode ===
+          class="flex items-center justify-center gap-1.5 h-full rounded-md {showViewLabels ? 'px-2.5' : 'px-2'} text-xs font-medium transition-all cursor-pointer {viewMode ===
           'code'
             ? 'bg-bg-elevated text-fg shadow-xs font-semibold'
             : 'text-fg-muted hover:text-fg'}"
@@ -700,7 +700,7 @@ document.addEventListener('submit', function(e) {
             }}
             title="View recorded edits diff for this file"
             aria-label="View Diff"
-            class="flex items-center justify-center gap-1.5 h-full rounded-md {showViewLabels ? 'px-2.5' : 'px-2'} text-xs font-medium transition-all {viewMode ===
+            class="flex items-center justify-center gap-1.5 h-full rounded-md {showViewLabels ? 'px-2.5' : 'px-2'} text-xs font-medium transition-all cursor-pointer {viewMode ===
             'diff'
               ? 'bg-bg-elevated text-fg shadow-xs font-semibold'
               : 'text-fg-muted hover:text-fg'}"
@@ -1238,7 +1238,7 @@ document.addEventListener('submit', function(e) {
       {:else if mediaKind === "video"}
         <div
           data-artifact-media-viewer="video"
-          class="flex h-full w-full items-center justify-center bg-black/90 p-4"
+          class="flex h-full w-full items-center justify-center bg-bg-inset text-fg p-4"
         >
           <!-- svelte-ignore a11y_media_has_caption -->
           <video
@@ -1321,7 +1321,7 @@ document.addEventListener('submit', function(e) {
                 <div class="p-2 overflow-x-auto leading-relaxed">
                   {#each cp.diffPreview.split("\n") as dLine}
                     <div
-                      class="whitespace-pre-wrap break-all px-1.5 py-0.2 rounded-xs {dLine.startsWith('+') &&
+                      class="whitespace-pre-wrap break-all px-1.5 py-0.5 rounded-xs {dLine.startsWith('+') &&
                       !dLine.startsWith('+++')
                         ? 'bg-success/15 text-success'
                         : dLine.startsWith('-') && !dLine.startsWith('---')

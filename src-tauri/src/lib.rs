@@ -30,16 +30,98 @@ struct DroppedFilesState {
     allowed: Mutex<HashSet<PathBuf>>,
 }
 
+#[cfg(target_os = "linux")]
 struct ActiveAudioRecording {
     child: std::process::Child,
     path: PathBuf,
 }
 
+#[derive(Default)]
 struct AudioRecorderState {
+    #[cfg(target_os = "linux")]
     active: Mutex<Option<ActiveAudioRecording>>,
+    #[cfg(target_os = "linux")]
+    recordings_dir: Mutex<Option<PathBuf>>,
 }
 
+#[cfg(target_os = "linux")]
+fn select_audio_recording_dir(
+    configured: Option<&Path>,
+    fallback_base: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if let Some(dir) = configured {
+        return Ok(dir.to_path_buf());
+    }
+    fallback_base
+        .map(|base| base.join("recordings"))
+        .ok_or_else(|| {
+            "Could not resolve private application directory for audio recording".to_string()
+        })
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_private_recording_dir(dir: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to use symlinked audio recording directory: {}",
+                dir.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(format!(
+                "Audio recording path exists and is not a directory: {}",
+                dir.display()
+            ));
+        }
+    }
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("Failed to create private audio recording directory: {e}"))?;
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| format!("Failed to inspect audio recording directory: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "Audio recording directory is invalid or symlinked: {}",
+            dir.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("Failed to secure audio recording directory permissions: {e}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn create_private_recording_file(dir: &Path, filename: &str) -> Result<PathBuf, String> {
+    let wav_path = dir.join(filename);
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(&wav_path)
+        .map_err(|e| format!("Failed to create private audio recording file: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&wav_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+            let _ = fs::remove_file(&wav_path);
+            format!("Failed to secure audio recording file permissions: {e}")
+        })?;
+    }
+    Ok(wav_path)
+}
+
+#[cfg(target_os = "linux")]
 fn stop_active_recording_process(rec: &mut ActiveAudioRecording) {
+    if let Ok(Some(_)) = rec.child.try_wait() {
+        return;
+    }
     let pid = rec.child.id();
     let _ = Command::new("kill")
         .args(["-INT", &pid.to_string()])
@@ -55,49 +137,102 @@ fn stop_active_recording_process(rec: &mut ActiveAudioRecording) {
     let _ = rec.child.wait();
 }
 
+#[cfg(target_os = "linux")]
 #[tauri::command]
 async fn start_audio_recording(
+    app: AppHandle,
     state: tauri::State<'_, AudioRecorderState>,
 ) -> Result<(), String> {
-    if let Ok(mut guard) = state.active.lock() {
-        if let Some(mut prev) = guard.take() {
+    let prev_rec = state
+        .active
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take());
+    let configured_dir = state
+        .recordings_dir
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let fallback_base = app
+        .path()
+        .app_cache_dir()
+        .or_else(|_| app.path().app_data_dir())
+        .ok();
+
+    let rec_dir = select_audio_recording_dir(configured_dir.as_deref(), fallback_base.as_deref())?;
+
+    let new_rec = tauri::async_runtime::spawn_blocking(move || -> Result<ActiveAudioRecording, String> {
+        if let Some(mut prev) = prev_rec {
             stop_active_recording_process(&mut prev);
             let _ = fs::remove_file(&prev.path);
         }
+
+        ensure_private_recording_dir(&rec_dir)?;
+        let wav_name = format!("blombrain-rec-{}.wav", &generate_launch_secret()[..16]);
+        let wav_path = create_private_recording_file(&rec_dir, &wav_name)?;
+        let path_str = wav_path.to_string_lossy().into_owned();
+
+        let spawn_res = Command::new("pw-record")
+            .args(["--format=s16", "--rate=16000", "--channels=1", &path_str])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .or_else(|_| {
+                Command::new("arecord")
+                    .args(["-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "wav", &path_str])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+            });
+
+        match spawn_res {
+            Ok(child) => Ok(ActiveAudioRecording {
+                child,
+                path: wav_path,
+            }),
+            Err(e) => {
+                let _ = fs::remove_file(&wav_path);
+                Err(format!(
+                    "Could not start native audio recorder (pw-record / arecord): {e}"
+                ))
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("Recording startup task failed: {e}"))??;
+
+    let displaced = state
+        .active
+        .lock()
+        .map_err(|_| "Failed to lock audio recorder state".to_string())?
+        .replace(new_rec);
+
+    if let Some(mut prev) = displaced {
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            stop_active_recording_process(&mut prev);
+            let _ = fs::remove_file(&prev.path);
+        })
+        .await;
     }
 
-    let tmp_name = format!("blombrain-rec-{}.wav", &generate_launch_secret()[..16]);
-    let wav_path = std::env::temp_dir().join(tmp_name);
-    let path_str = wav_path.to_string_lossy().into_owned();
-
-    let spawn_res = Command::new("pw-record")
-        .args(["--format=s16", "--rate=16000", "--channels=1", &path_str])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .or_else(|_| {
-            Command::new("arecord")
-                .args(["-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "wav", &path_str])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-        });
-
-    let child = spawn_res.map_err(|e| {
-        format!("Could not start native audio recorder (pw-record / arecord): {e}")
-    })?;
-
-    if let Ok(mut guard) = state.active.lock() {
-        *guard = Some(ActiveAudioRecording {
-            child,
-            path: wav_path,
-        });
-    }
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
+#[tauri::command]
+async fn start_audio_recording(
+    _app: AppHandle,
+    _state: tauri::State<'_, AudioRecorderState>,
+) -> Result<(), String> {
+    Err(
+        "Native desktop audio recording is only supported on Linux; use browser microphone capture on this platform."
+            .to_string(),
+    )
+}
+
+#[cfg(target_os = "linux")]
 #[tauri::command]
 async fn stop_audio_recording(
     state: tauri::State<'_, AudioRecorderState>,
@@ -124,6 +259,14 @@ async fn stop_audio_recording(
     })
     .await
     .map_err(|e| format!("Recording task failed: {e}"))?
+}
+
+#[cfg(not(target_os = "linux"))]
+#[tauri::command]
+async fn stop_audio_recording(
+    _state: tauri::State<'_, AudioRecorderState>,
+) -> Result<String, String> {
+    Err("Native desktop audio recording is only supported on Linux.".to_string())
 }
 
 fn handle_drag_drop_event(app: &AppHandle, label: &str, drag_event: &tauri::DragDropEvent) {
@@ -474,23 +617,30 @@ fn shutdown_sidecar(app: &AppHandle) {
 
     // Signal graceful shutdown over stdin first, then SIGTERM as needed.
     let _ = child.write(b"__BLOMBRAIN_SHUTDOWN__\n");
-    let pid = child.pid();
-    let _ = Command::new("kill")
-        .args(["-TERM", &pid.to_string()])
-        .status();
+    #[cfg(unix)]
+    {
+        let pid = child.pid();
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
 
-    // Give Fastify/SQLite/MCP and any managed backend processes (llama-server, ollama, ...)
-    // up to 8s to shut down before hard kill. The sidecar force-exits after 6s on its own.
-    for _ in 0..80 {
-        let alive = Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !alive {
-            return;
+        // Give Fastify/SQLite/MCP and any managed backend processes (llama-server, ollama, ...)
+        // up to 8s to shut down before hard kill. The sidecar force-exits after 6s on its own.
+        for _ in 0..80 {
+            let alive = Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !alive {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
-        std::thread::sleep(Duration::from_millis(100));
+    }
+    #[cfg(not(unix))]
+    {
+        std::thread::sleep(Duration::from_millis(500));
     }
 
     let _ = child.kill();
@@ -621,11 +771,29 @@ async fn save_download_bytes(app: AppHandle, request: tauri::ipc::Request<'_>) -
     Ok(true)
 }
 
+fn validate_external_url(raw_url: &str) -> Result<tauri::Url, String> {
+    let trimmed = raw_url.trim();
+    let parsed = tauri::Url::parse(trimmed).map_err(|e| format!("Invalid external URL: {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {
+            if !parsed.has_host() {
+                return Err("External URL must include a valid host".to_string());
+            }
+            Ok(parsed)
+        }
+        "mailto" => Ok(parsed),
+        scheme => Err(format!(
+            "Blocked external URL with disallowed scheme: {scheme}"
+        )),
+    }
+}
+
 #[tauri::command]
 async fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
+    let parsed = validate_external_url(&url)?;
     app.opener()
-        .open_url(&url, None::<&str>)
-        .map_err(|e| format!("Failed to open external URL {url}: {e}"))
+        .open_url(parsed.as_str(), None::<&str>)
+        .map_err(|e| format!("Failed to open external URL {}: {e}", parsed.as_str()))
 }
 
 #[tauri::command]
@@ -684,17 +852,11 @@ pub fn run() {
         .manage(DroppedFilesState {
             allowed: Mutex::new(HashSet::new()),
         })
-        .manage(AudioRecorderState {
-            active: Mutex::new(None),
-        })
+        .manage(AudioRecorderState::default())
+        // Default Tauri v2 WebviewWindow (WindowContent) dispatches DragDrop via WindowEvent.
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::DragDrop(drag_event) = event {
                 handle_drag_drop_event(window.app_handle(), window.label(), drag_event);
-            }
-        })
-        .on_webview_event(|webview, event| {
-            if let tauri::WebviewEvent::DragDrop(drag_event) = event {
-                handle_drag_drop_event(webview.app_handle(), webview.label(), drag_event);
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -714,6 +876,12 @@ pub fn run() {
                 None => app.path().app_data_dir()?,
             };
             fs::create_dir_all(&app_data_dir)?;
+            #[cfg(target_os = "linux")]
+            if let Some(rec_state) = app.try_state::<AudioRecorderState>() {
+                if let Ok(mut guard) = rec_state.recordings_dir.lock() {
+                    *guard = Some(app_data_dir.join("recordings"));
+                }
+            }
 
             let port = if is_dev {
                 4300
@@ -935,10 +1103,10 @@ pub fn run() {
                 }
             });
 
-            // Backup HTTP health poll and 30s timeout guard
+            // Backup HTTP health poll and 30s timeout guard (runs on blocking pool so async workers never stall)
             let ready_for_poll = Arc::clone(&ready_flag);
             let logs_for_poll = Arc::clone(&log_ring);
-            tauri::async_runtime::spawn(async move {
+            tauri::async_runtime::spawn_blocking(move || {
                 let deadline = Instant::now() + Duration::from_secs(30);
                 while !ready_for_poll.load(Ordering::SeqCst) {
                     if Instant::now() >= deadline {
@@ -972,6 +1140,7 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+            #[cfg(target_os = "linux")]
             if let Some(rec_state) = app_handle.try_state::<AudioRecorderState>() {
                 if let Ok(mut guard) = rec_state.active.lock() {
                     if let Some(mut rec) = guard.take() {
@@ -983,4 +1152,119 @@ pub fn run() {
             shutdown_sidecar(app_handle);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_external_url;
+
+    #[test]
+    fn allows_http_https_and_mailto_urls() {
+        assert_eq!(
+            validate_external_url("https://example.com/path?a=1")
+                .unwrap()
+                .as_str(),
+            "https://example.com/path?a=1"
+        );
+        assert_eq!(
+            validate_external_url("  HTTP://127.0.0.1:8080/test  ")
+                .unwrap()
+                .scheme(),
+            "http"
+        );
+        assert_eq!(
+            validate_external_url("mailto:user@example.com")
+                .unwrap()
+                .as_str(),
+            "mailto:user@example.com"
+        );
+    }
+
+    #[test]
+    fn rejects_disallowed_and_malformed_urls() {
+        assert!(validate_external_url("file:///etc/passwd").is_err());
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("smb://evil.local/share").is_err());
+        assert!(validate_external_url("data:text/html,<h1>hi</h1>").is_err());
+        assert!(validate_external_url("ftp://example.com/file").is_err());
+        assert!(validate_external_url("not a url").is_err());
+        assert!(validate_external_url("").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    mod linux_audio_recording_tests {
+        use super::super::{
+            create_private_recording_file, ensure_private_recording_dir,
+            generate_launch_secret, select_audio_recording_dir,
+        };
+        use std::fs;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::path::{Path, PathBuf};
+
+        struct TempCleanup(PathBuf);
+        impl Drop for TempCleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn make_test_root(label: &str) -> TempCleanup {
+            let root = std::env::temp_dir().join(format!(
+                "blombrain-unit-{label}-{}",
+                &generate_launch_secret()[..12]
+            ));
+            fs::create_dir_all(&root).unwrap();
+            TempCleanup(root)
+        }
+
+        #[test]
+        fn select_audio_recording_dir_prefers_configured_and_requires_private_base() {
+            let configured = Path::new("/home/user/.local/share/app.blombrain.desktop/recordings");
+            let fallback = Path::new("/home/user/.cache/app.blombrain.desktop");
+
+            assert_eq!(
+                select_audio_recording_dir(Some(configured), Some(fallback)).unwrap(),
+                configured
+            );
+            assert_eq!(
+                select_audio_recording_dir(None, Some(fallback)).unwrap(),
+                fallback.join("recordings")
+            );
+            assert!(select_audio_recording_dir(None, None).is_err());
+        }
+
+        #[test]
+        fn ensure_private_recording_dir_enforces_0700_and_rejects_symlinks() {
+            let root = make_test_root("dir");
+            let rec_dir = root.0.join("nested/recordings");
+            ensure_private_recording_dir(&rec_dir).unwrap();
+
+            let mode = fs::metadata(&rec_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+
+            let real_target = root.0.join("real-target");
+            fs::create_dir_all(&real_target).unwrap();
+            let link_path = root.0.join("symlink-dir");
+            symlink(&real_target, &link_path).unwrap();
+
+            let err = ensure_private_recording_dir(&link_path).unwrap_err();
+            assert!(err.contains("symlink"));
+        }
+
+        #[test]
+        fn create_private_recording_file_enforces_0600_and_blocks_overwrite() {
+            let root = make_test_root("file");
+            let rec_dir = root.0.join("recordings");
+            ensure_private_recording_dir(&rec_dir).unwrap();
+
+            let wav_path = create_private_recording_file(&rec_dir, "sample.wav").unwrap();
+            assert_eq!(wav_path.parent(), Some(rec_dir.as_path()));
+            assert!(wav_path.is_file());
+
+            let mode = fs::metadata(&wav_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            assert!(create_private_recording_file(&rec_dir, "sample.wav").is_err());
+        }
+    }
 }

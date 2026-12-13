@@ -67,7 +67,7 @@ async function main() {
   }
 
   const rootPkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf-8"));
-  const appVersion = String(rootPkg.version || "0.8.6");
+  const appVersion = String(rootPkg.version || "0.9.0");
 
   console.log(`[sidecar] Bundling backend v${appVersion} with esbuild -> CJS...`);
   await build({

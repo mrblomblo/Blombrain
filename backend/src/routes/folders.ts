@@ -7,6 +7,32 @@ import {
   validateWorkspaceDirectory,
 } from "../services/builtinTools/tools/workspaceUtils.js";
 import { deleteCommandRulesByScope } from "../services/commandAllowlist.js";
+import {
+  idParamSchema,
+  nonEmptyTrimmedString,
+  parseWithSchema,
+  workspaceApprovalModeSchema,
+  z,
+} from "../utils/validation.js";
+
+const folderIdParamSchema = idParamSchema("folder ID");
+
+const folderCreateBodySchema = z.object({
+  name: nonEmptyTrimmedString("Folder name"),
+  description: z.string().nullable().optional(),
+  workspacePath: z.string().nullable().optional(),
+  workspaceWriteEnabled: z.boolean().optional(),
+  workspaceApprovalMode: workspaceApprovalModeSchema.optional(),
+});
+
+const folderUpdateBodySchema = z.object({
+  name: nonEmptyTrimmedString("Folder name").optional(),
+  description: z.string().nullable().optional(),
+  isExpanded: z.boolean().optional(),
+  workspacePath: z.string().nullable().optional(),
+  workspaceWriteEnabled: z.boolean().optional(),
+  workspaceApprovalMode: workspaceApprovalModeSchema.optional(),
+});
 
 function rowToFolder(row: FolderRow): FolderOut {
   return {
@@ -33,17 +59,10 @@ export async function foldersRoutes(app: FastifyInstance) {
 
   /** POST /api/folders -- create a new folder. */
   app.post("/api/folders", async (req: FastifyRequest, reply: FastifyReply) => {
-    const body = (req.body ?? {}) as {
-      name?: string;
-      description?: string;
-      workspacePath?: string | null;
-      workspaceWriteEnabled?: boolean;
-      workspaceApprovalMode?: WorkspaceApprovalMode;
-    };
-    const name = typeof body.name === "string" ? body.name.trim() : "";
-    if (!name) {
-      return reply.code(400).send({ error: { message: "Folder name is required." } });
-    }
+    const body = parseWithSchema(folderCreateBodySchema, req.body, reply);
+    if (!body) return;
+
+    const name = body.name;
     const description = typeof body.description === "string" ? body.description.trim() : "";
 
     let workspacePath: string | null = null;
@@ -56,7 +75,9 @@ export async function foldersRoutes(app: FastifyInstance) {
       }
       workspacePath = check.realPath;
       workspaceWriteEnabled = body.workspaceWriteEnabled ? 1 : 0;
-      workspaceApprovalMode = normalizeApprovalMode(body.workspaceApprovalMode, { allowNever: false });
+      workspaceApprovalMode = normalizeApprovalMode(body.workspaceApprovalMode, {
+        allowNever: false,
+      });
     }
 
     const now = Date.now();
@@ -72,28 +93,27 @@ export async function foldersRoutes(app: FastifyInstance) {
 
   /** PATCH /api/folders/:id -- update folder name, description, workspace, or expanded state. */
   app.patch("/api/folders/:id", async (req: FastifyRequest, reply: FastifyReply) => {
-    const { id } = req.params as { id: string };
+    const params = parseWithSchema(folderIdParamSchema, req.params, reply);
+    if (!params) return;
+    const { id } = params;
+
     const existing = db.prepare<[string], FolderRow>("SELECT * FROM folders WHERE id = ?").get(id);
     if (!existing) {
       return reply.code(404).send({ error: { message: `Folder "${id}" not found.` } });
     }
 
-    const body = (req.body ?? {}) as {
-      name?: string;
-      description?: string;
-      isExpanded?: boolean;
-      workspacePath?: string | null;
-      workspaceWriteEnabled?: boolean;
-      workspaceApprovalMode?: WorkspaceApprovalMode;
-    };
+    const body = parseWithSchema(
+      folderUpdateBodySchema,
+      req.body === undefined ? {} : req.body,
+      reply
+    );
+    if (!body) return;
 
-    const nextName =
-      body.name !== undefined ? body.name.trim() : existing.name;
-    if (!nextName) {
-      return reply.code(400).send({ error: { message: "Folder name cannot be empty." } });
-    }
+    const nextName = body.name !== undefined ? body.name : existing.name;
     const nextDescription =
-      body.description !== undefined ? body.description.trim() : existing.description;
+      body.description !== undefined
+        ? (typeof body.description === "string" ? body.description.trim() : "")
+        : existing.description;
     const nextExpanded =
       body.isExpanded !== undefined ? (body.isExpanded ? 1 : 0) : existing.is_expanded;
 
@@ -102,12 +122,12 @@ export async function foldersRoutes(app: FastifyInstance) {
     let nextApprovalMode = normalizeApprovalMode(existing.workspace_approval_mode, { allowNever: false });
 
     if (body.workspacePath !== undefined) {
-      if (body.workspacePath === null || !String(body.workspacePath).trim()) {
+      if (body.workspacePath === null || !body.workspacePath.trim()) {
         nextWorkspacePath = null;
         nextWorkspaceWrite = 0;
         nextApprovalMode = "auto";
       } else {
-        const check = validateWorkspaceDirectory(String(body.workspacePath));
+        const check = validateWorkspaceDirectory(body.workspacePath);
         if (!check.ok) {
           return reply.code(400).send({ error: { message: check.error } });
         }
@@ -116,7 +136,9 @@ export async function foldersRoutes(app: FastifyInstance) {
           nextWorkspaceWrite = body.workspaceWriteEnabled ? 1 : 0;
         }
         if (body.workspaceApprovalMode !== undefined) {
-          nextApprovalMode = normalizeApprovalMode(body.workspaceApprovalMode, { allowNever: false });
+          nextApprovalMode = normalizeApprovalMode(body.workspaceApprovalMode, {
+            allowNever: false,
+          });
         }
       }
     } else {
@@ -124,7 +146,9 @@ export async function foldersRoutes(app: FastifyInstance) {
         nextWorkspaceWrite = nextWorkspacePath ? (body.workspaceWriteEnabled ? 1 : 0) : 0;
       }
       if (body.workspaceApprovalMode !== undefined) {
-        nextApprovalMode = normalizeApprovalMode(body.workspaceApprovalMode, { allowNever: false });
+        nextApprovalMode = normalizeApprovalMode(body.workspaceApprovalMode, {
+          allowNever: false,
+        });
       }
     }
 
@@ -146,7 +170,10 @@ export async function foldersRoutes(app: FastifyInstance) {
 
   /** DELETE /api/folders/:id -- delete folder and unfile its conversations. */
   app.delete("/api/folders/:id", async (req: FastifyRequest, reply: FastifyReply) => {
-    const { id } = req.params as { id: string };
+    const params = parseWithSchema(folderIdParamSchema, req.params, reply);
+    if (!params) return;
+    const { id } = params;
+
     const existing = db.prepare<[string], FolderRow>("SELECT * FROM folders WHERE id = ?").get(id);
     if (!existing) {
       return reply.code(404).send({ error: { message: `Folder "${id}" not found.` } });

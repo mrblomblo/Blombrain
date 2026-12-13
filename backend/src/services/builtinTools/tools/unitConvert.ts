@@ -177,7 +177,7 @@ function canonicalUnit(unit: string, category: string): string {
 
   const lower = raw.toLowerCase();
 
-  return unitAliases[lower] ?? lower;
+  return Object.hasOwn(unitAliases, lower) ? unitAliases[lower] : lower;
 }
 
 function convertTemperature(value: number, from: string, to: string): number {
@@ -281,7 +281,7 @@ export const unitConvertTool: BuiltInToolDefinition = {
         };
       }
 
-      const table = unitTables[category];
+      const table = Object.hasOwn(unitTables, category) ? unitTables[category] : undefined;
 
       if (!table) {
         return {
@@ -303,7 +303,7 @@ export const unitConvertTool: BuiltInToolDefinition = {
       const from = canonicalUnit(fromRaw, category);
       const to = canonicalUnit(toRaw, category);
 
-      if (!(from in table)) {
+      if (!Object.hasOwn(table, from)) {
         return {
           content: JSON.stringify(
             {
@@ -317,7 +317,7 @@ export const unitConvertTool: BuiltInToolDefinition = {
         };
       }
 
-      if (!(to in table)) {
+      if (!Object.hasOwn(table, to)) {
         return {
           content: JSON.stringify(
             {

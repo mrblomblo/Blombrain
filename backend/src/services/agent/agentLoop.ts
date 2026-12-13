@@ -63,6 +63,7 @@ export interface RunAgentLoopOptions {
   builtInCtx: BuiltInToolContext;
   mcpTools: McpToolDefinition[];
   contextLimit: number | null;
+  getContextLimit?: () => number | null;
   completionReserve?: number;
   overflowBehavior?: string;
   maxToolRounds: number;
@@ -72,7 +73,7 @@ export interface RunAgentLoopOptions {
     enabled: boolean;
     sensitivity: LoopDetectionSensitivity;
   };
-  /** Manual "break the loop" handle; requesting it aborts the current pass and forces a final report. */
+  /** Manual loop-recovery handle; requesting it aborts and discards the current pass, then retries with tools enabled and a recovery nudge. */
   interrupt?: RunInterruptHandle;
   abortController: AbortController;
   getAbortReason?: () => "stopped_by_user" | "timeout" | "cancelled" | null;
@@ -383,6 +384,13 @@ export async function runAgentLoop(opts: RunAgentLoopOptions): Promise<RunAgentL
 
   try {
     while (!abortController.signal.aborted) {
+      if (opts.getContextLimit) {
+        const latestLimit = opts.getContextLimit();
+        if (typeof latestLimit === "number" && latestLimit > 0) {
+          effectiveContextLimit = latestLimit;
+        }
+      }
+
       // Compact stale tool outputs when nearing context budget
       if (effectiveContextLimit && effectiveContextLimit > 0 && overflowBehavior !== "stop") {
         const safetyReserve = Math.max(256, Math.ceil(effectiveContextLimit * 0.1));
@@ -644,6 +652,7 @@ export async function runAgentLoop(opts: RunAgentLoopOptions): Promise<RunAgentL
           toolDefinitions.map((t) => t?.function?.name).filter(Boolean)
         );
         const fallbackCalls: any[] = [];
+        const hadThinkInPassContent = /<(?:think|thought|reason|reasoning)>/i.test(pass.content);
         if (pass.content) {
           const fallback = extractTextToolCalls(pass.content, allowedNames);
           if (fallback.toolCalls.length > 0) {
@@ -653,12 +662,14 @@ export async function runAgentLoop(opts: RunAgentLoopOptions): Promise<RunAgentL
             pass.content = fallback.cleanContent;
           }
         }
-        if (pass.reasoning) {
+        if (pass.reasoning && !hadThinkInPassContent) {
           const fallback = extractTextToolCalls(pass.reasoning, allowedNames);
           if (fallback.toolCalls.length > 0) {
             fallbackCalls.push(...fallback.toolCalls);
             pass.reasoning = fallback.cleanContent;
           }
+        } else if (pass.reasoning && fallbackCalls.length > 0) {
+          pass.reasoning = extractTextToolCalls(pass.reasoning, allowedNames).cleanContent;
         }
         if (fallbackCalls.length > 0) {
           pass.toolCalls = fallbackCalls;

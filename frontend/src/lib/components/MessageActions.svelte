@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import {
     Copy,
     Pencil,
@@ -9,6 +10,7 @@
     ChevronDown,
     Volume2,
     Square,
+    Loader2,
   } from "@lucide/svelte";
   import type { ChatMessage } from "../types";
   import { chatStore } from "../stores/chat.svelte";
@@ -36,13 +38,17 @@
   let isLoadingTts = $state(false);
   let activeAudio: HTMLAudioElement | null = null;
   let activeAudioUrl: string | null = null;
+  let ttsGeneration = 0;
 
   function stopSpeaking() {
+    ttsGeneration++;
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       try { window.speechSynthesis.cancel(); } catch { }
     }
     if (activeAudio) {
       try { activeAudio.pause(); } catch { }
+      activeAudio.onended = null;
+      activeAudio.onerror = null;
       activeAudio = null;
     }
     if (activeAudioUrl) {
@@ -52,6 +58,10 @@
     isSpeaking = false;
     isLoadingTts = false;
   }
+
+  onDestroy(() => {
+    stopSpeaking();
+  });
 
   async function handleToggleSpeak() {
     if (isSpeaking || isLoadingTts) {
@@ -71,6 +81,7 @@
       "speechSynthesis" in window
     ) {
       try {
+        const gen = ++ttsGeneration;
         window.speechSynthesis.cancel();
         const utterance = new SpeechSynthesisUtterance(cleanText);
         if (settingsStore.ttsVoice) {
@@ -80,10 +91,14 @@
           if (matchVoice) utterance.voice = matchVoice;
         }
         utterance.onend = () => {
-          isSpeaking = false;
+          if (gen === ttsGeneration) {
+            isSpeaking = false;
+          }
         };
         utterance.onerror = () => {
-          isSpeaking = false;
+          if (gen === ttsGeneration) {
+            isSpeaking = false;
+          }
         };
         isSpeaking = true;
         window.speechSynthesis.speak(utterance);
@@ -93,19 +108,30 @@
       }
     }
 
+    const gen = ++ttsGeneration;
     isLoadingTts = true;
     try {
       const blob = await synthesizeSpeechAudio(cleanText);
+      if (gen !== ttsGeneration) return;
       const url = URL.createObjectURL(blob);
+      if (gen !== ttsGeneration) {
+        URL.revokeObjectURL(url);
+        return;
+      }
       activeAudioUrl = url;
       const audio = new Audio(url);
       activeAudio = audio;
-      audio.onended = () => stopSpeaking();
-      audio.onerror = () => stopSpeaking();
+      audio.onended = () => {
+        if (gen === ttsGeneration) stopSpeaking();
+      };
+      audio.onerror = () => {
+        if (gen === ttsGeneration) stopSpeaking();
+      };
       isLoadingTts = false;
       isSpeaking = true;
       await audio.play();
     } catch (err) {
+      if (gen !== ttsGeneration) return;
       console.error("[TTS] Speech synthesis failed:", err);
       stopSpeaking();
     }
@@ -135,6 +161,7 @@
     }
     function handleKeydown(e: KeyboardEvent) {
       if (e.key === "Escape") {
+        e.stopPropagation();
         showRegenModels = false;
         showCopyMenu = false;
       }
@@ -205,7 +232,7 @@
       disabled={chatStore.isStreaming}
       aria-label="Copy markdown"
       title="Copy Markdown"
-      class="flex h-5 w-5 items-center justify-center rounded-l-md text-fg-muted transition-colors cursor-pointer hover:bg-bg-hover hover:text-fg disabled:opacity-30 disabled:pointer-events-none"
+      class="flex h-6 w-6 items-center justify-center rounded-l-md text-fg-muted transition-colors cursor-pointer hover:bg-bg-hover hover:text-fg disabled:opacity-30 disabled:pointer-events-none"
     >
       {#if copied}
         <Check size={13} class="text-success" />
@@ -221,7 +248,7 @@
       aria-haspopup="menu"
       aria-expanded={showCopyMenu}
       title="Copy options..."
-      class="flex h-5 w-3.5 items-center justify-center rounded-r-md text-fg-subtle transition-colors cursor-pointer hover:bg-bg-hover hover:text-fg disabled:opacity-30 disabled:pointer-events-none"
+      class="flex h-6 w-6 items-center justify-center rounded-r-md text-fg-subtle transition-colors cursor-pointer hover:bg-bg-hover hover:text-fg disabled:opacity-30 disabled:pointer-events-none"
     >
       <ChevronDown size={10} />
     </button>
@@ -269,7 +296,7 @@
     disabled={chatStore.isStreaming}
     aria-label="Edit message"
     title="Edit"
-    class="flex h-5 w-5 items-center justify-center rounded-md text-fg-muted transition-colors cursor-pointer hover:bg-bg-hover hover:text-fg disabled:opacity-30 disabled:pointer-events-none"
+    class="flex h-6 w-6 items-center justify-center rounded-md text-fg-muted transition-colors cursor-pointer hover:bg-bg-hover hover:text-fg disabled:opacity-30 disabled:pointer-events-none"
   >
     <Pencil size={13} />
   </button>
@@ -283,7 +310,7 @@
         disabled={chatStore.isStreaming}
         aria-label="Regenerate response"
         title="Regenerate"
-        class="flex h-5 w-5 items-center justify-center rounded-l-md text-fg-muted transition-colors cursor-pointer hover:bg-bg-hover hover:text-fg disabled:opacity-30 disabled:pointer-events-none"
+        class="flex h-6 w-6 items-center justify-center rounded-l-md text-fg-muted transition-colors cursor-pointer hover:bg-bg-hover hover:text-fg disabled:opacity-30 disabled:pointer-events-none"
       >
         <RotateCw size={13} />
       </button>
@@ -295,7 +322,7 @@
         aria-haspopup="listbox"
         aria-expanded={showRegenModels}
         title="Regenerate with model..."
-        class="flex h-5 w-3.5 items-center justify-center rounded-r-md text-fg-subtle transition-colors cursor-pointer hover:bg-bg-hover hover:text-fg disabled:opacity-30 disabled:pointer-events-none"
+        class="flex h-6 w-6 items-center justify-center rounded-r-md text-fg-subtle transition-colors cursor-pointer hover:bg-bg-hover hover:text-fg disabled:opacity-30 disabled:pointer-events-none"
       >
         <ChevronDown size={10} />
       </button>
@@ -340,7 +367,7 @@
       disabled={chatStore.isStreaming}
       aria-label="Continue response"
       title={isLast ? "Continue Response" : "Continue Response in New Branch"}
-      class="flex h-5 w-5 items-center justify-center rounded-md text-fg-muted transition-colors cursor-pointer hover:bg-bg-hover hover:text-fg disabled:opacity-30 disabled:pointer-events-none"
+      class="flex h-6 w-6 items-center justify-center rounded-md text-fg-muted transition-colors cursor-pointer hover:bg-bg-hover hover:text-fg disabled:opacity-30 disabled:pointer-events-none"
     >
       <Play size={13} />
     </button>
@@ -352,12 +379,12 @@
       disabled={chatStore.isStreaming}
       aria-label={isSpeaking ? "Stop reading aloud" : "Read response aloud (TTS)"}
       title={isSpeaking ? "Stop reading aloud" : "Read Aloud (TTS)"}
-      class="flex h-5 w-5 items-center justify-center rounded-md transition-colors cursor-pointer hover:bg-bg-hover disabled:opacity-30 disabled:pointer-events-none {isSpeaking
+      class="flex h-6 w-6 items-center justify-center rounded-md transition-colors cursor-pointer hover:bg-bg-hover disabled:opacity-30 disabled:pointer-events-none {isSpeaking
         ? 'text-accent'
         : 'text-fg-muted hover:text-fg'}"
     >
       {#if isLoadingTts}
-        <span class="animate-spin text-[10px]">⟳</span>
+        <Loader2 size={11} class="animate-spin" />
       {:else if isSpeaking}
         <Square size={11} />
       {:else}
@@ -373,7 +400,7 @@
     disabled={chatStore.isStreaming}
     aria-label="Delete message"
     title="Delete"
-    class="flex h-5 w-5 items-center justify-center rounded-md text-fg-muted transition-colors cursor-pointer hover:bg-bg-hover hover:text-danger disabled:opacity-30 disabled:pointer-events-none"
+    class="flex h-6 w-6 items-center justify-center rounded-md text-fg-muted transition-colors cursor-pointer hover:bg-bg-hover hover:text-danger disabled:opacity-30 disabled:pointer-events-none"
   >
     <Trash2 size={13} />
   </button>

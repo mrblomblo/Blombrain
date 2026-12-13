@@ -317,11 +317,10 @@ class MathExpressionParser {
   }
 
   private callFunction(name: string, args: number[]): number {
-    const spec = mathFunctions[name];
-
-    if (!spec) {
+    if (!Object.hasOwn(mathFunctions, name)) {
       throw new Error(`Unknown function '${name}'.`);
     }
+    const spec = mathFunctions[name];
 
     if (args.length < spec.minArgs || args.length > spec.maxArgs) {
       const expected =

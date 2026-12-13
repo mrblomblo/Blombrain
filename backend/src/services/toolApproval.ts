@@ -103,6 +103,21 @@ export function resolveToolApproval(
   return true;
 }
 
+export function clearPendingApprovalsForConversation(conversationId: string): number {
+  if (!conversationId) return 0;
+  const matching: PendingToolApproval[] = [];
+  for (const entry of pendingApprovals.values()) {
+    if (entry.conversationId === conversationId) {
+      matching.push(entry);
+    }
+  }
+  for (const entry of matching) {
+    pendingApprovals.delete(entry.callId);
+    entry.resolve({ decision: "rejected" });
+  }
+  return matching.length;
+}
+
 export interface RequestToolApprovalParams {
   conversationId?: string;
   folderId?: string | null;

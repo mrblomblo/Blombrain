@@ -2,11 +2,14 @@
   import { chatStore } from "../stores/chat.svelte";
   import { desktopWindow } from "../stores/window.svelte";
   import { serveUploadUrl, fetchUploadViewUrl, fetchUploadText, triggerDownload } from "../api";
-  import { X, Download, FileText, ExternalLink } from "@lucide/svelte";
+  import { X, Download, FileText, ExternalLink, Loader2 } from "@lucide/svelte";
   import { fade, scale } from "svelte/transition";
   import hljs from "highlight.js";
 
   let attachment = $derived(chatStore.selectedAttachment);
+  let dialogEl: HTMLDivElement | undefined = $state();
+  let previousFocusedElement: HTMLElement | null = null;
+  let wasOpen = false;
 
   let textContent = $state<string | null>(null);
   let highlightedHtml = $state<string | null>(null);
@@ -84,26 +87,45 @@
     return att.mimeType.startsWith("image/") || att.mimeType.startsWith("video/") || att.mimeType.startsWith("audio/");
   }
 
+  let textFetchSeq = 0;
+
   $effect(() => {
     const att = chatStore.selectedAttachment;
+    const reqId = ++textFetchSeq;
+    let cancelled = false;
+
     showExtractedPdfText = false;
     if (!att || isMediaAttachment(att)) {
       textContent = null;
       highlightedHtml = null;
       isLoadingText = false;
       isBinary = false;
-      return;
+      return () => {
+        cancelled = true;
+      };
     }
 
     // Fetch extracted text / binary status for non-media files
+    textContent = null;
+    highlightedHtml = null;
     isLoadingText = true;
     isBinary = false;
 
-    fetchUploadText(att.id)
+    const targetId = att.id;
+    const targetName = att.originalName;
+
+    fetchUploadText(targetId)
       .then((res) => {
+        if (
+          cancelled ||
+          reqId !== textFetchSeq ||
+          chatStore.selectedAttachment?.id !== targetId
+        ) {
+          return;
+        }
         isBinary = Boolean(res.isBinary);
         textContent = res.text;
-        if (res.text && isCodeFile(att.originalName) && res.text.length < 100_000) {
+        if (res.text && isCodeFile(targetName) && res.text.length < 100_000) {
           try {
             const hl = hljs.highlightAuto(res.text);
             highlightedHtml = hl.value;
@@ -115,13 +137,31 @@
         }
       })
       .catch((err) => {
+        if (
+          cancelled ||
+          reqId !== textFetchSeq ||
+          chatStore.selectedAttachment?.id !== targetId
+        ) {
+          return;
+        }
         console.error("[AttachmentModal] failed to fetch text:", err);
         textContent = "Failed to load attachment content.";
         highlightedHtml = null;
       })
       .finally(() => {
+        if (
+          cancelled ||
+          reqId !== textFetchSeq ||
+          chatStore.selectedAttachment?.id !== targetId
+        ) {
+          return;
+        }
         isLoadingText = false;
       });
+
+    return () => {
+      cancelled = true;
+    };
   });
 
   function close() {
@@ -132,6 +172,87 @@
     if (attachment) {
       return desktopWindow.registerActiveModal();
     }
+  });
+
+  $effect(() => {
+    const isOpen = Boolean(attachment);
+    if (isOpen && !wasOpen) {
+      wasOpen = true;
+      if (typeof document !== "undefined") {
+        previousFocusedElement = document.activeElement as HTMLElement | null;
+      }
+      requestAnimationFrame(() => {
+        if (
+          dialogEl &&
+          typeof document !== "undefined" &&
+          !dialogEl.contains(document.activeElement)
+        ) {
+          dialogEl.focus();
+        }
+      });
+    } else if (!isOpen && wasOpen) {
+      wasOpen = false;
+      const toRestore = previousFocusedElement;
+      previousFocusedElement = null;
+      requestAnimationFrame(() => {
+        if (toRestore && typeof toRestore.focus === "function" && toRestore.isConnected) {
+          toRestore.focus();
+        }
+      });
+    }
+  });
+
+  function getFocusableElements(container: HTMLElement): HTMLElement[] {
+    const selector = [
+      'a[href]',
+      'button:not([disabled])',
+      'input:not([disabled])',
+      'select:not([disabled])',
+      'textarea:not([disabled])',
+      'iframe',
+      'audio[controls]',
+      'video[controls]',
+      '[tabindex]:not([tabindex="-1"])',
+    ].join(", ");
+    return Array.from(container.querySelectorAll<HTMLElement>(selector)).filter(
+      (el) => el.offsetParent !== null || el.getClientRects().length > 0,
+    );
+  }
+
+  $effect(() => {
+    if (!attachment) return;
+    function handleDocumentKeydown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        close();
+        return;
+      }
+      if (e.key === "Tab" && dialogEl) {
+        const focusable = getFocusableElements(dialogEl);
+        if (focusable.length === 0) {
+          e.preventDefault();
+          dialogEl.focus();
+          return;
+        }
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (e.shiftKey) {
+          if (!active || !dialogEl.contains(active) || active === first || active === dialogEl) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else {
+          if (!active || !dialogEl.contains(active) || active === last) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
+      }
+    }
+    document.addEventListener("keydown", handleDocumentKeydown);
+    return () => document.removeEventListener("keydown", handleDocumentKeydown);
   });
 
   async function handleOpenRawInBrowser() {
@@ -145,15 +266,7 @@
       downloadError = `Failed to open in browser: ${(err as Error).message}`;
     }
   }
-
-  function handleKeydown(e: KeyboardEvent) {
-    if (e.key === "Escape") {
-      close();
-    }
-  }
 </script>
-
-<svelte:window onkeydown={handleKeydown} />
 
 {#if attachment}
   <!-- Backdrop -->
@@ -168,15 +281,19 @@
   >
     <!-- Modal Card -->
     <!-- svelte-ignore a11y_click_events_have_key_events -->
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
+      bind:this={dialogEl}
+      role="dialog"
+      aria-modal="true"
+      aria-label={attachment.originalName}
+      tabindex="-1"
       transition:scale={{ start: 0.95, duration: 150 }}
       onclick={(e) => e.stopPropagation()}
-      class="relative flex flex-col w-full max-w-4xl max-h-[min(90vh,100%)] rounded-2xl border border-line bg-bg shadow-2xl overflow-hidden"
+      class="relative flex flex-col w-full max-w-4xl max-h-[min(90dvh,100%)] rounded-2xl border border-line bg-bg shadow-2xl overflow-hidden focus:outline-none"
     >
       <!-- Header -->
       <div
-        class="flex items-center justify-between border-b border-line px-5 py-3.5 bg-bg-elevated/80 shrink-0"
+        class="flex items-center justify-between gap-2 border-b border-line px-5 py-3.5 bg-bg-elevated/80 shrink-0"
       >
         <div class="flex items-center gap-3 min-w-0">
           <div
@@ -188,14 +305,14 @@
             <h3 class="text-sm font-semibold text-fg truncate">
               {attachment.originalName}
             </h3>
-            <p class="text-[11px] font-mono text-fg-subtle">
+            <p class="text-[11px] font-mono text-fg-subtle truncate">
               {attachment.mimeType} • {(attachment.sizeBytes / 1024).toFixed(1)}
               KB
             </p>
           </div>
         </div>
 
-        <div class="flex items-center gap-2">
+        <div class="flex items-center gap-2 shrink-0">
           {#if isPdf && textContent}
             <button
               type="button"
@@ -238,6 +355,7 @@
               target="_blank"
               rel="noopener noreferrer"
               title="Open raw file in new tab"
+              aria-label="Open raw file in new tab"
               class="flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-bg text-fg-muted transition-colors hover:bg-bg-hover hover:text-fg"
             >
               <ExternalLink size={14} />
@@ -247,7 +365,7 @@
             type="button"
             onclick={close}
             aria-label="Close modal"
-            class="flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-bg text-fg-muted transition-colors hover:bg-bg-hover hover:text-fg"
+            class="flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-bg text-fg-muted transition-colors hover:bg-bg-hover hover:text-fg cursor-pointer"
           >
             <X size={16} />
           </button>
@@ -267,13 +385,13 @@
               <iframe
                 src={serveUploadUrl(attachment.id)}
                 title={attachment.originalName}
-                class="w-full h-[75vh] border-0 bg-bg-inset"
+                class="w-full h-[75dvh] border-0 bg-bg-inset"
               ></iframe>
             {:else if isLoadingText}
               <div
                 class="flex h-48 w-full items-center justify-center gap-2 text-xs text-fg-muted font-mono"
               >
-                <span class="animate-spin text-accent text-base">⟳</span>
+                <Loader2 size={16} class="animate-spin text-accent" />
                 Loading file contents…
               </div>
             {:else if highlightedHtml}
@@ -305,7 +423,7 @@
               <img
                 src={serveUploadUrl(attachment.id)}
                 alt={attachment.originalName}
-                class="max-h-[75vh] max-w-full m-6 rounded-xl object-contain shadow-md border border-line"
+                class="max-h-[75dvh] max-w-full m-6 rounded-xl object-contain shadow-md border border-line"
               />
             </div>
           {:else if attachment.mimeType.startsWith("video/")}
@@ -316,7 +434,7 @@
               <video
                 controls
                 src={serveUploadUrl(attachment.id)}
-                class="max-h-[75vh] max-w-full m-6 rounded-xl border border-line shadow-md"
+                class="max-h-[75dvh] max-w-full m-6 rounded-xl border border-line shadow-md"
               ></video>
             </div>
           {:else if attachment.mimeType.startsWith("audio/")}

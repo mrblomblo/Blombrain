@@ -19,6 +19,7 @@
     }
     function handleEscape(e: KeyboardEvent) {
       if (e.key === "Escape") {
+        e.stopPropagation();
         showPopover = false;
       }
     }
@@ -48,18 +49,23 @@
     <button
       type="button"
       onclick={() => (showPopover = !showPopover)}
-      onmouseenter={() => (showPopover = true)}
-      onmouseleave={() => (showPopover = false)}
+      onpointerenter={(e) => {
+        if (e.pointerType === "mouse") showPopover = true;
+      }}
+      onpointerleave={(e) => {
+        if (e.pointerType === "mouse") showPopover = false;
+      }}
       aria-label="Generation details and statistics"
       aria-expanded={showPopover}
-      class="flex h-6 w-6 items-center justify-center rounded text-fg-subtle transition-colors hover:bg-bg-hover hover:text-fg"
+      class="flex h-7 w-7 items-center justify-center rounded text-fg-subtle transition-colors hover:bg-bg-hover hover:text-fg cursor-pointer"
     >
       <Info size={13} />
     </button>
 
     {#if showPopover}
       <div
-        class="absolute bottom-full left-1/2 mb-1.5 -translate-x-1/2 z-30 min-w-44 rounded-lg border border-line bg-bg-elevated p-2.5 shadow-xl text-[11px] font-mono text-fg font-normal whitespace-nowrap pointer-events-none"
+        role="tooltip"
+        class="absolute bottom-full left-1/2 mb-1.5 -translate-x-1/2 z-30 min-w-44 max-w-[calc(100vw-1rem)] rounded-lg border border-line bg-bg-elevated p-2.5 shadow-xl text-[11px] font-mono text-fg font-normal whitespace-normal sm:whitespace-nowrap"
       >
         <div class="flex items-center justify-between gap-4 py-0.5">
           <span class="text-fg-muted">Prompt tokens:</span>

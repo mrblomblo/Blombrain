@@ -42,7 +42,7 @@ export const ollamaAdapter: ApiAdapter = {
           } else if (part?.type === "image_url" && typeof part.image_url?.url === "string") {
             const url = part.image_url.url;
             const commaIdx = url.indexOf(",");
-            if (url.startsWith("data:") && commaIdx !== -1) {
+            if (url.toLowerCase().startsWith("data:image/") && commaIdx !== -1) {
               images.push(url.slice(commaIdx + 1));
             }
           }
@@ -136,18 +136,17 @@ export const ollamaAdapter: ApiAdapter = {
     let buffer = "";
     const streamNonce = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 
-    return (chunk: Buffer | string): StreamEvent[] => {
-      const text = typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+    return (chunk: Buffer | string, flush = false): StreamEvent[] => {
+      const text =
+        typeof chunk === "string"
+          ? (flush ? decoder.decode() + chunk : chunk)
+          : decoder.decode(chunk, { stream: !flush });
       buffer += text;
 
       const events: StreamEvent[] = [];
       let lineIndex: number;
 
-      while ((lineIndex = buffer.indexOf("\n")) !== -1) {
-        const rawLine = buffer.slice(0, lineIndex).trim();
-        buffer = buffer.slice(lineIndex + 1);
-        if (!rawLine) continue;
-
+      const processLine = (rawLine: string) => {
         try {
           const parsed = JSON.parse(rawLine);
           const delta: string | undefined = parsed?.message?.content;
@@ -205,6 +204,18 @@ export const ollamaAdapter: ApiAdapter = {
         } catch {
           // Partial line
         }
+      };
+
+      while ((lineIndex = buffer.indexOf("\n")) !== -1) {
+        const rawLine = buffer.slice(0, lineIndex).trim();
+        buffer = buffer.slice(lineIndex + 1);
+        if (!rawLine) continue;
+        processLine(rawLine);
+      }
+
+      if (flush && buffer.trim().length > 0) {
+        processLine(buffer.trim());
+        buffer = "";
       }
 
       return events;

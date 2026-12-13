@@ -22,6 +22,7 @@
     UploadCloud,
   } from "@lucide/svelte";
   import { slide } from "svelte/transition";
+  import { toastStore } from "../../stores/toast.svelte";
 
   const queryClient = useQueryClient();
 
@@ -315,7 +316,7 @@
       }
       await queryClient.invalidateQueries({ queryKey: ["skills"] });
     } catch (err: any) {
-      alert("Failed to delete skill: " + (err?.message || String(err)));
+      toastStore.error("Failed to delete skill: " + (err?.message || String(err)));
     }
   }
 </script>
@@ -407,7 +408,7 @@
         <button
           type="button"
           onclick={() => (showManualPathInput = !showManualPathInput)}
-          class="text-xs text-fg-subtle hover:text-fg underline underline-offset-2"
+          class="cursor-pointer text-xs text-fg-subtle hover:text-fg underline underline-offset-2"
         >
           {showManualPathInput ? "Hide local server path input" : "Or enter local server path manually"}
         </button>

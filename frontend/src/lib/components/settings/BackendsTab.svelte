@@ -10,6 +10,7 @@
     Square,
     RotateCw,
     Terminal,
+    Loader2,
   } from "@lucide/svelte";
   import {
     fetchBackends,
@@ -315,62 +316,65 @@
             class:border-line={editingId !== b.id}
             class:opacity-70={!b.isEnabled}
           >
-            <div class="flex items-center gap-3">
-              <!-- Status dot -->
-              <span
-                class="h-2 w-2 shrink-0 rounded-full"
-                class:bg-success={b.status === "online"}
-                class:bg-danger={b.status === "offline"}
-                class:bg-fg-subtle={b.status === "unknown" || b.status === "disabled"}
-                title={b.status === "disabled" ? "Disabled" : b.status}
-                aria-hidden="true"
-              ></span>
-              <!-- Info -->
-              <div class="min-w-0 flex-1">
-                <p class="truncate font-medium text-fg">{b.name}</p>
-                <p class="truncate font-mono text-[11px] text-fg-subtle">
-                  {b.baseUrl}
-                </p>
-              </div>
-              {#key b.apiType}
-                {@const proto = protocolMap.get(b.apiType ?? "openai")}
+            <div class="flex flex-wrap sm:flex-nowrap items-center gap-x-3 gap-y-2">
+              <!-- Status dot + Info -->
+              <div class="flex min-w-0 flex-1 basis-48 items-center gap-3">
                 <span
-                  class="shrink-0 rounded bg-accent/15 px-1.5 py-0.5 font-sans text-[10px] text-accent font-medium"
+                  class="h-2 w-2 shrink-0 rounded-full"
+                  class:bg-success={b.status === "online"}
+                  class:bg-danger={b.status === "offline"}
+                  class:bg-fg-subtle={b.status === "unknown" || b.status === "disabled"}
+                  title={b.status === "disabled" ? "Disabled" : b.status}
+                  aria-hidden="true"
+                ></span>
+                <div class="min-w-0 flex-1">
+                  <p class="truncate font-medium text-fg">{b.name}</p>
+                  <p class="truncate font-mono text-[11px] text-fg-subtle">
+                    {b.baseUrl}
+                  </p>
+                </div>
+              </div>
+              <!-- Badges + Enable/disable + edit/delete -->
+              <div class="ml-auto flex max-w-full shrink-0 flex-wrap items-center gap-2 sm:ml-0">
+                {#key b.apiType}
+                  {@const proto = protocolMap.get(b.apiType ?? "openai")}
+                  <span
+                    class="shrink-0 rounded bg-accent/15 px-1.5 py-0.5 font-sans text-[10px] text-accent font-medium"
+                  >
+                    {proto?.badgeLabel || b.apiType || "OpenAI"}
+                  </span>
+                {/key}
+                <span
+                  class="max-w-full truncate rounded bg-bg px-1.5 py-0.5 font-mono text-[10px] text-fg-subtle"
                 >
-                  {proto?.badgeLabel || b.apiType || "OpenAI"}
+                  {b.prefix}:
                 </span>
-              {/key}
-              <span
-                class="shrink-0 rounded bg-bg px-1.5 py-0.5 font-mono text-[10px] text-fg-subtle"
-              >
-                {b.prefix}:
-              </span>
-              <!-- Enable/disable + edit/delete -->
-              <div class="flex shrink-0 items-center gap-1.5">
-                <ToggleSwitch
-                  checked={b.isEnabled}
-                  disabled={rowBusy || formBusy}
-                  label="Enable {b.name}"
-                  onchange={(checked) => handleToggleEnabled(b, checked)}
-                />
-                <button
-                  type="button"
-                  onclick={() => startEdit(b)}
-                  disabled={formBusy}
-                  aria-label="Edit {b.name}"
-                  class="flex h-7 w-7 items-center justify-center rounded-md text-fg-muted transition-colors cursor-pointer hover:bg-bg hover:text-fg disabled:pointer-events-none disabled:opacity-40"
-                >
-                  <Pencil size={13} />
-                </button>
-                <button
-                  type="button"
-                  onclick={() => handleDelete(b)}
-                  disabled={deletingId === b.id || formBusy}
-                  aria-label="Delete {b.name}"
-                  class="flex h-7 w-7 items-center justify-center rounded-md text-fg-muted transition-colors cursor-pointer hover:bg-bg hover:text-danger disabled:pointer-events-none disabled:opacity-40"
-                >
-                  <Trash2 size={13} />
-                </button>
+                <div class="flex shrink-0 items-center gap-1.5">
+                  <ToggleSwitch
+                    checked={b.isEnabled}
+                    disabled={rowBusy || formBusy}
+                    label="Enable {b.name}"
+                    onchange={(checked) => handleToggleEnabled(b, checked)}
+                  />
+                  <button
+                    type="button"
+                    onclick={() => startEdit(b)}
+                    disabled={formBusy}
+                    aria-label="Edit {b.name}"
+                    class="flex h-7 w-7 items-center justify-center rounded-md text-fg-muted transition-colors cursor-pointer hover:bg-bg hover:text-fg disabled:pointer-events-none disabled:opacity-40"
+                  >
+                    <Pencil size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    onclick={() => handleDelete(b)}
+                    disabled={deletingId === b.id || formBusy}
+                    aria-label="Delete {b.name}"
+                    class="flex h-7 w-7 items-center justify-center rounded-md text-fg-muted transition-colors cursor-pointer hover:bg-bg hover:text-danger disabled:pointer-events-none disabled:opacity-40"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -693,7 +697,7 @@
           </Button>
           <Button variant="accent" size="sm" type="submit" disabled={formBusy}>
             {#if formBusy}
-              <span class="animate-spin">⟳</span> Saving…
+              <Loader2 size={13} class="animate-spin" /> Saving…
             {:else}
               <Check size={13} />
               {formMode === "add" ? "Add" : "Save"}

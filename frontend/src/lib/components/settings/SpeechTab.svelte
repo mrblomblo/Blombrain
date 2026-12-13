@@ -75,7 +75,7 @@
         <div>
           <h3 class="text-sm font-semibold text-fg">Speech-to-Text (STT)</h3>
           <p class="text-xs text-fg-subtle">
-            Voice input transcription provider (planned default: Qwen3-ASR).
+            Voice input transcription provider (recommended: Qwen3-ASR).
           </p>
         </div>
       </div>
@@ -166,7 +166,7 @@
         <div>
           <h3 class="text-sm font-semibold text-fg">Text-to-Speech (TTS)</h3>
           <p class="text-xs text-fg-subtle">
-            Assistant response speech synthesis (planned default: Qwen3-TTS via qwentts.cpp).
+            Assistant response speech synthesis (recommended: Qwen3-TTS via qwentts.cpp).
           </p>
         </div>
       </div>

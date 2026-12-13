@@ -740,6 +740,7 @@ export interface GlobalSettingsRow {
   subagent_allow_mcp?: number;
   loop_detection_enabled?: number;
   loop_detection_sensitivity?: string;
+  password_hash?: string | null;
 }
 
 export type LoopDetectionSensitivity = "relaxed" | "balanced" | "strict";
@@ -835,4 +836,5 @@ export interface GlobalSettingsWriteBody {
   loopDetectionEnabled?: boolean;
   loopDetectionSensitivity?: LoopDetectionSensitivity;
   password?: string;
+  currentPassword?: string;
 }

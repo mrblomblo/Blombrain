@@ -151,9 +151,16 @@ export async function renderMermaidDiagram(
       }
 
       const id = `blombrain-mermaid-${++renderSeq}`;
-      const { svg } = await mermaid.render(id, code);
-      // Clean up any detached temporary render wrapper Mermaid may leave on error
-      document.getElementById(`d${id}`)?.remove();
+      let svg: string;
+      try {
+        const rendered = await mermaid.render(id, code);
+        svg = rendered.svg;
+      } finally {
+        // Clean up any detached temporary render wrapper Mermaid may leave on error
+        if (typeof document !== "undefined") {
+          document.getElementById(`d${id}`)?.remove();
+        }
+      }
 
       const sanitized = DOMPurify.sanitize(svg, {
         USE_PROFILES: { svg: true, svgFilters: true },

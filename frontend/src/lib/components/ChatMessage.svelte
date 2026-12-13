@@ -5,7 +5,7 @@
   import { encodeToWav } from "../audio";
   import { chatStore } from "../stores/chat.svelte";
   import { settingsStore } from "../stores/settings.svelte";
-  import { Paperclip, Check, Send as SendIcon, X, Info, Scissors, AlertTriangle, RotateCcw } from "@lucide/svelte";
+  import { Paperclip, Check, Send as SendIcon, X, Info, Scissors, AlertTriangle, RotateCcw, Loader2 } from "@lucide/svelte";
   import ThinkingBlock from "./ThinkingBlock.svelte";
   import ToolTranscriptBlock from "./ToolTranscriptBlock.svelte";
   import WorkActivityGroup from "./WorkActivityGroup.svelte";
@@ -120,6 +120,7 @@
     }
     function handleEscape(e: KeyboardEvent) {
       if (e.key === "Escape") {
+        e.stopPropagation();
         showStats = false;
       }
     }
@@ -210,7 +211,9 @@
   function startEdit() {
     editDraft =
       message.role === "assistant"
-        ? getCleanVisibleText(message.content, message.thinkingContent)
+        ? getCleanVisibleText(message.content, message.thinkingContent, {
+            includeThinkingFallback: false,
+          })
         : message.content;
     editAttachments = message.attachments ? [...message.attachments] : [];
     editError = null;
@@ -358,7 +361,7 @@
       : 'items-start'}"
   >
     <!-- Header: Sender Name, Timestamp, Info -->
-    <div class="flex flex-wrap items-center gap-1.5 sm:gap-2 text-xs">
+    <div class="relative sm:static flex flex-wrap items-center gap-1.5 sm:gap-2 text-xs">
       {#if message.role === "user"}
         <!-- Timestamp -->
         <MessageTimestamp timestamp={message.createdAt} />
@@ -377,9 +380,26 @@
           {@render avatarContent("h-5 w-5 rounded-md")}
         </div>
 
-        <span class="font-medium text-fg">
-          {currentModelInfo?.name || "Assistant"}
+        <span
+          class="font-medium text-fg"
+          title={modelsQuery.data && message.model && !currentModelInfo ? message.model : undefined}
+        >
+          {currentModelInfo?.name ||
+            currentModelInfo?.rawId ||
+            (modelsQuery.data && message.model && !currentModelInfo && message.model.startsWith("preset_")
+              ? "Deleted preset"
+              : message.model) ||
+            "Assistant"}
         </span>
+        {#if currentModelInfo?.isOffline}
+          <span class="rounded bg-bg-inset px-1.5 py-0.5 text-[10px] font-normal text-fg-subtle border border-line/60">
+            Offline
+          </span>
+        {:else if modelsQuery.data && message.model && !currentModelInfo}
+          <span class="rounded bg-bg-inset px-1.5 py-0.5 text-[10px] font-normal text-fg-subtle border border-line/60">
+            Unavailable
+          </span>
+        {/if}
 
         <!-- Timestamp -->
         <MessageTimestamp timestamp={message.createdAt} />
@@ -389,9 +409,13 @@
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           <div
             bind:this={statsContainerEl}
-            class="relative"
-            onmouseenter={() => (showStats = true)}
-            onmouseleave={() => (showStats = false)}
+            class="sm:relative"
+            onpointerenter={(e) => {
+              if (e.pointerType === "mouse") showStats = true;
+            }}
+            onpointerleave={(e) => {
+              if (e.pointerType === "mouse") showStats = false;
+            }}
           >
             <button
               type="button"
@@ -400,7 +424,7 @@
               aria-expanded={showStats}
               title={statsCopied ? "Copied stats to clipboard" : "Click to copy response stats"}
               onclick={handleCopyStats}
-              class="flex items-center justify-center transition-colors cursor-pointer {statsCopied
+              class="flex h-6 w-6 items-center justify-center rounded transition-colors cursor-pointer {statsCopied
                 ? 'text-success'
                 : 'text-fg-subtle hover:text-fg-muted'}"
             >
@@ -415,7 +439,8 @@
               <div
                 transition:fly={{ y: 6, duration: 150 }}
                 data-stats-tooltip
-                class="absolute bottom-full right-0 mb-1.5 z-20 flex flex-col gap-1 whitespace-nowrap rounded-lg border border-line bg-bg-elevated px-3 py-2 shadow-lg text-[11px] font-mono text-fg-muted"
+                role="tooltip"
+                class="absolute bottom-full left-0 sm:left-auto sm:right-0 mb-1.5 z-20 flex flex-col gap-1 w-max max-w-[calc(100vw-2rem)] whitespace-normal sm:whitespace-nowrap rounded-lg border border-line bg-bg-elevated px-3 py-2 shadow-lg text-[11px] font-mono text-fg-muted"
               >
                 {#each statsLines as line}
                   <span>{line}</span>
@@ -549,7 +574,7 @@
               <div
                 class="flex h-12 w-12 items-center justify-center rounded-lg border border-line bg-bg-elevated"
               >
-                <span class="animate-spin text-fg-subtle text-xs">⟳</span>
+                <Loader2 size={14} class="animate-spin text-fg-subtle" />
               </div>
             {/if}
           </div>

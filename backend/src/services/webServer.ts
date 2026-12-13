@@ -88,7 +88,7 @@ class WebServerManager {
     corsOriginEnv: process.env.CORS_ORIGIN,
     maxUploadMb: Number(process.env.MAX_UPLOAD_MB ?? 100),
     logLevel: process.env.LOG_LEVEL ?? "info",
-    trustProxy: true as boolean | string,
+    trustProxy: false as boolean | string,
   };
 
   private configured: WebServerConfig = {

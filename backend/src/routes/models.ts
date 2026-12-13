@@ -4,21 +4,100 @@ import { backendRegistry } from "../registry.js";
 import type { ModelInfo, ModelSettingRow, ModelSettingWriteBody, CachedModelRow, AttachmentRow } from "../types.js";
 import db from "../db.js";
 import { forceSync } from "../services/modelSync.js";
+import {
+  ctxOverflowBehaviorSchema,
+  nonEmptyIdSchema,
+  nonEmptyString,
+  parseWithSchema,
+  reasoningInjectionModeSchema,
+  z,
+} from "../utils/validation.js";
+
+function safeDecodeUploadId(url: string): string | null {
+  try {
+    return decodeURIComponent(url.replace("/api/uploads/", ""));
+  } catch {
+    return null;
+  }
+}
+
+const modelIconSchema = z
+  .string()
+  .nullable()
+  .optional()
+  .refine(
+    (v) => !v || !v.startsWith("/api/uploads/") || safeDecodeUploadId(v) !== null,
+    "Invalid icon URL encoding"
+  );
+
+const modelSettingsFieldsSchema = {
+  systemPrompt: z.string().nullable().optional(),
+  canImage: z.boolean().optional(),
+  canAudio: z.boolean().optional(),
+  canVideo: z.boolean().optional(),
+  temperature: z.number().finite().nullable().optional(),
+  icon: modelIconSchema,
+  seed: z.number().finite().nullable().optional(),
+  reasoningEffort: z.string().nullable().optional(),
+  maxTokens: z.number().finite().nullable().optional(),
+  topK: z.number().finite().nullable().optional(),
+  topP: z.number().finite().nullable().optional(),
+  minP: z.number().finite().nullable().optional(),
+  presencePenalty: z.number().finite().nullable().optional(),
+  frequencyPenalty: z.number().finite().nullable().optional(),
+  repeatPenalty: z.number().finite().nullable().optional(),
+  ctxLength: z.number().finite().nullable().optional(),
+  ctxOverflowBehavior: ctxOverflowBehaviorSchema.nullable().optional(),
+  reasoningInjectionMode: reasoningInjectionModeSchema.nullable().optional(),
+  isHidden: z.boolean().optional(),
+  sortOrder: z.number().finite().optional(),
+  isDefault: z.boolean().optional(),
+  isPreset: z.boolean().optional(),
+};
+
+const modelCreateBodySchema = z.object({
+  name: nonEmptyString("name"),
+  baseModelId: nonEmptyString("baseModelId"),
+  ...modelSettingsFieldsSchema,
+});
+
+const modelUpdateBodySchema = z.object({
+  name: z.string().nullable().optional(),
+  baseModelId: z.string().nullable().optional(),
+  ...modelSettingsFieldsSchema,
+});
+
+const modelsOrderBodySchema = z.object({
+  orders: z.array(
+    z.object({
+      id: nonEmptyIdSchema("model ID"),
+      sortOrder: z.number().finite(),
+      isPreset: z.boolean().optional(),
+    })
+  ),
+});
+
+const wildcardModelParamSchema = z.object({
+  "*": nonEmptyIdSchema("model ID"),
+});
 
 function markIconPurpose(iconUrl: string | null | undefined) {
-  if (iconUrl && iconUrl.startsWith("/api/uploads/")) {
-    const id = decodeURIComponent(iconUrl.replace("/api/uploads/", ""));
-    db.prepare("UPDATE attachments SET purpose = 'icon' WHERE id = ?").run(id);
+  if (typeof iconUrl === "string" && iconUrl.startsWith("/api/uploads/")) {
+    const id = safeDecodeUploadId(iconUrl);
+    if (id) {
+      db.prepare("UPDATE attachments SET purpose = 'icon' WHERE id = ?").run(id);
+    }
   }
 }
 
 function cleanupOrphanedIcon(oldIconUrl: string | null | undefined) {
-  if (!oldIconUrl || !oldIconUrl.startsWith("/api/uploads/")) return;
+  if (typeof oldIconUrl !== "string" || !oldIconUrl.startsWith("/api/uploads/")) return;
   const stillUsed =
     db.prepare("SELECT 1 FROM model_settings WHERE icon = ?").get(oldIconUrl) ||
     db.prepare("SELECT 1 FROM global_settings WHERE user_avatar = ?").get(oldIconUrl);
   if (!stillUsed) {
-    const id = decodeURIComponent(oldIconUrl.replace("/api/uploads/", ""));
+    const id = safeDecodeUploadId(oldIconUrl);
+    if (!id) return;
     const row = db.prepare("SELECT * FROM attachments WHERE id = ? AND message_id IS NULL").get(id) as AttachmentRow | undefined;
     if (row) {
       try {
@@ -165,15 +244,17 @@ export async function modelsRoutes(app: FastifyInstance) {
   });
 
   // POST /api/models - Create a new Preset
-  app.post<{ Body: ModelSettingWriteBody }>("/api/models", async (req, reply) => {
+  app.post("/api/models", async (req, reply) => {
+    const body = parseWithSchema(modelCreateBodySchema, req.body, reply, {
+      flatError: true,
+    });
+    if (!body) return;
+
     const {
       name, baseModelId, systemPrompt, canImage, canAudio, canVideo, temperature,
       icon, seed, reasoningEffort, maxTokens, topK, topP, minP,
       presencePenalty, frequencyPenalty, repeatPenalty, ctxLength, ctxOverflowBehavior, reasoningInjectionMode, isHidden, sortOrder, isDefault
-    } = req.body;
-    if (!name || !baseModelId) {
-      return reply.code(400).send({ error: "name and baseModelId are required for creating a preset" });
-    }
+    } = body;
 
     if (isDefault) {
       db.prepare("UPDATE model_settings SET is_default = 0").run();
@@ -247,11 +328,12 @@ export async function modelsRoutes(app: FastifyInstance) {
   });
 
   // PUT /api/models/order - Bulk update model sort orders
-  app.put<{ Body: { orders: Array<{ id: string; sortOrder: number; isPreset?: boolean }> } }>(
-    "/api/models/order",
-    async (req) => {
-      const { orders } = req.body ?? {};
-      if (!Array.isArray(orders)) return { ok: false };
+  app.put("/api/models/order", async (req, reply) => {
+    const body = parseWithSchema(modelsOrderBodySchema, req.body, reply, {
+      flatError: true,
+    });
+    if (!body) return;
+    const { orders } = body;
 
       const checkStmt = db.prepare("SELECT id FROM model_settings WHERE id = ?");
       const updateStmt = db.prepare("UPDATE model_settings SET sort_order = ? WHERE id = ?");
@@ -272,22 +354,27 @@ export async function modelsRoutes(app: FastifyInstance) {
 
       transaction();
       return { ok: true };
-    }
-  );
+  });
 
   // PUT /api/models/* - Update settings for a Base Model or a Preset
-  app.put<{ Params: { "*": string }; Body: ModelSettingWriteBody }>("/api/models/*", async (req, reply) => {
-    const modelId = req.params["*"];
-    if (!modelId) {
-      return reply.code(400).send({ error: "Missing model ID" });
-    }
+  app.put("/api/models/*", async (req, reply) => {
+    const params = parseWithSchema(wildcardModelParamSchema, req.params, reply, {
+      flatError: true,
+    });
+    if (!params) return;
+    const modelId = params["*"];
+
+    const body = parseWithSchema(modelUpdateBodySchema, req.body, reply, {
+      flatError: true,
+    });
+    if (!body) return;
 
     const {
       name, baseModelId, systemPrompt, canImage, canAudio, canVideo, temperature, isPreset,
       icon, seed, reasoningEffort, maxTokens, topK, topP, minP,
       presencePenalty, frequencyPenalty, repeatPenalty, ctxLength, ctxOverflowBehavior, reasoningInjectionMode,
       isHidden, sortOrder, isDefault
-    } = req.body;
+    } = body as ModelSettingWriteBody;
 
     const existing = db.prepare("SELECT * FROM model_settings WHERE id = ?").get(modelId) as ModelSettingRow | undefined;
     const willBeHidden = isHidden !== undefined ? Boolean(isHidden) : (existing ? Boolean(existing.is_hidden) : false);
@@ -391,11 +478,12 @@ export async function modelsRoutes(app: FastifyInstance) {
   });
 
   // DELETE /api/models/* - Delete a Preset or reset Base Model settings to defaults
-  app.delete<{ Params: { "*": string } }>("/api/models/*", async (req, reply) => {
-    const modelId = req.params["*"];
-    if (!modelId) {
-      return reply.code(400).send({ error: "Missing model ID" });
-    }
+  app.delete("/api/models/*", async (req, reply) => {
+    const params = parseWithSchema(wildcardModelParamSchema, req.params, reply, {
+      flatError: true,
+    });
+    if (!params) return;
+    const modelId = params["*"];
 
     const existing = db.prepare("SELECT icon FROM model_settings WHERE id = ?").get(modelId) as { icon: string | null } | undefined;
     db.prepare("DELETE FROM model_settings WHERE id = ?").run(modelId);

@@ -27,6 +27,11 @@ import {
   syncExistingWorkspaceFileArtifact,
 } from "./workspaceUtils.js";
 import { detectLlmInspectableMedia } from "../../../utils/mediaTypes.js";
+import {
+  compileSafeRegex,
+  MAX_REGEX_LINE_LENGTH,
+  parseBooleanArg,
+} from "./argParsers.js";
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -227,18 +232,45 @@ export function buildUnifiedDiff(
   return buildUnifiedDiffWithStats(relPath, beforeText, afterText, maxDiffLines).diff;
 }
 
+function globMatch(pattern: string, text: string): boolean {
+  let p = 0;
+  let t = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+
+  while (t < text.length) {
+    if (p < pattern.length && (pattern[p] === "?" || pattern[p] === text[t])) {
+      p++;
+      t++;
+    } else if (p < pattern.length && pattern[p] === "*") {
+      starIdx = p;
+      matchIdx = t;
+      p++;
+    } else if (starIdx !== -1) {
+      p = starIdx + 1;
+      matchIdx++;
+      t = matchIdx;
+    } else {
+      return false;
+    }
+  }
+
+  while (p < pattern.length && pattern[p] === "*") {
+    p++;
+  }
+
+  return p === pattern.length;
+}
+
 function matchesFileFilter(relPath: string, pattern?: string): boolean {
   if (!pattern || !pattern.trim()) return true;
-  const raw = pattern.trim().toLowerCase();
+  const raw = pattern.trim().toLowerCase().slice(0, 200);
   const target = relPath.toLowerCase();
   const base = path.posix.basename(target);
 
-  if (raw.includes("*")) {
-    const escaped = raw
-      .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-      .replace(/\*/g, ".*");
-    const rx = new RegExp(`^${escaped}$`, "i");
-    return rx.test(base) || rx.test(target);
+  if (raw.includes("*") || raw.includes("?")) {
+    const collapsed = raw.replace(/\*+/g, "*");
+    return globMatch(collapsed, base) || globMatch(collapsed, target);
   }
   if (raw.startsWith(".")) {
     return base.endsWith(raw);
@@ -353,8 +385,8 @@ export const workspaceSearchToolDef: BuiltInToolDefinition = {
       return { content: "Error: 'query' parameter is required.", isError: true };
     }
 
-    const isRegex = Boolean(args.is_regex);
-    const caseSensitive = Boolean(args.case_sensitive);
+    const isRegex = parseBooleanArg(args.is_regex, false);
+    const caseSensitive = parseBooleanArg(args.case_sensitive, false);
     const filePattern = typeof args.file_pattern === "string" ? args.file_pattern : undefined;
     const maxResults = Math.min(Math.max(Number(args.max_results) || 50, 1), 200);
     const subPath = typeof args.path === "string" && args.path.trim() ? args.path.trim() : ".";
@@ -362,8 +394,9 @@ export const workspaceSearchToolDef: BuiltInToolDefinition = {
     let matcher: (line: string) => boolean;
     try {
       if (isRegex) {
-        const rx = new RegExp(query, caseSensitive ? "" : "i");
-        matcher = (line: string) => rx.test(line);
+        const rx = compileSafeRegex(query, caseSensitive ? "" : "i");
+        matcher = (line: string) =>
+          rx.test(line.length > MAX_REGEX_LINE_LENGTH ? line.slice(0, MAX_REGEX_LINE_LENGTH) : line);
       } else if (caseSensitive) {
         matcher = (line: string) => line.includes(query);
       } else {
@@ -395,8 +428,16 @@ export const workspaceSearchToolDef: BuiltInToolDefinition = {
 
       const matches: string[] = [];
       let truncated = false;
+      let timedOut = false;
+      const searchStartMs = Date.now();
+      const MAX_SEARCH_MS = 3000;
 
       for (const relPath of fileRelPaths) {
+        if (isRegex && Date.now() - searchStartMs > MAX_SEARCH_MS) {
+          timedOut = true;
+          truncated = true;
+          break;
+        }
         if (!matchesFileFilter(relPath, filePattern)) continue;
 
         let resolvedFile;
@@ -417,6 +458,11 @@ export const workspaceSearchToolDef: BuiltInToolDefinition = {
         const text = buf.toString("utf-8");
         const lines = text.split(/\r?\n/);
         for (let i = 0; i < lines.length; i++) {
+          if (isRegex && (i & 255) === 0 && Date.now() - searchStartMs > MAX_SEARCH_MS) {
+            timedOut = true;
+            truncated = true;
+            break;
+          }
           if (matcher(lines[i])) {
             const snippet =
               lines[i].length > 240 ? lines[i].slice(0, 240) + "..." : lines[i];
@@ -431,13 +477,21 @@ export const workspaceSearchToolDef: BuiltInToolDefinition = {
       }
 
       if (matches.length === 0) {
+        if (timedOut) {
+          return {
+            content: `Error: Regex search for '${query}' in '${subPath}' exceeded time budget.`,
+            isError: true,
+          };
+        }
         return { content: `No matches found for '${query}' in '${subPath}'.` };
       }
 
       const header = `Found ${matches.length}${truncated ? "+" : ""} match(es) for '${query}':`;
-      const footer = truncated
-        ? `\n... (results capped at ${maxResults} matches)`
-        : "";
+      const footer = timedOut
+        ? `\n... (regex search stopped after ${MAX_SEARCH_MS}ms budget)`
+        : truncated
+          ? `\n... (results capped at ${maxResults} matches)`
+          : "";
       return { content: `${header}\n${matches.join("\n")}${footer}` };
     } catch (err: any) {
       return { content: `Error searching workspace: ${err?.message || String(err)}`, isError: true };
@@ -630,7 +684,7 @@ export const workspaceEditToolDef: BuiltInToolDefinition = {
     const reqPath = String(args.path || "").trim();
     const targetText = typeof args.target === "string" ? args.target : "";
     const replacementText = typeof args.replacement === "string" ? args.replacement : "";
-    const replaceAll = Boolean(args.replace_all);
+    const replaceAll = parseBooleanArg(args.replace_all, false);
 
     if (!reqPath) {
       return { content: "Error: 'path' parameter is required.", isError: true };
@@ -791,7 +845,7 @@ export const workspaceWriteToolDef: BuiltInToolDefinition = {
 
     const reqPath = String(args.path || "").trim();
     const content = typeof args.content === "string" ? args.content : "";
-    const overwrite = args.overwrite !== undefined ? Boolean(args.overwrite) : true;
+    const overwrite = parseBooleanArg(args.overwrite, true);
 
     if (!reqPath) {
       return { content: "Error: 'path' parameter is required.", isError: true };
@@ -809,17 +863,32 @@ export const workspaceWriteToolDef: BuiltInToolDefinition = {
           isError: true,
         };
       }
-      if (existed && fs.statSync(target.absPath).isDirectory()) {
+      const existingStat = existed ? fs.statSync(target.absPath) : null;
+      if (existingStat && existingStat.isDirectory()) {
         return {
           content: `Error: '${target.relPath}' is an existing directory.`,
           isError: true,
         };
       }
 
-      const previousContent = existed ? fs.readFileSync(target.absPath, "utf-8") : null;
+      let previousContent: string | null = null;
+      let existingDiffInput: string | null = null;
+      if (existed && existingStat) {
+        if (existingStat.size > 5 * 1024 * 1024) {
+          existingDiffInput = `(existing file too large to diff, ${formatBytes(existingStat.size)})`;
+        } else {
+          const buf = fs.readFileSync(target.absPath);
+          if (isLikelyBinaryBuffer(buf)) {
+            existingDiffInput = `(binary file, ${formatBytes(existingStat.size)})`;
+          } else {
+            previousContent = buf.toString("utf-8");
+            existingDiffInput = previousContent;
+          }
+        }
+      }
       const { diff: diffPreview, stats: diffStats } = buildUnifiedDiffWithStats(
         target.relPath,
-        previousContent,
+        existingDiffInput,
         content,
         80
       );
@@ -1050,7 +1119,7 @@ export const workspaceRenameToolDef: BuiltInToolDefinition = {
 
     const fromPath = String(args.from_path || "").trim();
     const toPath = String(args.to_path || "").trim();
-    const overwrite = Boolean(args.overwrite);
+    const overwrite = parseBooleanArg(args.overwrite, false);
 
     if (!fromPath || !toPath) {
       return { content: "Error: Both 'from_path' and 'to_path' are required.", isError: true };
@@ -1069,7 +1138,15 @@ export const workspaceRenameToolDef: BuiltInToolDefinition = {
       if (srcTarget.relPath === destTarget.relPath) {
         return { content: `Error: Source and destination paths are identical ('${srcTarget.relPath}').`, isError: true };
       }
-      if (fs.existsSync(destTarget.absPath) && !overwrite) {
+      const destExists = fs.existsSync(destTarget.absPath);
+      const destStat = destExists ? fs.statSync(destTarget.absPath) : null;
+      if (destStat && destStat.isDirectory()) {
+        return {
+          content: `Error: Destination '${destTarget.relPath}' is an existing directory.`,
+          isError: true,
+        };
+      }
+      if (destExists && !overwrite) {
         return {
           content: `Error: Destination '${destTarget.relPath}' already exists and overwrite=false.`,
           isError: true,
@@ -1084,6 +1161,17 @@ export const workspaceRenameToolDef: BuiltInToolDefinition = {
         }
       }
 
+      let overwrittenDestSnapshot: string | null = null;
+      if (destExists && destStat && destStat.isFile() && overwrite && destStat.size <= 5 * 1024 * 1024) {
+        const destBuf = fs.readFileSync(destTarget.absPath);
+        const isBinaryDest = isLikelyBinaryBuffer(destBuf);
+        overwrittenDestSnapshot = JSON.stringify({
+          __blombrainOverwrittenDest: true,
+          encoding: isBinaryDest ? "base64" : "utf8",
+          data: isBinaryDest ? destBuf.toString("base64") : destBuf.toString("utf-8"),
+        });
+      }
+
       const diffPreview = `--- a/${srcTarget.relPath}\n+++ b/${destTarget.relPath}\n@@ rename ${srcTarget.relPath} -> ${destTarget.relPath} @@`;
 
       if (ctx.workspaceApprovalMode === "ask" && !ctx.isTurnWriteApproved?.()) {
@@ -1093,7 +1181,7 @@ export const workspaceRenameToolDef: BuiltInToolDefinition = {
           toolName: "workspace_rename",
           args,
           diffPreview,
-          message: `Approve renaming '${srcTarget.relPath}' to '${destTarget.relPath}'?`,
+          message: `Approve renaming '${srcTarget.relPath}' to '${destTarget.relPath}'${destExists ? " (overwriting existing file)" : ""}?`,
           emitEvent: ctx.emitEvent,
           abortSignal: ctx.abortSignal,
         });
@@ -1128,7 +1216,7 @@ export const workspaceRenameToolDef: BuiltInToolDefinition = {
         destRelPath: destTarget.relPath,
         action: "rename",
         previousContent,
-        newContent: previousContent,
+        newContent: overwrittenDestSnapshot,
       });
 
       renameExistingWorkspaceFileArtifact({
@@ -1201,6 +1289,15 @@ export const workspaceRunToolDef: BuiltInToolDefinition = {
       if (!resolvedSandbox.kind) {
         return {
           content: `Error: Cannot execute terminal command because no working sandbox is available. ${resolvedSandbox.detail}`,
+          isError: true,
+          commandPreview: originalCommand,
+          cwd: displayCwd,
+        };
+      }
+      if (ctx.isSubagent && !ctx.workspaceWriteEnabled && resolvedSandbox.kind === "unsandboxed") {
+        return {
+          content:
+            "Error: Read-only subagents cannot execute workspace_run when the active sandbox is unsandboxed.",
           isError: true,
           commandPreview: originalCommand,
           cwd: displayCwd,

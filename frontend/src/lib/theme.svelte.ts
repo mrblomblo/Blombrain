@@ -50,6 +50,7 @@ class ThemeStore {
 
   constructor() {
     if (typeof document === "undefined") return;
+    document.documentElement.dataset.theme = this.current;
 
     $effect.root(() => {
       $effect(() => {
@@ -87,6 +88,9 @@ class ThemeStore {
   set(theme: ThemeName) {
     this.canPersist = true;
     this.current = theme;
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.theme = theme;
+    }
     if (typeof localStorage !== "undefined") {
       localStorage.setItem(STORAGE_KEY, theme);
     }

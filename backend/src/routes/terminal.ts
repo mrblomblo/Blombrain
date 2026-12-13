@@ -2,8 +2,11 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import db from "../db.js";
 import { terminalManager, type TerminalMode } from "../services/terminalManager.js";
 
+const LOCAL_WS_ORIGIN_REGEX =
+  /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$|^tauri:\/\/localhost$|^https?:\/\/tauri\.localhost$/i;
+
 function isLoopbackIp(ip?: string): boolean {
-  if (!ip) return true;
+  if (!ip) return false;
   return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
 }
 
@@ -14,6 +17,27 @@ function isRemoteUnauthenticatedHostShellBlocked(req: FastifyRequest): boolean {
     .get() as { password_hash?: string | null } | undefined;
   // Require password auth for non-loopback interactive host shells
   return !authRow?.password_hash;
+}
+
+function isAllowedWsOrigin(req: FastifyRequest): boolean {
+  const rawOrigin = req.headers.origin;
+  if (rawOrigin === undefined) return true;
+  if (typeof rawOrigin !== "string" || !rawOrigin.trim()) return false;
+  const origin = rawOrigin.trim();
+  if (LOCAL_WS_ORIGIN_REGEX.test(origin)) {
+    return true;
+  }
+  const reqHost = req.headers.host?.trim().toLowerCase();
+  if (!reqHost) return false;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    return parsed.host.toLowerCase() === reqHost;
+  } catch {
+    return false;
+  }
 }
 
 export async function terminalRoutes(app: FastifyInstance) {
@@ -94,7 +118,25 @@ export async function terminalRoutes(app: FastifyInstance) {
   // GET /api/terminal/:id/ws (WebSocket stream)
   app.get<{ Params: { id: string } }>(
     "/api/terminal/:id/ws",
-    { websocket: true },
+    {
+      websocket: true,
+      preHandler: async (req, reply) => {
+        if (!isAllowedWsOrigin(req)) {
+          return reply.code(403).send({
+            error: { message: "Forbidden WebSocket origin" },
+          });
+        }
+        const session = terminalManager.getSession(req.params.id);
+        if (session?.mode === "host" && isRemoteUnauthenticatedHostShellBlocked(req)) {
+          return reply.code(403).send({
+            error: {
+              message:
+                "Host terminal access from a remote network requires setting an app password in Settings first.",
+            },
+          });
+        }
+      },
+    },
     (socket, req) => {
       const sessionId = req.params.id;
       const session = terminalManager.getSession(sessionId);

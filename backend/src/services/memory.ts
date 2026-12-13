@@ -102,9 +102,12 @@ export function computeLexicalScore(query: string, candidateText: string, tags: 
   for (const qt of queryTokens) {
     let tf = candFreq.get(qt) ?? 0;
     if (tf === 0) {
-      // Partial prefix/stem match
+      // Partial prefix/stem match (require >= 3 chars for substring inclusion; 2-char tokens match exact only)
       for (const [ct, count] of candFreq.entries()) {
-        if ((ct.length >= 4 && qt.length >= 4 && (ct.startsWith(qt) || qt.startsWith(ct))) || ct.includes(qt)) {
+        if (
+          (ct.length >= 4 && qt.length >= 4 && (ct.startsWith(qt) || qt.startsWith(ct))) ||
+          (qt.length >= 3 && ct.includes(qt))
+        ) {
           tf += count * 0.6;
         }
       }
@@ -354,12 +357,14 @@ export async function updateMemory(
     patch.isEnabled !== undefined ? (patch.isEnabled ? 1 : 0) : existing.is_enabled;
   const now = Date.now();
 
+  const contentChanged =
+    patch.content !== undefined ||
+    patch.category !== undefined ||
+    patch.tags !== undefined;
   let embeddingBuf = existing.embedding;
-  if (patch.content !== undefined || patch.category !== undefined || patch.tags !== undefined) {
+  if (contentChanged) {
     const vec = await generateEmbedding(`${category} ${tags.join(" ")}: ${content}`, signal);
-    if (vec) {
-      embeddingBuf = float32ToBuffer(vec);
-    }
+    embeddingBuf = vec ? float32ToBuffer(vec) : null;
   }
 
   db.prepare(
@@ -499,43 +504,77 @@ export function searchChatHistory(opts: {
   const trimmedQuery = query.trim();
   if (!trimmedQuery) return [];
 
-  const rows = db
-    .prepare(
-      `SELECT
-         m.id AS message_id,
-         m.conversation_id,
-         m.role,
-         m.content,
-         m.created_at,
-         c.title AS conversation_title,
-         COALESCE(c.is_archived, 0) AS is_archived,
-         COALESCE(c.is_pinned, 0) AS is_pinned
-       FROM messages m
-       JOIN conversations c ON c.id = m.conversation_id
-       WHERE m.role IN ('user', 'assistant')
-         AND (? IS NULL OR m.conversation_id != ?)
-         AND (? = 1 OR COALESCE(c.is_archived, 0) = 0)
-       ORDER BY m.created_at DESC
-       LIMIT 1500`
+  const qLower = trimmedQuery.toLowerCase();
+  const queryTokens = tokenizeForSearch(qLower);
+  const needles = Array.from(
+    new Set(
+      queryTokens.length > 0
+        ? queryTokens.map((qt) => (qt.length >= 4 ? qt.slice(0, 4) : qt))
+        : [qLower]
     )
-    .all(
+  );
+  const canUseSqlPrefilter =
+    needles.length > 0 &&
+    needles.length <= 25 &&
+    needles.every((n) => /^[\x00-\x7F]+$/.test(n));
+
+  const baseSelect = `
+    SELECT
+      m.id AS message_id,
+      m.conversation_id,
+      m.role,
+      m.content,
+      m.created_at,
+      c.title AS conversation_title,
+      COALESCE(c.is_archived, 0) AS is_archived,
+      COALESCE(c.is_pinned, 0) AS is_pinned
+    FROM messages m
+    JOIN conversations c ON c.id = m.conversation_id
+    WHERE m.role IN ('user', 'assistant')
+      AND (? IS NULL OR m.conversation_id != ?)
+      AND (? = 1 OR COALESCE(c.is_archived, 0) = 0)
+  `;
+
+  type HistoryCandidateRow = {
+    message_id: string;
+    conversation_id: string;
+    role: string;
+    content: string;
+    created_at: number;
+    conversation_title: string;
+    is_archived: number;
+    is_pinned: number;
+  };
+
+  let candidateIter: Iterable<HistoryCandidateRow>;
+  if (canUseSqlPrefilter) {
+    const instrClauses = needles
+      .map(() => "(INSTR(LOWER(m.content), ?) > 0 OR INSTR(LOWER(c.title), ?) > 0)")
+      .join(" OR ");
+    const sqlParams: Array<string | number | null> = [
       excludeConversationId,
       excludeConversationId,
-      includeArchived ? 1 : 0
-    ) as Array<{
-      message_id: string;
-      conversation_id: string;
-      role: string;
-      content: string;
-      created_at: number;
-      conversation_title: string;
-      is_archived: number;
-      is_pinned: number;
-    }>;
+      includeArchived ? 1 : 0,
+    ];
+    for (const needle of needles) {
+      sqlParams.push(needle, needle);
+    }
+    candidateIter = db
+      .prepare(`${baseSelect} AND (${instrClauses}) ORDER BY m.created_at DESC`)
+      .iterate(...sqlParams) as Iterable<HistoryCandidateRow>;
+  } else {
+    candidateIter = db
+      .prepare(`${baseSelect} ORDER BY m.created_at DESC`)
+      .iterate(
+        excludeConversationId,
+        excludeConversationId,
+        includeArchived ? 1 : 0
+      ) as Iterable<HistoryCandidateRow>;
+  }
 
   const hits: ChatHistorySearchHit[] = [];
 
-  for (const row of rows) {
+  for (const row of candidateIter) {
     const cleanText = stripInternalMessageTags(row.content);
     if (!cleanText && !row.conversation_title) continue;
 

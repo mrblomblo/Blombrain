@@ -6,6 +6,8 @@ import {
   summarizeWorkItems,
   formatWorkDuration,
   extractLiveThinkingPreview,
+  getCleanVisibleText,
+  reconstructEditedMessageContent,
 } from "./segmentParser.ts";
 import type { ToolExecutionEvent } from "../types.ts";
 
@@ -321,3 +323,173 @@ test("settled spawn_subagent calls with subagentId stay above subsequent work an
     assert.match(grouped[1].segment.content, /## Summary/);
   }
 });
+
+test("reconstructEditedMessageContent preserves <think> inside fenced code blocks and inline code", () => {
+  const raw =
+    `<think>Actual internal thought</think>\n` +
+    `Use \`<think>\` and \`</think>\` tags in code:\n` +
+    "```xml\n<think>literal inside fence</think>\n```\n" +
+    `Original ending.`;
+
+  const visible = getCleanVisibleText(raw, undefined, { includeThinkingFallback: false });
+  assert.equal(
+    visible,
+    "Use `<think>` and `</think>` tags in code:\n```xml\n<think>literal inside fence</think>\n```\nOriginal ending.",
+  );
+
+  const editedVisible = visible.replace("Original ending.", "Updated ending with `<think>` inline.");
+  const reconstructed = reconstructEditedMessageContent(raw, editedVisible);
+
+  assert.ok(reconstructed.startsWith("<think>Actual internal thought</think>\n"));
+  assert.ok(reconstructed.includes("Use `<think>` and `</think>` tags in code:"));
+  assert.ok(reconstructed.includes("```xml\n<think>literal inside fence</think>\n```"));
+  assert.ok(reconstructed.includes("Updated ending with `<think>` inline."));
+
+  const reparsed = parseMessageSegments(reconstructed);
+  assert.equal(reparsed.filter((s) => s.type === "think").length, 1);
+  assert.equal(reparsed[0].content, "Actual internal thought");
+});
+
+test("reconstructEditedMessageContent preserves <think> inside <tool_execution> JSON payloads", () => {
+  const toolWithThinkJson: ToolExecutionEvent = {
+    callId: "call_json_think",
+    toolName: "workspace_read",
+    args: { path: "prompt.md" },
+    result: "Sample:\n```md\n<think>nested inside json</think>\n```\nand raw <think>inside payload</think>",
+    status: "completed",
+  };
+  const toolTag = `<tool_execution>${JSON.stringify(toolWithThinkJson)}</tool_execution>`;
+  const raw = `<think>Real reasoning</think>\n${toolTag}\nInitial explanation.`;
+
+  const visible = getCleanVisibleText(raw, undefined, { includeThinkingFallback: false });
+  assert.equal(visible, "Initial explanation.");
+
+  const reconstructed = reconstructEditedMessageContent(raw, "Edited explanation.");
+  assert.equal(
+    reconstructed,
+    `<think>Real reasoning</think>\n${toolTag}\nEdited explanation.`,
+  );
+  assert.ok(reconstructed.includes(JSON.stringify(toolWithThinkJson)));
+});
+
+test("reconstructEditedMessageContent preserves chronological interleaving of multi-step think and tool blocks", () => {
+  const tool1: ToolExecutionEvent = {
+    callId: "c_step1",
+    toolName: "workspace_list",
+    args: { path: "." },
+    result: "a.ts\nb.ts",
+    status: "completed",
+  };
+  const tool2: ToolExecutionEvent = {
+    callId: "c_step2",
+    toolName: "workspace_read",
+    args: { path: "a.ts" },
+    result: "export const a = 1;",
+    status: "completed",
+  };
+  const t1Tag = `<tool_execution>${JSON.stringify(tool1)}</tool_execution>`;
+  const t2Tag = `<tool_execution>${JSON.stringify(tool2)}</tool_execution>`;
+  const noticeTag = `<context_notice>{"kind":"trimmed","message":"Context trimmed"}</context_notice>`;
+  const routerTag = `<router_execution>{"tools":["workspace_list","workspace_read"]}</router_execution>`;
+
+  const raw =
+    `${noticeTag}\n` +
+    `${routerTag}\n` +
+    `<think>Step 1 plan</think>\n` +
+    `${t1Tag}\n` +
+    `Let me inspect a.ts next.\n` +
+    `<think>Step 2 plan</think>\n` +
+    `${t2Tag}\n` +
+    `Original final answer.`;
+
+  const reconstructed = reconstructEditedMessageContent(
+    raw,
+    "Let me inspect a.ts next.\nUpdated final answer.",
+  );
+
+  const expected =
+    `${noticeTag}\n` +
+    `${routerTag}\n` +
+    `<think>Step 1 plan</think>\n` +
+    `${t1Tag}\n` +
+    `Let me inspect a.ts next.\n` +
+    `<think>Step 2 plan</think>\n` +
+    `${t2Tag}\n` +
+    `Updated final answer.`;
+
+  assert.equal(reconstructed, expected);
+});
+
+test("reconstructEditedMessageContent and getCleanVisibleText with includeThinkingFallback: false do not duplicate thinking-only messages", () => {
+  const thinkingOnlyRaw = "<think>Only internal reasoning here</think>";
+
+  // Edit mode uses includeThinkingFallback: false -> empty visible text
+  assert.equal(
+    getCleanVisibleText(thinkingOnlyRaw, "Only internal reasoning here", {
+      includeThinkingFallback: false,
+    }),
+    "",
+  );
+  // Copy mode defaults to includeThinkingFallback: true
+  assert.equal(
+    getCleanVisibleText(thinkingOnlyRaw, "Only internal reasoning here"),
+    "Only internal reasoning here",
+  );
+
+  // Saving empty edit keeps only the thinking block
+  assert.equal(
+    reconstructEditedMessageContent(thinkingOnlyRaw, "", "Only internal reasoning here"),
+    thinkingOnlyRaw,
+  );
+
+  // Even if fallback thinking text was passed as newVisibleText, it must not duplicate outside <think>
+  assert.equal(
+    reconstructEditedMessageContent(
+      thinkingOnlyRaw,
+      "Only internal reasoning here",
+      "Only internal reasoning here",
+    ),
+    thinkingOnlyRaw,
+  );
+
+  // Pre-parsed thinking without raw <think> tags wraps once without duplicating
+  assert.equal(
+    reconstructEditedMessageContent("", "Only internal reasoning here", "Only internal reasoning here"),
+    "<think>\nOnly internal reasoning here\n</think>",
+  );
+
+  // Supplying genuine visible prose appends it after the thinking block
+  assert.equal(
+    reconstructEditedMessageContent(thinkingOnlyRaw, "Added visible reply.", "Only internal reasoning here"),
+    "<think>Only internal reasoning here</think>\nAdded visible reply.",
+  );
+});
+
+test("reconstructEditedMessageContent restores <artifact-card> tags from originalRawContent when placeholders are saved", () => {
+  const card1 = `<artifact-card id="art_1" filename="app.html" title="app.html" lang="html"></artifact-card>`;
+  const card2 = `<artifact-card id="art_2" filename="styles.css" title="styles.css" lang="css"></artifact-card>`;
+  const raw =
+    `<think>Building artifact</think>\n` +
+    `Created:\n${card1}\n` +
+    `And stylesheet:\n${card2}\n` +
+    "Code note: `[artifact: literal.txt]` stays literal.\n" +
+    `Enjoy!`;
+
+  const visible = getCleanVisibleText(raw, undefined, { includeThinkingFallback: false });
+  assert.equal(
+    visible,
+    "Created:\n[artifact: app.html]\nAnd stylesheet:\n[artifact: styles.css]\nCode note: `[artifact: literal.txt]` stays literal.\nEnjoy!",
+  );
+
+  const editedVisible = visible.replace("Enjoy!", "Updated closing note!");
+  const reconstructed = reconstructEditedMessageContent(raw, editedVisible);
+
+  assert.ok(reconstructed.startsWith("<think>Building artifact</think>\n"));
+  assert.ok(reconstructed.includes(card1));
+  assert.ok(reconstructed.includes(card2));
+  assert.ok(reconstructed.includes("`[artifact: literal.txt]` stays literal."));
+  assert.ok(reconstructed.includes("Updated closing note!"));
+  assert.equal(reconstructed.includes("[artifact: app.html]"), false);
+  assert.equal(reconstructed.includes("[artifact: styles.css]"), false);
+});
+

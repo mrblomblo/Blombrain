@@ -58,10 +58,9 @@ Options:
   --host                   Expose the server(s) to your LAN, not just
                            localhost. In --dev mode this passes --host
                            to the Vite dev server. In either mode it
-                           also sets HOST=0.0.0.0 for the backend.
-                           Note: the backend already listens on all
-                           local interfaces by default, so this mainly
-                           matters for the frontend dev server.
+                           sets HOST=0.0.0.0 for the backend (which
+                           otherwise binds to 127.0.0.1 by default
+                           unless HOST is already set).
 
   --port <port>            Backend port (default: $BACKEND_PORT).
                            Exported to the backend as \$PORT.
@@ -567,9 +566,8 @@ run_prod() {
   fi
 
   if [[ "$EXPOSE_HOST" == true ]]; then
-    log "Note: the backend already listens on all local network interfaces by"
-    log "default (see the 'Server listening at ...' lines on startup); --host"
-    log "is applied here for consistency but shouldn't be required in prod mode."
+    log "Exposing backend on all network interfaces (HOST=0.0.0.0); by default"
+    log "the backend binds only to 127.0.0.1 unless --host or HOST is set."
   fi
 
   log "Starting backend (serves API + built frontend on :$BACKEND_PORT)..."

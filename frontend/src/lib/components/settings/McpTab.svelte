@@ -22,6 +22,7 @@
     Sparkles,
   } from "@lucide/svelte";
   import { slide } from "svelte/transition";
+  import { toastStore } from "../../stores/toast.svelte";
 
   const transportTypeOptions: DropdownOption[] = [
     { label: "Local Binary (stdio)", value: "stdio" },
@@ -70,12 +71,97 @@
     summarizing = false;
   }
 
+  function parseShellArgs(input: string): string[] {
+    const args: string[] = [];
+    let current = "";
+    let hasToken = false;
+    let quote: '"' | "'" | null = null;
+
+    for (let i = 0; i < input.length; i++) {
+      const ch = input[i];
+
+      if (quote === "'") {
+        if (ch === "'") {
+          quote = null;
+        } else {
+          current += ch;
+        }
+        hasToken = true;
+        continue;
+      }
+
+      if (quote === '"') {
+        if (ch === '"') {
+          quote = null;
+        } else if (ch === "\\" && i + 1 < input.length) {
+          const next = input[i + 1];
+          if (next === '"' || next === "\\") {
+            current += next;
+            i++;
+          } else {
+            current += ch;
+          }
+        } else {
+          current += ch;
+        }
+        hasToken = true;
+        continue;
+      }
+
+      if (/\s/.test(ch)) {
+        if (hasToken) {
+          args.push(current);
+          current = "";
+          hasToken = false;
+        }
+        continue;
+      }
+
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        hasToken = true;
+        continue;
+      }
+
+      if (ch === "\\" && i + 1 < input.length) {
+        current += input[++i];
+        hasToken = true;
+        continue;
+      }
+
+      current += ch;
+      hasToken = true;
+    }
+
+    if (quote !== null) {
+      throw new Error("Unterminated quote in arguments.");
+    }
+
+    if (hasToken) {
+      args.push(current);
+    }
+
+    return args;
+  }
+
+  function formatShellArgs(args: string[]): string {
+    return args
+      .map((arg) => {
+        if (arg === "") return '""';
+        if (/[\s"'\\]/.test(arg)) {
+          return `"${arg.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+        }
+        return arg;
+      })
+      .join(" ");
+  }
+
   function startEdit(server: McpServerInfo) {
     editingId = server.id;
     name = server.name;
     type = server.type;
     commandOrUrl = server.commandOrUrl;
-    argsText = (server.args || []).join(" ");
+    argsText = formatShellArgs(server.args || []);
     envText = JSON.stringify(server.env || {}, null, 2);
     headersText = JSON.stringify(server.headers || {}, null, 2);
     summaryText = server.summary || "";
@@ -138,7 +224,12 @@
 
     let parsedArgs: string[] = [];
     if (argsText.trim()) {
-      parsedArgs = argsText.trim().split(/\s+/);
+      try {
+        parsedArgs = parseShellArgs(argsText);
+      } catch (err: any) {
+        formError = err?.message || "Invalid arguments syntax.";
+        return;
+      }
     }
     let parsedEnv: Record<string, string> = {};
     if (envText.trim()) {
@@ -209,7 +300,7 @@
       await deleteMcpServer(server.id);
       await queryClient.invalidateQueries({ queryKey: ["mcpServers"] });
     } catch (err: any) {
-      alert("Failed to delete server: " + (err?.message || String(err)));
+      toastStore.error("Failed to delete server: " + (err?.message || String(err)));
     }
   }
 </script>
@@ -482,7 +573,7 @@
                 class="text-xs text-fg-subtle font-mono truncate max-w-md mt-0.5"
               >
                 {server.commandOrUrl}
-                {(server.args || []).join(" ")}
+                {formatShellArgs(server.args || [])}
               </p>
               {#if server.status === "error" && server.error}
                 <p class="text-[11px] text-danger mt-1 max-w-md break-words">

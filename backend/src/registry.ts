@@ -152,6 +152,47 @@ class BackendRegistry {
         db.prepare(
           `UPDATE global_settings SET tool_routing_model = ? || SUBSTR(tool_routing_model, ?) WHERE tool_routing_model LIKE ?`
         ).run(newPrefix, oldPrefix.length + 1, `${oldPrefix}%`);
+
+        db.prepare(
+          `UPDATE global_settings SET embedding_model = ? || SUBSTR(embedding_model, ?) WHERE SUBSTR(embedding_model, 1, ?) = ?`
+        ).run(newPrefix, oldPrefix.length + 1, oldPrefix.length, oldPrefix);
+
+        db.prepare(
+          `UPDATE global_settings SET stt_model = ? || SUBSTR(stt_model, ?) WHERE SUBSTR(stt_model, 1, ?) = ?`
+        ).run(newPrefix, oldPrefix.length + 1, oldPrefix.length, oldPrefix);
+
+        db.prepare(
+          `UPDATE global_settings SET subagent_default_model = ? || SUBSTR(subagent_default_model, ?) WHERE SUBSTR(subagent_default_model, 1, ?) = ?`
+        ).run(newPrefix, oldPrefix.length + 1, oldPrefix.length, oldPrefix);
+
+        const gsAllowedRows = db
+          .prepare("SELECT id, subagent_allowed_models FROM global_settings WHERE subagent_allowed_models IS NOT NULL")
+          .all() as Array<{ id: string; subagent_allowed_models: string }>;
+        const updateAllowedStmt = db.prepare(
+          "UPDATE global_settings SET subagent_allowed_models = ? WHERE id = ?"
+        );
+        for (const gsRow of gsAllowedRows) {
+          try {
+            const parsed = JSON.parse(gsRow.subagent_allowed_models);
+            if (Array.isArray(parsed)) {
+              let changed = false;
+              const nextAllowed = parsed.map((entry) => {
+                if (typeof entry === "string" && entry.startsWith(oldPrefix)) {
+                  changed = true;
+                  return newPrefix + entry.slice(oldPrefix.length);
+                }
+                return entry;
+              });
+              if (changed) {
+                updateAllowedStmt.run(JSON.stringify(nextAllowed), gsRow.id);
+              }
+            }
+          } catch { }
+        }
+
+        db.prepare(
+          `UPDATE subagent_runs SET model = ? || SUBSTR(model, ?) WHERE SUBSTR(model, 1, ?) = ?`
+        ).run(newPrefix, oldPrefix.length + 1, oldPrefix.length, oldPrefix);
       }
     });
 
@@ -179,7 +220,13 @@ class BackendRegistry {
 
     for (const { icon } of iconRows) {
       if (icon && icon.startsWith("/api/uploads/")) {
-        const attachId = decodeURIComponent(icon.replace("/api/uploads/", ""));
+        let attachId = "";
+        try {
+          attachId = decodeURIComponent(icon.replace("/api/uploads/", ""));
+        } catch {
+          continue;
+        }
+        if (!attachId) continue;
         const stillUsed =
           db.prepare("SELECT 1 FROM model_settings WHERE icon = ?").get(icon) ||
           db.prepare("SELECT 1 FROM global_settings WHERE user_avatar = ?").get(icon);

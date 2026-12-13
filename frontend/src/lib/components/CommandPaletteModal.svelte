@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import { createQuery } from "@tanstack/svelte-query";
   import {
     searchConversations,
@@ -14,6 +15,7 @@
   import { artifactStore } from "../stores/artifact.svelte";
   import { terminalStore } from "../stores/terminal.svelte";
   import { desktopWindow } from "../stores/window.svelte";
+  import { toastStore } from "../stores/toast.svelte";
   import { THEMES, THEME_LABELS, type ThemeName } from "../theme.svelte";
   import {
     Search,
@@ -55,6 +57,42 @@
   let query = $state("");
   let view = $state<"commands" | "shortcuts">("commands");
   let selectedIdx = $state(0);
+  let dialogEl = $state<HTMLDivElement | null>(null);
+  let previousFocusedElement: HTMLElement | null = null;
+
+  const FOCUSABLE_SELECTOR = [
+    "a[href]",
+    "button:not([disabled])",
+    "input:not([disabled]):not([type='hidden'])",
+    "select:not([disabled])",
+    "textarea:not([disabled])",
+    "[tabindex]:not([tabindex='-1'])",
+    "[contenteditable]:not([contenteditable='false'])",
+  ].join(", ");
+
+  function getFocusableElements(): HTMLElement[] {
+    if (!dialogEl || typeof window === "undefined") return [];
+    return Array.from(dialogEl.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+      (el) => {
+        if (el.closest("[inert]")) return false;
+        const style = window.getComputedStyle(el);
+        return (
+          style.display !== "none" &&
+          style.visibility !== "hidden" &&
+          el.getClientRects().length > 0
+        );
+      },
+    );
+  }
+
+  function restoreFocus() {
+    if (!previousFocusedElement) return;
+    const toRestore = previousFocusedElement;
+    previousFocusedElement = null;
+    requestAnimationFrame(() => {
+      toRestore?.focus?.();
+    });
+  }
 
   $effect(() => {
     if (open) {
@@ -63,6 +101,29 @@
       selectedIdx = 0;
       return desktopWindow.registerActiveModal();
     }
+  });
+
+  $effect(() => {
+    if (open) {
+      if (typeof document !== "undefined") {
+        previousFocusedElement = document.activeElement as HTMLElement | null;
+      }
+      requestAnimationFrame(() => {
+        if (
+          dialogEl &&
+          typeof document !== "undefined" &&
+          !dialogEl.contains(document.activeElement)
+        ) {
+          dialogEl.focus();
+        }
+      });
+    } else {
+      restoreFocus();
+    }
+  });
+
+  onDestroy(() => {
+    restoreFocus();
   });
 
   const modelsQuery = createQuery(() => ({
@@ -120,6 +181,10 @@
         shortcut: "Ctrl+Shift+O",
         icon: SquarePen,
         action: () => {
+          if (chatStore.isStreaming) {
+            toastStore.info("Cannot start a new chat while streaming.");
+            return;
+          }
           chatStore.newConversation();
           onClose();
         },
@@ -220,7 +285,7 @@
         icon: Download,
         action: () => {
           onClose();
-          void triggerDownload(exportBackupUrl(false, true), "blombrain-backup.zip").catch(
+          void triggerDownload(exportBackupUrl(false, true), "blombrain-backup.json").catch(
             (err) => console.error("Failed to export backup:", err),
           );
         },
@@ -380,12 +445,54 @@
     }
   });
 
+  $effect(() => {
+    if (open && view === "shortcuts") {
+      requestAnimationFrame(() => {
+        if (
+          dialogEl &&
+          typeof document !== "undefined" &&
+          !dialogEl.contains(document.activeElement)
+        ) {
+          const focusables = getFocusableElements();
+          (focusables[0] ?? dialogEl).focus();
+        }
+      });
+    }
+  });
+
   function handleKeydown(e: KeyboardEvent) {
     if (!open) return;
     if (e.key === "Escape") {
       e.preventDefault();
+      e.stopPropagation();
       onClose();
-    } else if (view === "commands") {
+      return;
+    }
+    if (e.key === "Tab") {
+      const focusables = getFocusableElements();
+      if (focusables.length === 0) {
+        e.preventDefault();
+        dialogEl?.focus();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement as HTMLElement | null;
+
+      if (e.shiftKey) {
+        if (!active || active === first || active === dialogEl || !dialogEl?.contains(active)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else {
+        if (!active || active === last || !dialogEl?.contains(active)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+      return;
+    }
+    if (view === "commands") {
       if (e.key === "ArrowDown") {
         e.preventDefault();
         if (items.length > 0) {
@@ -431,6 +538,7 @@
 {#if open}
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
+    bind:this={dialogEl}
     role="dialog"
     aria-modal="true"
     aria-label={view === "shortcuts" ? "Keyboard Shortcuts" : "Command Palette"}
@@ -439,8 +547,8 @@
     onclick={(e) => e.target === e.currentTarget && onClose()}
     onkeydown={handleKeydown}
     class="fixed inset-0 z-50 flex items-start justify-center bg-overlay backdrop-blur-xs {desktopWindow.isTauri
-      ? 'pt-[max(3.75rem,12vh)]'
-      : 'pt-[12vh]'} p-4"
+      ? 'pt-[max(3.75rem,12dvh)]'
+      : 'pt-[12dvh]'} p-4"
   >
     <div
       transition:fly={{ y: -12, duration: 150 }}

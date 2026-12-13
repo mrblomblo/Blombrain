@@ -1,4 +1,5 @@
 import type { BuiltInToolDefinition } from "../types.js";
+import { parseBooleanArg } from "./argParsers.js";
 
 const MAX_PATH_LENGTH = 4096;
 const MAX_PARTS = 100;
@@ -224,8 +225,8 @@ export const pathTool: BuiltInToolDefinition = {
     },
     execute: async (args) => {
         const action = typeof args.action === "string" ? args.action : "";
-        const allowAbsolute = Boolean(args.allow_absolute);
-        const safe = args.safe !== false;
+        const allowAbsolute = parseBooleanArg(args.allow_absolute, false);
+        const safe = parseBooleanArg(args.safe, true);
 
         try {
             if (action === "join") {

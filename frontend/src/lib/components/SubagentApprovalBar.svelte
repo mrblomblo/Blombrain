@@ -8,7 +8,7 @@
 {#if subagentStore.pendingApprovals.length > 0}
   <div
     transition:slide={{ duration: 160 }}
-    class="px-2 sm:px-6 mb-1.5"
+    class="px-2 sm:px-6 mb-1.5 max-h-[40dvh] overflow-y-auto"
     data-subagent-approval-bar
   >
     <div class="mx-auto max-w-3xl lg:max-w-4xl xl:max-w-5xl flex flex-col gap-2">

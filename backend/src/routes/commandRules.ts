@@ -1,109 +1,138 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { z } from "zod";
 import {
   createCommandRule,
   deleteCommandRule,
   listCommandRules,
   updateCommandRule,
-  type CommandApprovalScope,
-  type CommandMatchMode,
 } from "../services/commandAllowlist.js";
 
-function isValidScope(raw: unknown): raw is CommandApprovalScope {
-  return raw === "global" || raw === "folder" || raw === "conversation";
-}
+const scopeSchema = z.enum(["global", "folder", "conversation"]);
+const matchModeSchema = z.enum(["prefix", "exact"]);
 
-function isValidMatchMode(raw: unknown): raw is CommandMatchMode {
-  return raw === "prefix" || raw === "exact";
+const ruleIdParamsSchema = z.object({
+  id: z.string().trim().min(1, "Command rule ID is required."),
+});
+
+const listRulesQuerySchema = z.object({
+  scope: z.preprocess(
+    (val) => (val === "" ? undefined : val),
+    scopeSchema.optional().default("global"),
+  ),
+  scopeId: z.string().optional(),
+});
+
+const createRuleBodySchema = z.object({
+  scope: scopeSchema.optional().default("global"),
+  scopeId: z.string().nullable().optional(),
+  pattern: z.string().trim().min(1, "Command pattern is required."),
+  matchMode: matchModeSchema.optional().default("prefix"),
+  allowNetwork: z.boolean().optional().default(false),
+  isEnabled: z.boolean().optional().default(true),
+});
+
+const patchRuleBodySchema = z.object({
+  pattern: z.string().trim().min(1, "Command pattern cannot be empty.").optional(),
+  matchMode: matchModeSchema.optional(),
+  allowNetwork: z.boolean().optional(),
+  isEnabled: z.boolean().optional(),
+});
+
+function parseWithSchema<T>(
+  schema: z.ZodType<T>,
+  data: unknown,
+  reply: FastifyReply,
+): T | null {
+  const parsed = schema.safeParse(data);
+  if (parsed.success) return parsed.data;
+  const issue = parsed.error.issues[0];
+  const pathPrefix = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+  const message = issue ? `${pathPrefix}${issue.message}` : "Invalid request payload.";
+  reply.code(400).send({ error: { message } });
+  return null;
 }
 
 export async function commandRulesRoutes(app: FastifyInstance) {
   /** GET /api/command-rules?scope=global|folder|conversation&scopeId=... */
   app.get("/api/command-rules", async (req: FastifyRequest, reply: FastifyReply) => {
-    const query = (req.query ?? {}) as { scope?: string; scopeId?: string };
-    const scope = query.scope || "global";
-    if (!isValidScope(scope)) {
-      return reply.code(400).send({ error: { message: "Invalid scope. Must be global, folder, or conversation." } });
-    }
-    if (scope !== "global" && (!query.scopeId || !query.scopeId.trim())) {
-      return reply.code(400).send({ error: { message: `scopeId is required for scope "${scope}".` } });
+    const query = parseWithSchema(listRulesQuerySchema, req.query ?? {}, reply);
+    if (!query) return;
+
+    const scopeId = query.scopeId?.trim() || null;
+    if (query.scope !== "global" && !scopeId) {
+      return reply.code(400).send({ error: { message: `scopeId is required for scope "${query.scope}".` } });
     }
     return {
-      rules: listCommandRules(scope, query.scopeId?.trim() || null),
+      rules: listCommandRules(query.scope, scopeId),
     };
   });
 
-  /** POST /api/command-rules -- create a new command allowlist rule. */
+  /** POST /api/command-rules - create a new command allowlist rule. */
   app.post("/api/command-rules", async (req: FastifyRequest, reply: FastifyReply) => {
-    const body = (req.body ?? {}) as {
-      scope?: unknown;
-      scopeId?: unknown;
-      pattern?: unknown;
-      matchMode?: unknown;
-      allowNetwork?: unknown;
-      isEnabled?: unknown;
-    };
+    const body = parseWithSchema(createRuleBodySchema, req.body, reply);
+    if (!body) return;
 
-    const scope = body.scope ?? "global";
-    if (!isValidScope(scope)) {
-      return reply.code(400).send({ error: { message: "Invalid scope." } });
+    const scopeId = body.scope === "global"
+      ? null
+      : (body.scopeId && body.scopeId.trim() ? body.scopeId.trim() : null);
+    if (body.scope !== "global" && !scopeId) {
+      return reply.code(400).send({ error: { message: `scopeId is required for scope "${body.scope}".` } });
     }
-    const scopeId = typeof body.scopeId === "string" && body.scopeId.trim() ? body.scopeId.trim() : null;
-    if (scope !== "global" && !scopeId) {
-      return reply.code(400).send({ error: { message: `scopeId is required for scope "${scope}".` } });
-    }
-    const pattern = typeof body.pattern === "string" ? body.pattern.trim() : "";
-    if (!pattern) {
-      return reply.code(400).send({ error: { message: "Command pattern is required." } });
-    }
-    const matchMode: CommandMatchMode = isValidMatchMode(body.matchMode) ? body.matchMode : "prefix";
 
-    const rule = createCommandRule({
-      scope,
-      scopeId,
-      pattern,
-      matchMode,
-      allowNetwork: Boolean(body.allowNetwork),
-      isEnabled: body.isEnabled === undefined ? true : Boolean(body.isEnabled),
-    });
-    return reply.code(201).send(rule);
+    try {
+      const rule = createCommandRule({
+        scope: body.scope,
+        scopeId,
+        pattern: body.pattern,
+        matchMode: body.matchMode,
+        allowNetwork: body.allowNetwork,
+        isEnabled: body.isEnabled,
+      });
+      return reply.code(201).send(rule);
+    } catch (err: any) {
+      if (err?.code === "SQLITE_CONSTRAINT_UNIQUE") {
+        return reply.code(409).send({ error: { message: "A matching command rule already exists." } });
+      }
+      throw err;
+    }
   });
 
-  /** PATCH /api/command-rules/:id -- edit command pattern, matchMode, allowNetwork, or isEnabled. */
+  /** PATCH /api/command-rules/:id - edit command pattern, matchMode, allowNetwork, or isEnabled. */
   app.patch("/api/command-rules/:id", async (req: FastifyRequest, reply: FastifyReply) => {
-    const { id } = req.params as { id: string };
-    const body = (req.body ?? {}) as {
-      pattern?: unknown;
-      matchMode?: unknown;
-      allowNetwork?: unknown;
-      isEnabled?: unknown;
-    };
+    const params = parseWithSchema(ruleIdParamsSchema, req.params, reply);
+    if (!params) return;
 
-    if (body.pattern !== undefined && (typeof body.pattern !== "string" || !body.pattern.trim())) {
-      return reply.code(400).send({ error: { message: "Command pattern cannot be empty." } });
-    }
-    if (body.matchMode !== undefined && !isValidMatchMode(body.matchMode)) {
-      return reply.code(400).send({ error: { message: "Invalid matchMode. Must be prefix or exact." } });
-    }
+    const body = parseWithSchema(patchRuleBodySchema, req.body, reply);
+    if (!body) return;
 
-    const updated = updateCommandRule(id, {
-      ...(typeof body.pattern === "string" ? { pattern: body.pattern.trim() } : {}),
-      ...(isValidMatchMode(body.matchMode) ? { matchMode: body.matchMode } : {}),
-      ...(typeof body.allowNetwork === "boolean" ? { allowNetwork: body.allowNetwork } : {}),
-      ...(typeof body.isEnabled === "boolean" ? { isEnabled: body.isEnabled } : {}),
-    });
+    try {
+      const updated = updateCommandRule(params.id, {
+        ...(body.pattern !== undefined ? { pattern: body.pattern } : {}),
+        ...(body.matchMode !== undefined ? { matchMode: body.matchMode } : {}),
+        ...(body.allowNetwork !== undefined ? { allowNetwork: body.allowNetwork } : {}),
+        ...(body.isEnabled !== undefined ? { isEnabled: body.isEnabled } : {}),
+      });
 
-    if (!updated) {
-      return reply.code(404).send({ error: { message: `Command rule "${id}" not found.` } });
+      if (!updated) {
+        return reply.code(404).send({ error: { message: `Command rule "${params.id}" not found.` } });
+      }
+      return updated;
+    } catch (err: any) {
+      if (err?.code === "SQLITE_CONSTRAINT_UNIQUE") {
+        return reply.code(409).send({ error: { message: "A matching command rule already exists." } });
+      }
+      throw err;
     }
-    return updated;
   });
 
-  /** DELETE /api/command-rules/:id -- remove a rule. */
+  /** DELETE /api/command-rules/:id - remove a rule. */
   app.delete("/api/command-rules/:id", async (req: FastifyRequest, reply: FastifyReply) => {
-    const { id } = req.params as { id: string };
-    const removed = deleteCommandRule(id);
+    const params = parseWithSchema(ruleIdParamsSchema, req.params, reply);
+    if (!params) return;
+
+    const removed = deleteCommandRule(params.id);
     if (!removed) {
-      return reply.code(404).send({ error: { message: `Command rule "${id}" not found.` } });
+      return reply.code(404).send({ error: { message: `Command rule "${params.id}" not found.` } });
     }
     return reply.code(204).send();
   });

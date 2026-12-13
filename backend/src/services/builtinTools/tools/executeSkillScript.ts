@@ -43,20 +43,40 @@ export function getExecuteSkillScriptParameters(ctx?: BuiltInToolContext): Recor
   };
 }
 
+type SkillScriptToolContext = BuiltInToolContext & {
+  subagentAllowWrites?: boolean;
+};
+
 export const executeSkillScriptToolDef: BuiltInToolDefinition = {
   name: "execute_skill_script",
   description:
     "Execute a script provided by an active skill. The script runs in a conversation-scoped working directory. Returns stdout, stderr, and exit code.",
   parameters: getExecuteSkillScriptParameters,
   isAvailable: (ctx?: BuiltInToolContext) => {
+    const typedCtx = ctx as SkillScriptToolContext | undefined;
+    if (typedCtx?.isSubagent && !(typedCtx.subagentAllowWrites ?? typedCtx.workspaceWriteEnabled)) {
+      return false;
+    }
     if (!ctx?.activeSkills || ctx.activeSkills.length === 0) return false;
     return ctx.activeSkills.some((s: any) => getSkillScripts(s.dirPath).length > 0);
   },
   execute: async (args: Record<string, any>, ctx: BuiltInToolContext) => {
+    const typedCtx = ctx as SkillScriptToolContext;
+    const subagentAllowWrites = Boolean(
+      typedCtx.subagentAllowWrites ?? typedCtx.workspaceWriteEnabled
+    );
+    if (typedCtx.isSubagent && !subagentAllowWrites) {
+      return {
+        content: "Error: Read-only subagents are not permitted to execute skill scripts.",
+        isError: true,
+      };
+    }
     return executeSkillScriptTool(args, {
       conversationId: ctx.conversationId || "",
       activeSkillIds: ctx.activeSkillIds || [],
       abortSignal: ctx.abortSignal,
+      isSubagent: Boolean(ctx.isSubagent),
+      subagentAllowWrites,
     });
   },
 };

@@ -4,6 +4,8 @@ import type {
   BuiltInToolResult,
   SpawnSubagentResult,
 } from "../types.js";
+import type { ResolvedSandboxKind } from "../../sandbox/types.js";
+import { parseBooleanArg } from "./argParsers.js";
 
 export const SUBAGENT_ALWAYS_BLOCKED_TOOLS = new Set<string>([
   "spawn_subagent",
@@ -28,6 +30,7 @@ export const SUBAGENT_WRITE_ONLY_TOOLS = new Set<string>([
   "create_artifact",
   "write_file",
   "edit_file",
+  "execute_skill_script",
 ]);
 
 export interface SubagentToolFilterOptions {
@@ -35,6 +38,7 @@ export interface SubagentToolFilterOptions {
   allowNetwork: boolean;
   disabledTools?: string[];
   parentHasWritableWorkspace?: boolean;
+  sandboxKind?: ResolvedSandboxKind | null;
 }
 
 /**
@@ -59,6 +63,14 @@ export function filterBuiltInToolsForSubagent(
       return false;
     }
     if (!options.allowWrites && SUBAGENT_WRITE_ONLY_TOOLS.has(tool.name)) {
+      return false;
+    }
+    if (
+      !options.allowWrites &&
+      tool.name === "workspace_run" &&
+      options.sandboxKind !== undefined &&
+      (options.sandboxKind === "unsandboxed" || options.sandboxKind === null)
+    ) {
       return false;
     }
     if (
@@ -206,7 +218,7 @@ export const spawnSubagentToolDef: BuiltInToolDefinition = {
       return { content: "Error: 'instructions' must be a non-empty string.", isError: true };
     }
 
-    const allowWrites = Boolean(args.allow_writes);
+    const allowWrites = parseBooleanArg(args.allow_writes, false);
     const requestedModel =
       typeof args.model === "string" && args.model.trim() ? args.model.trim() : undefined;
 

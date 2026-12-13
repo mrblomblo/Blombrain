@@ -196,6 +196,7 @@
     <button
       type="button"
       onclick={toggleOpen}
+      aria-expanded={isOpen}
       class="flex w-full items-center gap-1 text-fg-muted transition-colors hover:text-fg font-medium cursor-pointer"
     >
       <ChevronRight

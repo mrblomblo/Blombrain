@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { DATA_DIR } from "../db.js";
 import { backendRegistry } from "../registry.js";
 import type { BackendProcessInfo } from "../types.js";
@@ -31,10 +32,12 @@ export interface StopOverrideSpec {
 interface ManagedProcess {
   child: ChildProcess | null;
   info: BackendProcessInfo;
+  startTicks: string | null;
   command: string;
   cwd: string | null;
   logs: string[];
   partial: { stdout: string; stderr: string };
+  decoders: { stdout: StringDecoder; stderr: StringDecoder };
   exited: Promise<void>;
   markExited: () => void;
 }
@@ -42,6 +45,27 @@ interface ManagedProcess {
 interface PidRecord {
   pid: number;
   startTicks: string | null;
+}
+
+function buildChildProcessEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  delete env.BLOMBRAIN_LAUNCH_SECRET;
+  return env;
+}
+
+function killWindowsProcessTree(pid: number, signal: NodeJS.Signals, child?: ChildProcess | null): void {
+  try {
+    const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    killer.on("error", () => {
+      try { child?.kill(signal); } catch { }
+    });
+    killer.unref();
+  } catch {
+    try { child?.kill(signal); } catch { }
+  }
 }
 
 function emptyInfo(): BackendProcessInfo {
@@ -168,10 +192,15 @@ class BackendProcessManager {
     const managed: ManagedProcess = {
       child: null,
       info: { ...emptyInfo(), state: "running", startedAt: Date.now() },
+      startTicks: null,
       command,
       cwd,
       logs: [],
       partial: { stdout: "", stderr: "" },
+      decoders: {
+        stdout: new StringDecoder("utf8"),
+        stderr: new StringDecoder("utf8"),
+      },
       exited,
       markExited,
     };
@@ -185,7 +214,7 @@ class BackendProcessManager {
         cwd: cwd ?? undefined,
         detached: process.platform !== "win32",
         stdio: ["ignore", "pipe", "pipe"],
-        env: process.env,
+        env: buildChildProcessEnv(),
       });
     } catch (err) {
       this.fail(backendId, managed, err);
@@ -194,7 +223,10 @@ class BackendProcessManager {
 
     managed.child = child;
     managed.info.pid = child.pid ?? null;
-    if (child.pid) this.recordPid(backendId, child.pid);
+    if (child.pid) {
+      managed.startTicks = readStartTicks(child.pid);
+      this.recordPid(backendId, child.pid);
+    }
 
     child.stdout?.on("data", (chunk: Buffer) => this.onData(managed, "stdout", chunk));
     child.stderr?.on("data", (chunk: Buffer) => this.onData(managed, "stderr", chunk));
@@ -320,10 +352,15 @@ class BackendProcessManager {
     return {
       child: null,
       info: emptyInfo(),
+      startTicks: null,
       command,
       cwd,
       logs: [],
       partial: { stdout: "", stderr: "" },
+      decoders: {
+        stdout: new StringDecoder("utf8"),
+        stderr: new StringDecoder("utf8"),
+      },
       exited: Promise.resolve(),
       markExited: () => { },
     };
@@ -345,7 +382,7 @@ class BackendProcessManager {
         cwd: cwd ?? undefined,
         detached: process.platform !== "win32",
         stdio: ["ignore", "pipe", "pipe"],
-        env: process.env,
+        env: buildChildProcessEnv(),
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -355,8 +392,13 @@ class BackendProcessManager {
     }
 
     const partial = { stdout: "", stderr: "" };
-    const pushChunk = (stream: "stdout" | "stderr", chunk: Buffer) => {
-      const text = partial[stream] + chunk.toString("utf-8");
+    const decoders = {
+      stdout: new StringDecoder("utf8"),
+      stderr: new StringDecoder("utf8"),
+    };
+    const pushText = (stream: "stdout" | "stderr", chunkText: string) => {
+      if (!chunkText && !partial[stream]) return;
+      const text = partial[stream] + chunkText;
       const lines = text.split(/\r?\n/);
       partial[stream] = lines.pop() ?? "";
       if (partial[stream].length > MAX_LOG_LINE_CHARS) {
@@ -368,8 +410,8 @@ class BackendProcessManager {
       }
     };
 
-    child.stdout?.on("data", (chunk: Buffer) => pushChunk("stdout", chunk));
-    child.stderr?.on("data", (chunk: Buffer) => pushChunk("stderr", chunk));
+    child.stdout?.on("data", (chunk: Buffer) => pushText("stdout", decoders.stdout.write(chunk)));
+    child.stderr?.on("data", (chunk: Buffer) => pushText("stderr", decoders.stderr.write(chunk)));
 
     const exitResult = await new Promise<{ code: number | null; signal: NodeJS.Signals | null; timedOut: boolean; error?: string }>((resolve) => {
       let done = false;
@@ -383,7 +425,7 @@ class BackendProcessManager {
       const killStopGroup = (sig: NodeJS.Signals) => {
         if (!child.pid) return;
         try {
-          if (process.platform === "win32") child.kill(sig);
+          if (process.platform === "win32") killWindowsProcessTree(child.pid, sig, child);
           else process.kill(-child.pid, sig);
         } catch { }
       };
@@ -406,6 +448,7 @@ class BackendProcessManager {
     });
 
     for (const stream of ["stdout", "stderr"] as const) {
+      pushText(stream, decoders[stream].end());
       if (partial[stream]) this.pushLog(managed, partial[stream]);
     }
 
@@ -496,7 +539,7 @@ class BackendProcessManager {
     if (!pid) return;
     try {
       if (process.platform === "win32") {
-        m.child?.kill(signal);
+        killWindowsProcessTree(pid, signal, m.child);
       } else {
         process.kill(-pid, signal);
       }
@@ -510,12 +553,25 @@ class BackendProcessManager {
     if (!pid || process.platform === "win32") return;
     if (!groupAlive(pid)) return;
     this.signalGroup(m, "SIGTERM");
-    const timer = setTimeout(() => this.signalGroup(m, "SIGKILL"), STRAGGLER_KILL_DELAY_MS);
+    const timer = setTimeout(() => {
+      if (process.platform === "linux") {
+        const currentTicks = readStartTicks(pid);
+        if (currentTicks !== null && currentTicks !== m.startTicks) {
+          return;
+        }
+        if (!groupAlive(pid)) {
+          return;
+        }
+      }
+      this.signalGroup(m, "SIGKILL");
+    }, STRAGGLER_KILL_DELAY_MS);
     timer.unref?.();
   }
 
   private onData(m: ManagedProcess, stream: "stdout" | "stderr", chunk: Buffer): void {
-    const text = m.partial[stream] + chunk.toString("utf-8");
+    const decoded = m.decoders[stream].write(chunk);
+    if (!decoded) return;
+    const text = m.partial[stream] + decoded;
     const lines = text.split(/\r?\n/);
     m.partial[stream] = lines.pop() ?? "";
     // A pathological no-newline stream must not grow without bound.
@@ -530,6 +586,15 @@ class BackendProcessManager {
 
   private flushPartial(m: ManagedProcess): void {
     for (const stream of ["stdout", "stderr"] as const) {
+      const remaining = m.decoders[stream].end();
+      if (remaining) {
+        const text = m.partial[stream] + remaining;
+        const lines = text.split(/\r?\n/);
+        m.partial[stream] = lines.pop() ?? "";
+        for (const line of lines) {
+          if (line.length > 0) this.pushLog(m, line);
+        }
+      }
       if (m.partial[stream]) this.pushLog(m, m.partial[stream]);
       m.partial[stream] = "";
     }

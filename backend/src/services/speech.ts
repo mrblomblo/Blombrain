@@ -193,6 +193,18 @@ function resolveModelOrPreset(modelId: string): {
   return { resolved, canAudio };
 }
 
+function parseUrlOrigin(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (!parsed.origin || parsed.origin === "null") {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
 function resolveBestSttTarget(
   cfg: SpeechConfig,
   activeModelId?: string | null
@@ -213,9 +225,12 @@ function resolveBestSttTarget(
   // 2. If an explicit sttEndpoint URL is configured
   if (cfg.sttEndpoint && /^https?:\/\//i.test(cfg.sttEndpoint.trim())) {
     const cleanEndpoint = cfg.sttEndpoint.trim().replace(/\/+$/, "");
-    const matchingBackend = backendRegistry
-      .getAll()
-      .find((b) => cleanEndpoint.startsWith(b.baseUrl.replace(/\/+$/, "")));
+    const endpointOrigin = parseUrlOrigin(cleanEndpoint);
+    const matchingBackend = endpointOrigin
+      ? backendRegistry
+          .getAll()
+          .find((b) => parseUrlOrigin(b.baseUrl) === endpointOrigin)
+      : undefined;
 
     return {
       baseUrl: cleanEndpoint,
@@ -304,9 +319,38 @@ function resolveBestSttTarget(
   return null;
 }
 
+const LOCAL_CLI_SPEECH_TIMEOUT_MS = 120_000;
+
+function detectAudioFormat(filename?: string, mimeType?: string): string {
+  const mime = (mimeType || "").split(";")[0].trim().toLowerCase();
+  const ext = filename ? path.extname(filename).toLowerCase() : "";
+
+  if (mime === "audio/mpeg" || mime === "audio/mp3" || ext === ".mp3") return "mp3";
+  if (mime === "audio/ogg" || mime === "audio/opus" || ext === ".ogg" || ext === ".opus") return "ogg";
+  if (mime === "audio/flac" || mime === "audio/x-flac" || ext === ".flac") return "flac";
+  if (mime === "audio/webm" || mime === "video/webm" || ext === ".webm") return "webm";
+  if (
+    mime === "audio/mp4" ||
+    mime === "audio/m4a" ||
+    mime === "audio/x-m4a" ||
+    mime === "audio/aac" ||
+    ext === ".m4a" ||
+    ext === ".mp4" ||
+    ext === ".aac"
+  ) {
+    return "m4a";
+  }
+  if (mime === "audio/wav" || mime === "audio/wave" || mime === "audio/x-wav" || ext === ".wav") {
+    return "wav";
+  }
+  return "wav";
+}
+
 async function transcribeViaChatCompletions(
   target: ResolvedSttTarget,
   audioBuffer: Buffer,
+  filename?: string,
+  mimeType?: string,
   signal?: AbortSignal
 ): Promise<{ text: string }> {
   const rawBase = target.baseUrl
@@ -325,6 +369,7 @@ async function transcribeViaChatCompletions(
   }
 
   const base64Audio = audioBuffer.toString("base64");
+  const audioFormat = detectAudioFormat(filename, mimeType);
   const res = await fetch(url, {
     method: "POST",
     headers,
@@ -347,7 +392,7 @@ async function transcribeViaChatCompletions(
               type: "input_audio",
               input_audio: {
                 data: base64Audio,
-                format: "wav",
+                format: audioFormat,
               },
             },
           ],
@@ -443,7 +488,7 @@ const openAiSttProvider: SttProvider = {
       cfg.sttEndpoint && cfg.sttEndpoint.toLowerCase().includes("/audio/transcriptions");
 
     if (target.isMultimodalChatModel && !explicitlyAudioTranscriptions) {
-      return transcribeViaChatCompletions(target, audioBuffer, signal);
+      return transcribeViaChatCompletions(target, audioBuffer, filename, mimeType, signal);
     }
 
     try {
@@ -460,7 +505,7 @@ const openAiSttProvider: SttProvider = {
       const status = err?.status;
       if (status === 404 || status === 405 || status === 501 || status === 400) {
         try {
-          return await transcribeViaChatCompletions(target, audioBuffer, signal);
+          return await transcribeViaChatCompletions(target, audioBuffer, filename, mimeType, signal);
         } catch {
           throw err;
         }
@@ -470,16 +515,49 @@ const openAiSttProvider: SttProvider = {
   },
 };
 
+function buildChildProcessEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  delete env.BLOMBRAIN_LAUNCH_SECRET;
+  return env;
+}
+
+function sanitizeTempSttFilename(filename?: string): string {
+  const fallback = `input-${randomUUID()}.wav`;
+  if (!filename || typeof filename !== "string") return fallback;
+  const base = path.basename(filename.replace(/\\/g, "/")).trim();
+  if (!base || base === "." || base === "..") return fallback;
+  const safe = base.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/^\.+/, "");
+  if (!safe || safe === "." || safe === "..") return fallback;
+  return safe.slice(0, 128);
+}
+
 const localCliSttProvider: SttProvider = {
   async transcribe(audioBuffer, filename, _mimeType, cfg, _activeModelId, signal) {
+    if (signal?.aborted) {
+      throw new Error("STT operation aborted");
+    }
+
     const binary = (cfg.sttEndpoint || "qwen-asr").trim();
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "blombrain-stt-"));
-    const inputPath = path.join(tmpDir, filename || `input-${randomUUID()}.wav`);
-    fs.writeFileSync(inputPath, audioBuffer);
-
-    speechResourceManager.markSttUsed(cfg.speechIdleTimeoutSec);
 
     try {
+      const resolvedTmpDir = path.resolve(tmpDir);
+      const safeFilename = sanitizeTempSttFilename(filename);
+      const inputPath = path.resolve(resolvedTmpDir, safeFilename);
+      const relPath = path.relative(resolvedTmpDir, inputPath);
+      if (
+        !inputPath.startsWith(resolvedTmpDir + path.sep) ||
+        !relPath ||
+        relPath.startsWith("..") ||
+        path.isAbsolute(relPath)
+      ) {
+        throw new Error("Invalid STT input filename: path escapes temporary directory");
+      }
+
+      fs.writeFileSync(inputPath, audioBuffer);
+
+      speechResourceManager.markSttUsed(cfg.speechIdleTimeoutSec);
+
       const args: string[] = [];
       if (cfg.sttModel) {
         args.push("--model", cfg.sttModel);
@@ -488,7 +566,14 @@ const localCliSttProvider: SttProvider = {
       args.push("--file", inputPath);
 
       const text = await new Promise<string>((resolve, reject) => {
-        const proc = spawn(binary, args, { stdio: ["ignore", "pipe", "pipe"] });
+        let settled = false;
+        let hardKillTimer: ReturnType<typeof setTimeout> | null = null;
+        let onAbort: (() => void) | null = null;
+
+        const proc = spawn(binary, args, {
+          stdio: ["ignore", "pipe", "pipe"],
+          env: buildChildProcessEnv(),
+        });
         speechResourceManager.trackProcess("stt", proc);
 
         let stdout = "";
@@ -496,17 +581,55 @@ const localCliSttProvider: SttProvider = {
         proc.stdout.on("data", (d: Buffer) => { stdout += d.toString("utf-8"); });
         proc.stderr.on("data", (d: Buffer) => { stderr += d.toString("utf-8"); });
 
+        const cleanup = () => {
+          clearTimeout(timeoutTimer);
+          if (hardKillTimer) {
+            clearTimeout(hardKillTimer);
+            hardKillTimer = null;
+          }
+          if (signal && onAbort) {
+            signal.removeEventListener("abort", onAbort);
+          }
+        };
+
+        const terminateProc = () => {
+          try { proc.kill("SIGTERM"); } catch { }
+          hardKillTimer = setTimeout(() => {
+            try { proc.kill("SIGKILL"); } catch { }
+          }, 2000);
+          hardKillTimer.unref?.();
+        };
+
+        const timeoutTimer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          terminateProc();
+          cleanup();
+          reject(new Error(`Local STT timed out after ${LOCAL_CLI_SPEECH_TIMEOUT_MS / 1000}s`));
+        }, LOCAL_CLI_SPEECH_TIMEOUT_MS);
+        timeoutTimer.unref?.();
+
         if (signal) {
-          signal.addEventListener("abort", () => {
-            try { proc.kill("SIGTERM"); } catch { }
+          onAbort = () => {
+            if (settled) return;
+            settled = true;
+            terminateProc();
+            cleanup();
             reject(new Error("STT operation aborted"));
-          }, { once: true });
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
         }
 
-        proc.on("error", (err) =>
-          reject(new Error(`Failed to spawn local STT binary "${binary}": ${err.message}`))
-        );
+        proc.on("error", (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error(`Failed to spawn local STT binary "${binary}": ${err.message}`));
+        });
         proc.on("close", (code) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
           if (code === 0) {
             resolve(stdout.trim());
           } else {
@@ -537,6 +660,14 @@ const openAiTtsProvider: TtsProvider = {
           "No TTS endpoint configured. Configure a TTS endpoint in Settings > Speech or select Browser SpeechSynthesis."
         );
       }
+    } else {
+      const endpointOrigin = parseUrlOrigin(rawEndpoint);
+      const matchingBackend = endpointOrigin
+        ? backendRegistry
+            .getAll()
+            .find((b) => parseUrlOrigin(b.baseUrl) === endpointOrigin)
+        : undefined;
+      apiKey = matchingBackend?.apiKey;
     }
 
     const url = rawEndpoint.endsWith("/audio/speech")
@@ -582,6 +713,10 @@ const openAiTtsProvider: TtsProvider = {
 
 const localCliTtsProvider: TtsProvider = {
   async synthesize(text, cfg, signal) {
+    if (signal?.aborted) {
+      throw new Error("TTS operation aborted");
+    }
+
     const binary = (cfg.ttsEndpoint || "qwentts").trim();
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "blombrain-tts-"));
     const outPath = path.join(tmpDir, `output-${randomUUID()}.wav`);
@@ -601,23 +736,68 @@ const localCliTtsProvider: TtsProvider = {
       args.push("--output", outPath);
 
       await new Promise<void>((resolve, reject) => {
-        const proc = spawn(binary, args, { stdio: ["ignore", "pipe", "pipe"] });
+        let settled = false;
+        let hardKillTimer: ReturnType<typeof setTimeout> | null = null;
+        let onAbort: (() => void) | null = null;
+
+        const proc = spawn(binary, args, {
+          stdio: ["ignore", "pipe", "pipe"],
+          env: buildChildProcessEnv(),
+        });
         speechResourceManager.trackProcess("tts", proc);
 
         let stderr = "";
         proc.stderr.on("data", (d: Buffer) => { stderr += d.toString("utf-8"); });
 
+        const cleanup = () => {
+          clearTimeout(timeoutTimer);
+          if (hardKillTimer) {
+            clearTimeout(hardKillTimer);
+            hardKillTimer = null;
+          }
+          if (signal && onAbort) {
+            signal.removeEventListener("abort", onAbort);
+          }
+        };
+
+        const terminateProc = () => {
+          try { proc.kill("SIGTERM"); } catch { }
+          hardKillTimer = setTimeout(() => {
+            try { proc.kill("SIGKILL"); } catch { }
+          }, 2000);
+          hardKillTimer.unref?.();
+        };
+
+        const timeoutTimer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          terminateProc();
+          cleanup();
+          reject(new Error(`Local TTS (${binary}) timed out after ${LOCAL_CLI_SPEECH_TIMEOUT_MS / 1000}s`));
+        }, LOCAL_CLI_SPEECH_TIMEOUT_MS);
+        timeoutTimer.unref?.();
+
         if (signal) {
-          signal.addEventListener("abort", () => {
-            try { proc.kill("SIGTERM"); } catch { }
+          onAbort = () => {
+            if (settled) return;
+            settled = true;
+            terminateProc();
+            cleanup();
             reject(new Error("TTS operation aborted"));
-          }, { once: true });
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
         }
 
-        proc.on("error", (err) =>
-          reject(new Error(`Failed to spawn local TTS binary "${binary}": ${err.message}`))
-        );
+        proc.on("error", (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error(`Failed to spawn local TTS binary "${binary}": ${err.message}`));
+        });
         proc.on("close", (code) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
           if (code === 0 && fs.existsSync(outPath)) {
             resolve();
           } else {

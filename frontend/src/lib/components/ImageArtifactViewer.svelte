@@ -61,6 +61,13 @@
   let panOriginX = 0;
   let panOriginY = 0;
 
+  // Two-finger touch pinch-to-zoom state
+  const activePointers = new Map<number, { x: number; y: number }>();
+  let isPinching = $state(false);
+  let prevPinchDist = 0;
+  let prevPinchMidX = 0;
+  let prevPinchMidY = 0;
+
   // Region selection drag state (in image pixel coordinates)
   interface PixelRect {
     x: number;
@@ -188,6 +195,12 @@
       activeCommentId = null;
       editingCommentId = null;
       liveSelection = null;
+      activePointers.clear();
+      isPinching = false;
+      isPanning = false;
+      panPointerId = null;
+      isSelecting = false;
+      selectPointerId = null;
     }
   });
 
@@ -264,12 +277,44 @@
     };
   });
 
+  function getTwoPointerMetrics() {
+    const pts = Array.from(activePointers.values());
+    const p1 = pts[0];
+    const p2 = pts[1];
+    return {
+      dist: Math.hypot(p2.x - p1.x, p2.y - p1.y),
+      midX: (p1.x + p2.x) / 2,
+      midY: (p1.y + p2.y) / 2,
+    };
+  }
+
   function handlePointerDown(e: PointerEvent) {
     if (!viewportEl || !naturalWidth || !naturalHeight) return;
     // Ignore clicks on floating popovers or existing comment pins
     const target = e.target as HTMLElement | null;
     if (target?.closest("[data-comment-popover], [data-comment-pin]")) {
       return;
+    }
+
+    if (e.pointerType === "touch") {
+      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (activePointers.size >= 2) {
+        e.preventDefault();
+        isPanning = false;
+        panPointerId = null;
+        isSelecting = false;
+        selectPointerId = null;
+        liveSelection = null;
+        isPinching = true;
+        const { dist, midX, midY } = getTwoPointerMetrics();
+        prevPinchDist = dist;
+        prevPinchMidX = midX;
+        prevPinchMidY = midY;
+        try {
+          viewportEl.setPointerCapture(e.pointerId);
+        } catch { }
+        return;
+      }
     }
 
     // Middle mouse button always pans; Shift+drag in Pan mode selects a region for commenting
@@ -286,7 +331,9 @@
       panStartClientY = e.clientY;
       panOriginX = panX;
       panOriginY = panY;
-      viewportEl.setPointerCapture(e.pointerId);
+      try {
+        viewportEl.setPointerCapture(e.pointerId);
+      } catch { }
       return;
     }
 
@@ -303,11 +350,30 @@
       selectStartClientX = e.clientX;
       selectStartClientY = e.clientY;
       liveSelection = { x: pt.x, y: pt.y, w: 0, h: 0, isPoint: true };
-      viewportEl.setPointerCapture(e.pointerId);
+      try {
+        viewportEl.setPointerCapture(e.pointerId);
+      } catch { }
     }
   }
 
   function handlePointerMove(e: PointerEvent) {
+    if (activePointers.has(e.pointerId)) {
+      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    }
+
+    if (isPinching && activePointers.size >= 2) {
+      const { dist, midX, midY } = getTwoPointerMetrics();
+      panX += midX - prevPinchMidX;
+      panY += midY - prevPinchMidY;
+      if (prevPinchDist > 4 && dist > 4) {
+        zoomTo(scale * (dist / prevPinchDist), midX, midY);
+      }
+      prevPinchDist = dist;
+      prevPinchMidX = midX;
+      prevPinchMidY = midY;
+      return;
+    }
+
     if (isPanning && e.pointerId === panPointerId) {
       panX = panOriginX + (e.clientX - panStartClientX);
       panY = panOriginY + (e.clientY - panStartClientY);
@@ -335,6 +401,29 @@
   }
 
   function handlePointerUp(e: PointerEvent) {
+    const hadPointer = activePointers.delete(e.pointerId);
+    if (hadPointer) {
+      try {
+        viewportEl?.releasePointerCapture(e.pointerId);
+      } catch { }
+    }
+
+    if (isPinching) {
+      if (activePointers.size < 2) {
+        isPinching = false;
+        if (activePointers.size === 1 && effectivePanMode) {
+          const [remId, remPos] = Array.from(activePointers.entries())[0];
+          isPanning = true;
+          panPointerId = remId;
+          panStartClientX = remPos.x;
+          panStartClientY = remPos.y;
+          panOriginX = panX;
+          panOriginY = panY;
+        }
+      }
+      return;
+    }
+
     if (isPanning && e.pointerId === panPointerId) {
       isPanning = false;
       panPointerId = null;
@@ -551,7 +640,7 @@
         data-image-zoom-fit
         onclick={fitToView}
         title="Fit image to panel"
-        class="rounded px-2 py-0.5 text-[11px] font-medium text-fg-muted hover:bg-bg-hover hover:text-fg transition-colors cursor-pointer"
+        class="inline-flex min-h-7 items-center justify-center rounded px-2 py-0.5 text-[11px] font-medium text-fg-muted hover:bg-bg-hover hover:text-fg transition-colors cursor-pointer"
       >
         Fit
       </button>
@@ -560,7 +649,7 @@
         data-image-zoom-100
         onclick={() => centerAtScale(1)}
         title="Actual size (100%)"
-        class="rounded px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer {zoomPercent === 100
+        class="inline-flex min-h-7 items-center justify-center rounded px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer {zoomPercent === 100
           ? 'bg-accent/15 text-accent'
           : 'text-fg-muted hover:bg-bg-hover hover:text-fg'}"
       >
@@ -573,7 +662,7 @@
         disabled={scale <= MIN_SCALE + 0.001}
         aria-label="Zoom out"
         title="Zoom out"
-        class="flex h-6 w-6 items-center justify-center rounded text-fg-muted hover:bg-bg-hover hover:text-fg transition-colors cursor-pointer disabled:opacity-35"
+        class="flex h-7 w-7 items-center justify-center rounded text-fg-muted hover:bg-bg-hover hover:text-fg transition-colors cursor-pointer disabled:opacity-35"
       >
         <ZoomOut size={13} />
       </button>
@@ -590,7 +679,7 @@
         disabled={scale >= MAX_SCALE - 0.01}
         aria-label="Zoom in"
         title="Zoom in (up to 1600%)"
-        class="flex h-6 w-6 items-center justify-center rounded text-fg-muted hover:bg-bg-hover hover:text-fg transition-colors cursor-pointer disabled:opacity-35"
+        class="flex h-7 w-7 items-center justify-center rounded text-fg-muted hover:bg-bg-hover hover:text-fg transition-colors cursor-pointer disabled:opacity-35"
       >
         <ZoomIn size={13} />
       </button>

@@ -7,6 +7,14 @@ import type { McpServerRow, McpServerOut, McpServerWriteBody } from "../types.js
 
 export const MCP_SECRET_MASK = "••••••••";
 
+export interface McpToolAnnotations {
+  title?: string;
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
 export interface McpToolDefinition {
   serverId: string;
   serverName: string;
@@ -15,6 +23,7 @@ export interface McpToolDefinition {
   name: string;
   description?: string;
   inputSchema: Record<string, any>;
+  annotations?: McpToolAnnotations;
 }
 
 function maskRecord(rec: Record<string, string>): Record<string, string> {
@@ -27,6 +36,7 @@ function maskRecord(rec: Record<string, string>): Record<string, string> {
 
 class McpManager {
   private clients = new Map<string, { client: Client; transport: any; status: "connected" | "connecting" | "error" | "stopped"; error?: string }>();
+  private connectingPromises = new Map<string, Promise<Client | null>>();
   private crashCounts = new Map<string, number>();
   private toolsCache = new Map<string, McpToolDefinition[]>();
 
@@ -166,108 +176,209 @@ class McpManager {
     return this.connectServer(row);
   }
 
-  public async connectServer(row: McpServerRow): Promise<Client | null> {
-    const crashes = this.crashCounts.get(row.id) ?? 0;
-    if (crashes >= 3) {
-      console.error(`[McpManager] Server ${row.name} (${row.id}) exceeded max crash retry limit (3).`);
-      this.clients.set(row.id, {
-        client: null as any,
-        transport: null,
-        status: "error",
-        error: "Exceeded maximum retry attempts (3 restarts).",
-      });
-      return null;
-    }
+  private attachConnectionLifecycleHandlers(serverId: string, serverName: string, client: Client, transport: any): void {
+    const handleDisconnect = () => {
+      const current = this.clients.get(serverId);
+      if (!current || current.client !== client) return;
+      this.clients.delete(serverId);
+    };
 
-    this.clients.set(row.id, { client: null as any, transport: null, status: "connecting" });
-
-    let args: string[] = [];
-    let env: Record<string, string> = {};
-    let headers: Record<string, string> = {};
-    try { args = JSON.parse(row.args); } catch { }
-    try { env = JSON.parse(row.env); } catch { }
-    try { headers = JSON.parse(row.headers || "{}"); } catch { }
-
-    if (row.type === "stdio") {
-      try {
-        const cleanProcessEnv: Record<string, string> = {};
-        for (const [k, v] of Object.entries(process.env)) {
-          if (v !== undefined) cleanProcessEnv[k] = v;
-        }
-        const client = new Client({ name: "blombrain-backend", version: "0.1.0" }, { capabilities: {} });
-        const transport = new StdioClientTransport({
-          command: row.command_or_url,
-          args,
-          env: { ...cleanProcessEnv, ...env },
-        });
-        await client.connect(transport);
-        this.clients.set(row.id, { client, transport, status: "connected" });
-        this.crashCounts.set(row.id, 0);
-        return client;
-      } catch (err: any) {
-        console.error(`[McpManager] Failed to connect stdio server ${row.name}:`, err);
-        this.crashCounts.set(row.id, crashes + 1);
-        this.clients.set(row.id, {
-          client: null as any,
-          transport: null,
-          status: "error",
-          error: err?.message || String(err),
-        });
-        return null;
-      }
-    }
-
-    // HTTP server: try Streamable HTTP first (modern standard), fall back to SSE (legacy)
-    const serverUrl = new URL(row.command_or_url);
-    const requestInit: RequestInit = Object.keys(headers).length > 0 ? { headers } : {};
-
-    // --- Attempt 1: StreamableHTTPClientTransport (used by Firecrawl, most modern servers) ---
-    try {
-      const client = new Client({ name: "blombrain-backend", version: "0.1.0" }, { capabilities: {} });
-      const transport = new StreamableHTTPClientTransport(serverUrl, {
-        requestInit,
-      });
-      await client.connect(transport);
-      this.clients.set(row.id, { client, transport, status: "connected" });
-      this.crashCounts.set(row.id, 0);
-      console.log(`[McpManager] Connected to ${row.name} via Streamable HTTP`);
-      return client;
-    } catch (streamErr: any) {
-      console.warn(`[McpManager] Streamable HTTP failed for ${row.name}, trying SSE fallback:`, streamErr?.message || streamErr);
-    }
-
-    // --- Attempt 2: SSEClientTransport (legacy, for servers that only support SSE) ---
-    try {
-      const client = new Client({ name: "blombrain-backend", version: "0.1.0" }, { capabilities: {} });
-      const transport = new SSEClientTransport(serverUrl, {
-        requestInit,
-      });
-      await client.connect(transport);
-      this.clients.set(row.id, { client, transport, status: "connected" });
-      this.crashCounts.set(row.id, 0);
-      console.log(`[McpManager] Connected to ${row.name} via SSE (legacy)`);
-      return client;
-    } catch (sseErr: any) {
-      const errMsg = sseErr?.message || String(sseErr);
-      console.error(`[McpManager] Both Streamable HTTP and SSE failed for ${row.name}:`, errMsg);
-      this.crashCounts.set(row.id, crashes + 1);
-      this.clients.set(row.id, {
+    const handleError = (err: unknown) => {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.error(`[McpManager] Transport error for ${serverName}:`, errMsg);
+      const current = this.clients.get(serverId);
+      if (!current || current.client !== client) return;
+      this.clients.set(serverId, {
         client: null as any,
         transport: null,
         status: "error",
         error: errMsg,
       });
-      return null;
+      try {
+        if (transport?.close) {
+          Promise.resolve(transport.close()).catch(() => {});
+        }
+      } catch { }
+    };
+
+    client.onclose = () => handleDisconnect();
+    client.onerror = (err) => handleError(err);
+
+    if (transport && typeof transport === "object") {
+      const prevClose = typeof transport.onclose === "function" ? transport.onclose.bind(transport) : null;
+      const prevError = typeof transport.onerror === "function" ? transport.onerror.bind(transport) : null;
+      transport.onclose = () => {
+        try { prevClose?.(); } catch { }
+        handleDisconnect();
+      };
+      transport.onerror = (err: unknown) => {
+        try { prevError?.(err); } catch { }
+        handleError(err);
+      };
     }
   }
 
+  public async connectServer(row: McpServerRow): Promise<Client | null> {
+    const inFlight = this.connectingPromises.get(row.id);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    let connectPromise: Promise<Client | null>;
+    connectPromise = (async () => {
+      const crashes = this.crashCounts.get(row.id) ?? 0;
+      if (crashes >= 3) {
+        console.error(`[McpManager] Server ${row.name} (${row.id}) exceeded max crash retry limit (3).`);
+        this.clients.set(row.id, {
+          client: null as any,
+          transport: null,
+          status: "error",
+          error: "Exceeded maximum retry attempts (3 restarts).",
+        });
+        return null;
+      }
+
+      this.clients.set(row.id, { client: null as any, transport: null, status: "connecting" });
+
+      let args: string[] = [];
+      let env: Record<string, string> = {};
+      let headers: Record<string, string> = {};
+      try { args = JSON.parse(row.args); } catch { }
+      try { env = JSON.parse(row.env); } catch { }
+      try { headers = JSON.parse(row.headers || "{}"); } catch { }
+
+      const isSuperseded = () => this.connectingPromises.get(row.id) !== connectPromise;
+
+      if (row.type === "stdio") {
+        let transport: StdioClientTransport | null = null;
+        try {
+          const cleanProcessEnv: Record<string, string> = {};
+          for (const [k, v] of Object.entries(process.env)) {
+            if (k === "BLOMBRAIN_LAUNCH_SECRET") continue;
+            if (v !== undefined) cleanProcessEnv[k] = v;
+          }
+          const client = new Client({ name: "blombrain-backend", version: "0.1.0" }, { capabilities: {} });
+          transport = new StdioClientTransport({
+            command: row.command_or_url,
+            args,
+            env: { ...cleanProcessEnv, ...env },
+          });
+          await client.connect(transport);
+          if (isSuperseded()) {
+            try { await transport.close(); } catch { }
+            return null;
+          }
+          this.attachConnectionLifecycleHandlers(row.id, row.name, client, transport);
+          this.clients.set(row.id, { client, transport, status: "connected" });
+          this.crashCounts.set(row.id, 0);
+          return client;
+        } catch (err: any) {
+          try { await transport?.close(); } catch { }
+          if (isSuperseded()) return null;
+          console.error(`[McpManager] Failed to connect stdio server ${row.name}:`, err);
+          this.crashCounts.set(row.id, crashes + 1);
+          this.clients.set(row.id, {
+            client: null as any,
+            transport: null,
+            status: "error",
+            error: err?.message || String(err),
+          });
+          return null;
+        }
+      }
+
+      // HTTP server: validate URL before connecting so invalid URLs never stick in "connecting"
+      let serverUrl: URL;
+      try {
+        serverUrl = new URL(row.command_or_url);
+      } catch (urlErr: any) {
+        if (isSuperseded()) return null;
+        const errMsg = urlErr?.message || String(urlErr);
+        console.error(`[McpManager] Invalid URL for HTTP server ${row.name}:`, errMsg);
+        this.crashCounts.set(row.id, crashes + 1);
+        this.clients.set(row.id, {
+          client: null as any,
+          transport: null,
+          status: "error",
+          error: `Invalid server URL: ${errMsg}`,
+        });
+        return null;
+      }
+
+      const requestInit: RequestInit = Object.keys(headers).length > 0 ? { headers } : {};
+
+      // --- Attempt 1: StreamableHTTPClientTransport (used by Firecrawl, most modern servers) ---
+      let streamTransport: StreamableHTTPClientTransport | null = null;
+      try {
+        const client = new Client({ name: "blombrain-backend", version: "0.1.0" }, { capabilities: {} });
+        streamTransport = new StreamableHTTPClientTransport(serverUrl, {
+          requestInit,
+        });
+        await client.connect(streamTransport);
+        if (isSuperseded()) {
+          try { await streamTransport.close(); } catch { }
+          return null;
+        }
+        this.attachConnectionLifecycleHandlers(row.id, row.name, client, streamTransport);
+        this.clients.set(row.id, { client, transport: streamTransport, status: "connected" });
+        this.crashCounts.set(row.id, 0);
+        console.log(`[McpManager] Connected to ${row.name} via Streamable HTTP`);
+        return client;
+      } catch (streamErr: any) {
+        try { await streamTransport?.close(); } catch { }
+        if (isSuperseded()) return null;
+        console.warn(`[McpManager] Streamable HTTP failed for ${row.name}, trying SSE fallback:`, streamErr?.message || streamErr);
+      }
+
+      // --- Attempt 2: SSEClientTransport (legacy, for servers that only support SSE) ---
+      let sseTransport: SSEClientTransport | null = null;
+      try {
+        const client = new Client({ name: "blombrain-backend", version: "0.1.0" }, { capabilities: {} });
+        sseTransport = new SSEClientTransport(serverUrl, {
+          requestInit,
+        });
+        await client.connect(sseTransport);
+        if (isSuperseded()) {
+          try { await sseTransport.close(); } catch { }
+          return null;
+        }
+        this.attachConnectionLifecycleHandlers(row.id, row.name, client, sseTransport);
+        this.clients.set(row.id, { client, transport: sseTransport, status: "connected" });
+        this.crashCounts.set(row.id, 0);
+        console.log(`[McpManager] Connected to ${row.name} via SSE (legacy)`);
+        return client;
+      } catch (sseErr: any) {
+        try { await sseTransport?.close(); } catch { }
+        if (isSuperseded()) return null;
+        const errMsg = sseErr?.message || String(sseErr);
+        console.error(`[McpManager] Both Streamable HTTP and SSE failed for ${row.name}:`, errMsg);
+        this.crashCounts.set(row.id, crashes + 1);
+        this.clients.set(row.id, {
+          client: null as any,
+          transport: null,
+          status: "error",
+          error: errMsg,
+        });
+        return null;
+      }
+    })().finally(() => {
+      if (this.connectingPromises.get(row.id) === connectPromise) {
+        this.connectingPromises.delete(row.id);
+      }
+    });
+
+    this.connectingPromises.set(row.id, connectPromise);
+    return connectPromise;
+  }
+
   public stopServer(id: string) {
+    this.connectingPromises.delete(id);
     const active = this.clients.get(id);
     if (active) {
+      this.clients.delete(id);
       try {
         if (active.transport?.close) active.transport.close();
       } catch { }
-      this.clients.delete(id);
     }
     this.crashCounts.delete(id);
     // Config changed or server stopped -- cached tool schemas may now be stale.
@@ -290,6 +401,22 @@ class McpManager {
     return this.getAllServers().find((s) => s.id === id) ?? null;
   }
 
+  private mapToolDefinition(
+    serverMeta: Pick<McpServerOut, "id" | "name" | "summary" | "keywords">,
+    t: { name: string; description?: string; inputSchema: unknown; annotations?: McpToolAnnotations }
+  ): McpToolDefinition {
+    return {
+      serverId: serverMeta.id,
+      serverName: serverMeta.name,
+      serverSummary: serverMeta.summary ?? null,
+      serverKeywords: serverMeta.keywords ?? null,
+      name: `${serverMeta.name}__${t.name}`,
+      description: t.description,
+      inputSchema: t.inputSchema as Record<string, any>,
+      ...(t.annotations ? { annotations: t.annotations } : {}),
+    };
+  }
+
   public async getAvailableTools(excludedIds: string[] = []): Promise<McpToolDefinition[]> {
     const servers = this.getAllServers(excludedIds).filter((s) => s.isEnabled);
     const tools: McpToolDefinition[] = [];
@@ -300,15 +427,9 @@ class McpManager {
 
       try {
         const res = await client.listTools();
-        const serverTools: McpToolDefinition[] = res.tools.map((t) => ({
-          serverId: serverRow.id,
-          serverName: serverRow.name,
-          serverSummary: serverRow.summary ?? null,
-          serverKeywords: serverRow.keywords ?? null,
-          name: `${serverRow.name}__${t.name}`,
-          description: t.description,
-          inputSchema: t.inputSchema as Record<string, any>,
-        }));
+        const serverTools: McpToolDefinition[] = res.tools.map((t) =>
+          this.mapToolDefinition(serverRow, t)
+        );
         this.toolsCache.set(serverRow.id, serverTools);
         tools.push(...serverTools);
       } catch (err) {
@@ -345,15 +466,9 @@ class McpManager {
 
       try {
         const res = await client.listTools();
-        const serverTools: McpToolDefinition[] = res.tools.map((t) => ({
-          serverId: serverMeta.id,
-          serverName: serverMeta.name,
-          serverSummary: serverMeta.summary ?? null,
-          serverKeywords: serverMeta.keywords ?? null,
-          name: `${serverMeta.name}__${t.name}`,
-          description: t.description,
-          inputSchema: t.inputSchema as Record<string, any>,
-        }));
+        const serverTools: McpToolDefinition[] = res.tools.map((t) =>
+          this.mapToolDefinition(serverMeta, t)
+        );
         this.toolsCache.set(id, serverTools);
         tools.push(...serverTools);
       } catch (err) {
@@ -380,15 +495,7 @@ class McpManager {
       if (!cached && active && active.status === "connected" && active.client) {
         try {
           const res = await active.client.listTools();
-          cached = res.tools.map((t) => ({
-            serverId: server.id,
-            serverName: server.name,
-            serverSummary: server.summary ?? null,
-            serverKeywords: server.keywords ?? null,
-            name: `${server.name}__${t.name}`,
-            description: t.description,
-            inputSchema: t.inputSchema as Record<string, any>,
-          }));
+          cached = res.tools.map((t) => this.mapToolDefinition(server, t));
           this.toolsCache.set(server.id, cached);
         } catch {
           cached = undefined;
@@ -409,9 +516,52 @@ class McpManager {
   }
 
   /** Strips the `${serverName}__` prefix off a fully-qualified tool name. */
-  private rawToolName(qualifiedName: string): string {
+  private rawToolName(qualifiedName: string, serverName?: string): string {
+    if (serverName) {
+      const prefix = `${serverName}__`;
+      if (qualifiedName.startsWith(prefix)) {
+        return qualifiedName.slice(prefix.length);
+      }
+    }
     const idx = qualifiedName.indexOf("__");
     return idx === -1 ? qualifiedName : qualifiedName.slice(idx + 2);
+  }
+
+  private resolveServerAndToolName(
+    toolNameWithPrefix: string,
+    servers: McpServerOut[]
+  ): { server: McpServerOut; actualToolName: string } | { error: string } {
+    // 1. Check cached tool definitions first for an exact match
+    for (const s of servers) {
+      const cached = this.toolsCache.get(s.id);
+      if (!cached) continue;
+      const found = cached.find((t) => t.name === toolNameWithPrefix);
+      if (found && toolNameWithPrefix.startsWith(`${s.name}__`) && toolNameWithPrefix.length > s.name.length + 2) {
+        return {
+          server: s,
+          actualToolName: toolNameWithPrefix.slice(s.name.length + 2),
+        };
+      }
+    }
+
+    // 2. Match against known server name prefixes (longest first to handle __ in server names)
+    const sortedByNameLen = [...servers].sort((a, b) => b.name.length - a.name.length);
+    for (const s of sortedByNameLen) {
+      const prefix = `${s.name}__`;
+      if (toolNameWithPrefix.startsWith(prefix) && toolNameWithPrefix.length > prefix.length) {
+        return {
+          server: s,
+          actualToolName: toolNameWithPrefix.slice(prefix.length),
+        };
+      }
+    }
+
+    const sepIdx = toolNameWithPrefix.indexOf("__");
+    if (sepIdx === -1 || sepIdx === toolNameWithPrefix.length - 2) {
+      return { error: `[mcp-server] Invalid tool name format: ${toolNameWithPrefix}` };
+    }
+    const guessedServer = toolNameWithPrefix.slice(0, sepIdx);
+    return { error: `[mcp-server] Server "${guessedServer}" not found` };
   }
 
   /**
@@ -458,7 +608,7 @@ class McpManager {
 
     let best: { tool: McpToolDefinition; score: number } | undefined;
     for (const t of candidates) {
-      const rawName = this.rawToolName(t.name);
+      const rawName = this.rawToolName(t.name, t.serverName);
       if (rawName === mainToolRawName) continue;
 
       const nameTokens = this.tokenize(rawName);
@@ -483,8 +633,17 @@ class McpManager {
     return this.findLinkedTool(serverId, mainToolRawName, ["cancel", "stop", "abort", "kill"]);
   }
 
-  private async invokeRaw(client: Client, actualToolName: string, args: Record<string, any>): Promise<{ content: string; isError?: boolean }> {
-    const res = (await client.callTool({ name: actualToolName, arguments: args })) as any;
+  private async invokeRaw(
+    client: Client,
+    actualToolName: string,
+    args: Record<string, any>,
+    signal?: AbortSignal
+  ): Promise<{ content: string; isError?: boolean }> {
+    const res = (await client.callTool(
+      { name: actualToolName, arguments: args },
+      undefined,
+      signal ? { signal } : undefined
+    )) as any;
     let textResult = "";
     if (Array.isArray(res.content)) {
       textResult = res.content.map((c: any) => (c.type === "text" ? c.text : JSON.stringify(c))).join("\n");
@@ -502,36 +661,72 @@ class McpManager {
     const HARD_CAP_MS = 300_000; // 5 minutes, covers the initial call + all polling
     const startTime = Date.now();
 
-    const parts = toolNameWithPrefix.split("__");
-    if (parts.length < 2) {
-      return { content: `[mcp-server] Invalid tool name format: ${toolNameWithPrefix}`, isError: true };
+    const servers = this.getAllServers();
+    const resolved = this.resolveServerAndToolName(toolNameWithPrefix, servers);
+    if ("error" in resolved) {
+      return { content: resolved.error, isError: true };
     }
 
-    const serverName = parts[0];
-    const actualToolName = parts.slice(1).join("__");
+    const { server, actualToolName } = resolved;
 
-    const servers = this.getAllServers();
-    const server = servers.find((s) => s.name === serverName);
-    if (!server) {
-      return { content: `[mcp-server] Server "${serverName}" not found`, isError: true };
+    if (options.signal?.aborted) {
+      return { content: `[mcp-server] Tool '${toolNameWithPrefix}' aborted by user`, isError: true };
     }
 
     const client = await this.getClient(server.id);
     if (!client) {
-      return { content: `[mcp-server] Server "${serverName}" failed to connect`, isError: true };
+      return { content: `[mcp-server] Server "${server.name}" failed to connect`, isError: true };
     }
 
     const withHardCap = <T,>(p: Promise<T>): Promise<T> => {
+      if (options.signal?.aborted) {
+        return Promise.reject(new Error(`MCP tool '${toolNameWithPrefix}' aborted by user`));
+      }
       const remaining = HARD_CAP_MS - (Date.now() - startTime);
       return new Promise<T>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`MCP tool '${toolNameWithPrefix}' exceeded 5-minute hard cap`)), Math.max(0, remaining));
-        p.then((v) => { clearTimeout(timer); resolve(v); }, (e) => { clearTimeout(timer); reject(e); });
+        let settled = false;
+        let onAbort: (() => void) | null = null;
+        const cleanup = () => {
+          clearTimeout(timer);
+          if (onAbort && options.signal) {
+            options.signal.removeEventListener("abort", onAbort);
+          }
+        };
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error(`MCP tool '${toolNameWithPrefix}' exceeded 5-minute hard cap`));
+        }, Math.max(0, remaining));
+        if (options.signal) {
+          onAbort = () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(new Error(`MCP tool '${toolNameWithPrefix}' aborted by user`));
+          };
+          options.signal.addEventListener("abort", onAbort, { once: true });
+        }
+        p.then(
+          (v) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve(v);
+          },
+          (e) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(e);
+          }
+        );
       });
     };
 
     let initial: { content: string; isError?: boolean };
     try {
-      initial = await withHardCap(this.invokeRaw(client, actualToolName, args));
+      initial = await withHardCap(this.invokeRaw(client, actualToolName, args, options.signal));
     } catch (err: any) {
       console.error(`[McpManager] Error executing tool ${toolNameWithPrefix}:`, err);
       return { content: `[mcp-server] failed to respond: ${err?.message || String(err)}`, isError: true };
@@ -554,8 +749,16 @@ class McpManager {
       // rather than silently hanging; the model can see the raw job handle.
       return initial;
     }
-    const statusRawName = this.rawToolName(statusTool.name);
+    const statusRawName = this.rawToolName(statusTool.name, statusTool.serverName);
     const cancelTool = this.findCancelTool(server.id, actualToolName);
+
+    const fireCancel = () => {
+      if (cancelTool) {
+        const cancelRawName = this.rawToolName(cancelTool.name, cancelTool.serverName);
+        // Fire-and-forget cancellation; don't let it block or throw.
+        this.invokeRaw(client, cancelRawName, { id: job.jobId, job_id: job.jobId, jobId: job.jobId }).catch(() => { });
+      }
+    };
 
     let delayMs = 1500;
     const MAX_DELAY_MS = 15_000;
@@ -567,11 +770,7 @@ class McpManager {
 
     while (true) {
       if (options.signal?.aborted) {
-        if (cancelTool) {
-          const cancelRawName = this.rawToolName(cancelTool.name);
-          // Fire-and-forget cancellation; don't let it block or throw.
-          this.invokeRaw(client, cancelRawName, { id: job.jobId, job_id: job.jobId, jobId: job.jobId }).catch(() => { });
-        }
+        fireCancel();
         return { content: `[mcp-server] Job ${job.jobId} aborted by user`, isError: true };
       }
 
@@ -588,19 +787,38 @@ class McpManager {
         message: `Polling job ${job.jobId} (attempt ${attempts})...`,
       });
 
-      // Sleep with abort-awareness so we don't block past a user cancellation.
-      await new Promise<void>((resolve) => {
-        const t = setTimeout(resolve, delayMs);
-        options.signal?.addEventListener("abort", () => { clearTimeout(t); resolve(); }, { once: true });
-      });
+      // Sleep with abort-awareness and explicit listener cleanup so we never leak abort listeners.
+      if (!options.signal?.aborted) {
+        await new Promise<void>((resolve) => {
+          const onAbort = () => {
+            clearTimeout(t);
+            resolve();
+          };
+          const t = setTimeout(() => {
+            options.signal?.removeEventListener("abort", onAbort);
+            resolve();
+          }, delayMs);
+          options.signal?.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+
+      if (options.signal?.aborted) {
+        fireCancel();
+        return { content: `[mcp-server] Job ${job.jobId} aborted by user`, isError: true };
+      }
+
       delayMs = Math.min(delayMs * BACKOFF_FACTOR, MAX_DELAY_MS);
 
       let statusResult: { content: string; isError?: boolean };
       try {
         statusResult = await withHardCap(
-          this.invokeRaw(client, statusRawName, { id: job.jobId, job_id: job.jobId, jobId: job.jobId })
+          this.invokeRaw(client, statusRawName, { id: job.jobId, job_id: job.jobId, jobId: job.jobId }, options.signal)
         );
       } catch (err: any) {
+        if (options.signal?.aborted) {
+          fireCancel();
+          return { content: `[mcp-server] Job ${job.jobId} aborted by user`, isError: true };
+        }
         return { content: `[mcp-server] status check failed: ${err?.message || String(err)}`, isError: true };
       }
 

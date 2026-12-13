@@ -414,6 +414,8 @@ export interface ConversationDetail extends ConversationSummary {
   scratchpad?: ScratchpadEntryInfo[];
   checklist?: ConversationChecklistInfo | null;
   subagents?: SubagentRunSummary[];
+  isGenerating?: boolean;
+  activeAssistantMessageId?: string | null;
 }
 
 /** Message shape returned from the API. */

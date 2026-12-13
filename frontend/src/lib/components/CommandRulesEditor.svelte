@@ -374,20 +374,20 @@
               </div>
             </div>
           {:else}
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex min-w-0 flex-1 items-center gap-2">
+            <div class="flex flex-wrap sm:flex-nowrap items-center justify-between gap-x-2 gap-y-2">
+              <div class="flex w-full sm:w-auto sm:flex-1 min-w-0 items-center gap-2">
                 <code
                   class="truncate font-mono text-xs text-fg"
                   title={rule.pattern}
                 >
                   {rule.pattern}
                 </code>
-                <span class="shrink-0 rounded bg-bg-inset border border-line/60 px-1.5 py-0.2 font-mono text-[10px] text-fg-subtle">
+                <span class="shrink-0 rounded bg-bg-inset border border-line/60 px-1.5 py-0.5 font-mono text-[10px] text-fg-subtle">
                   {rule.matchMode}
                 </span>
               </div>
 
-              <div class="flex shrink-0 items-center gap-2">
+              <div class="flex ml-auto shrink-0 items-center gap-2">
                 <label
                   class="inline-flex items-center gap-1 text-[11px] text-fg-muted hover:text-fg cursor-pointer select-none"
                   title="Allow network access when this rule auto-approves a command"
@@ -411,7 +411,7 @@
                     </span>
                   </span>
                   <Globe size={11} class={rule.allowNetwork ? "text-accent" : "text-fg-subtle"} />
-                  <span class="hidden sm:inline">Net</span>
+                  <span>Net</span>
                 </label>
 
                 <ToggleSwitch

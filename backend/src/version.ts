@@ -20,7 +20,7 @@ function resolveAppVersion(): string {
       }
     } catch { }
   }
-  return "0.8.6";
+  return "0.9.0";
 }
 
 export const APP_VERSION = resolveAppVersion();

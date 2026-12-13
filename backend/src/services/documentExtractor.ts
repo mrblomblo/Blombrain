@@ -1,7 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 export const CODE_EXTENSIONS = [
   ".ts", ".tsx", ".mts", ".cts", ".svelte", ".vue", ".js", ".jsx", ".mjs", ".cjs",
@@ -38,10 +41,17 @@ export function isBinaryBuffer(buf: Buffer): boolean {
   return suspiciousBytes / sampleLen > 0.15;
 }
 
+function safeFromCodePoint(cp: number, fallback: string): string {
+  if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff) {
+    return fallback;
+  }
+  return String.fromCodePoint(cp);
+}
+
 function decodeXmlEntities(text: string): string {
   return text
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (match, hex) => safeFromCodePoint(parseInt(hex, 16), match))
+    .replace(/&#(\d+);/g, (match, dec) => safeFromCodePoint(parseInt(dec, 10), match))
     .replace(/&quot;/g, '"')
     .replace(/&apos;/g, "'")
     .replace(/&lt;/g, "<")
@@ -53,6 +63,8 @@ function decodeXmlEntities(text: string): string {
  * Extracts a file by name from a ZIP buffer using the ZIP Central Directory.
  * Uses only Node's built-in `node:zlib` module.
  */
+const MAX_INFLATE_OUTPUT_BYTES = 50 * 1024 * 1024;
+
 function extractFileFromZipBuffer(zipBuf: Buffer, targetEntryName: string): Buffer | null {
   // Locate End of Central Directory (EOCD) signature 0x06054b50
   const minEocdOffset = Math.max(0, zipBuf.length - 65557);
@@ -95,9 +107,10 @@ function extractFileFromZipBuffer(zipBuf: Buffer, targetEntryName: string): Buff
 
       const compressedData = zipBuf.subarray(dataStart, dataEnd);
       if (compressionMethod === 0) {
+        if (compressedData.length > MAX_INFLATE_OUTPUT_BYTES) return null;
         return compressedData;
       } else if (compressionMethod === 8) {
-        return zlib.inflateRawSync(compressedData);
+        return zlib.inflateRawSync(compressedData, { maxOutputLength: MAX_INFLATE_OUTPUT_BYTES });
       }
       return null;
     }
@@ -183,8 +196,11 @@ function extractPdfTextFallback(pdfBuf: Buffer): string | null {
 
       let decodedStream = "";
       try {
-        decodedStream = zlib.inflateSync(rawSlice).toString("latin1");
-      } catch {
+        decodedStream = zlib.inflateSync(rawSlice, { maxOutputLength: MAX_INFLATE_OUTPUT_BYTES }).toString("latin1");
+      } catch (err: any) {
+        if (err?.code === "ERR_BUFFER_TOO_LARGE") {
+          continue;
+        }
         decodedStream = rawSlice.toString("latin1");
       }
 
@@ -264,13 +280,16 @@ export function extractPdfText(diskPath: string, fileBuf?: Buffer): string | nul
 
 export async function extractPdfTextAsync(diskPath: string, fileBuf?: Buffer): Promise<string | null> {
   try {
-    const out = execFileSync(process.env.BLOMBRAIN_PDFTOTEXT_PATH || "pdftotext", ["-layout", "-nopgbrk", diskPath, "-"], {
-      encoding: "utf-8",
-      timeout: 10_000,
-      maxBuffer: 10 * 1024 * 1024,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    const trimmed = out.trim();
+    const { stdout } = await execFileAsync(
+      process.env.BLOMBRAIN_PDFTOTEXT_PATH || "pdftotext",
+      ["-layout", "-nopgbrk", diskPath, "-"],
+      {
+        encoding: "utf-8",
+        timeout: 10_000,
+        maxBuffer: 10 * 1024 * 1024,
+      }
+    );
+    const trimmed = typeof stdout === "string" ? stdout.trim() : "";
     if (trimmed.length > 0) {
       return trimmed;
     }
@@ -278,7 +297,7 @@ export async function extractPdfTextAsync(diskPath: string, fileBuf?: Buffer): P
     // Fall through to bundled pure-JS unpdf extractor
   }
 
-  const buf = fileBuf ?? fs.readFileSync(diskPath);
+  const buf = fileBuf ?? (await fs.promises.readFile(diskPath));
   const unpdfText = await extractPdfTextWithUnpdf(buf);
   if (unpdfText) {
     return unpdfText;
@@ -374,7 +393,7 @@ export async function extractDocumentTextAsync(
 ): Promise<ExtractedDocumentResult> {
   const lowerName = originalName.toLowerCase();
   const lowerMime = (mimeType || "").toLowerCase();
-  const fileBuf = fs.readFileSync(diskPath);
+  const fileBuf = await fs.promises.readFile(diskPath);
 
   if (lowerName.endsWith(".pdf") || lowerMime === "application/pdf") {
     const pdfText = await extractPdfTextAsync(diskPath, fileBuf);

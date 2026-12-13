@@ -2,6 +2,7 @@ export const authStore = $state({
   initialized: false,
   authEnabled: false,
   authenticated: false,
+  logout,
 });
 
 export async function checkAuth() {
@@ -45,10 +46,13 @@ export async function login(password: string): Promise<{ success: boolean; error
 
 export async function logout(): Promise<void> {
   try {
-    await fetch("/api/auth/logout", {
+    const res = await fetch("/api/auth/logout", {
       method: "POST",
       credentials: "include",
     });
+    if (res.ok) {
+      authStore.authenticated = false;
+    }
   } catch (e) {
     console.error("[authStore] Logout error:", e);
   } finally {

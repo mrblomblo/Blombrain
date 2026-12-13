@@ -5,9 +5,161 @@ import db, { DATA_DIR } from "../db.js";
 import { syncModels } from "../services/modelSync.js";
 import { backendProcessManager } from "../services/backendProcesses.js";
 import { webServerManager } from "../services/webServer.js";
+import {
+  assertSafeId,
+  isContainedPath,
+  resolveContainedPath,
+} from "../utils/pathSafety.js";
+import { isLikelyBinaryBuffer } from "../services/builtinTools/tools/workspaceUtils.js";
+import {
+  clearSandboxDetectionCache,
+  normalizeSandboxProviderPreference,
+  sanitizeDockerImage,
+} from "../services/sandbox/index.js";
+import { parseWithSchema, z } from "../utils/validation.js";
+
+const backupExportQuerySchema = z.object({
+  includeSecrets: z.string().optional(),
+  includeFiles: z.string().optional(),
+});
+
+const backupImportBodySchema = z.object({
+  mode: z.enum(["merge", "replace"]).optional().default("merge"),
+  bundle: z.looseObject({
+    format: z.literal("blombrain-backup"),
+    version: z.number().optional(),
+    data: z.looseObject({
+      globalSettings: z.looseObject({}).nullable().optional(),
+      backends: z.array(z.looseObject({})).optional(),
+      modelSettings: z.array(z.looseObject({})).optional(),
+      mcpServers: z.array(z.looseObject({})).optional(),
+      skills: z.array(z.looseObject({})).optional(),
+      memories: z.array(z.looseObject({})).optional(),
+      folders: z.array(z.looseObject({})).optional(),
+      promptTemplates: z.array(z.looseObject({})).optional(),
+      commandRules: z.array(z.looseObject({})).optional(),
+      conversations: z.array(z.looseObject({})).optional(),
+      messages: z.array(z.looseObject({})).optional(),
+      scratchpad: z.array(z.looseObject({})).optional(),
+      checklists: z.array(z.looseObject({})).optional(),
+      compactions: z.array(z.looseObject({})).optional(),
+      conversationCompactions: z.array(z.looseObject({})).optional(),
+      subagentRuns: z.array(z.looseObject({})).optional(),
+      artifacts: z.array(z.looseObject({})).optional(),
+      attachments: z.array(z.looseObject({})).optional(),
+    }),
+  }),
+});
 
 const SECRET_KEY_REGEX = /(key|token|secret|password|auth|credential|bearer|cookie|jwt|private)/i;
 const MASKED_VALUE = "••••••••";
+
+function collectReferencedAssetIds(data: any): Set<string> {
+  const ids = new Set<string>();
+  const addUrl = (url: unknown) => {
+    if (typeof url !== "string" || !url.startsWith("/api/uploads/")) return;
+    const raw = url.slice("/api/uploads/".length).split(/[?#]/)[0];
+    try {
+      ids.add(decodeURIComponent(raw));
+    } catch {
+      ids.add(raw);
+    }
+  };
+  if (data?.globalSettings && typeof data.globalSettings === "object") {
+    addUrl(data.globalSettings.user_avatar);
+  }
+  if (Array.isArray(data?.modelSettings)) {
+    for (const m of data.modelSettings) {
+      if (m && typeof m === "object") {
+        addUrl(m.icon);
+      }
+    }
+  }
+  return ids;
+}
+
+function resolveBackupAttachmentSubdir(att: any, referencedAssetIds: Set<string>): string {
+  if (att.conversation_id !== undefined && att.conversation_id !== null) {
+    return assertSafeId(att.conversation_id, "attachment conversation_id");
+  }
+  if (
+    att.purpose === "avatar" ||
+    att.purpose === "icon" ||
+    !att.purpose ||
+    referencedAssetIds.has(String(att.id ?? ""))
+  ) {
+    return "avatars";
+  }
+  return "staging";
+}
+
+function removeUnreferencedFilesInDir(dirPath: string, keepFiles: Set<string>, preserveDirs: Set<string>, rootDir: string): void {
+  if (!fs.existsSync(dirPath)) return;
+  const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  for (const entry of entries) {
+    const absPath = path.join(dirPath, entry.name);
+    const resolved = path.resolve(absPath);
+    if (!isContainedPath(rootDir, resolved)) continue;
+    if (entry.isDirectory()) {
+      removeUnreferencedFilesInDir(absPath, keepFiles, preserveDirs, rootDir);
+      try {
+        if (!preserveDirs.has(resolved) && fs.readdirSync(absPath).length === 0) {
+          fs.rmdirSync(absPath);
+        }
+      } catch { }
+    } else if (entry.isFile() || entry.isSymbolicLink()) {
+      if (!keepFiles.has(resolved)) {
+        try {
+          fs.unlinkSync(absPath);
+        } catch { }
+      }
+    }
+  }
+}
+
+function cleanupOrphanedBackupFilesAfterReplace(writtenSkillFiles: Map<string, Set<string>>): void {
+  const uploadsRoot = path.resolve(DATA_DIR, "uploads");
+  if (fs.existsSync(uploadsRoot)) {
+    const keepUploadFiles = new Set<string>();
+    const attRows = db.prepare("SELECT disk_path FROM attachments WHERE disk_path IS NOT NULL").all() as Array<{ disk_path: string }>;
+    for (const r of attRows) {
+      if (r.disk_path) keepUploadFiles.add(path.resolve(r.disk_path));
+    }
+    const artRows = db.prepare("SELECT disk_path FROM artifacts WHERE disk_path IS NOT NULL").all() as Array<{ disk_path: string }>;
+    for (const r of artRows) {
+      if (r.disk_path) keepUploadFiles.add(path.resolve(r.disk_path));
+    }
+    const preserveDirs = new Set<string>([
+      uploadsRoot,
+      path.resolve(uploadsRoot, "avatars"),
+      path.resolve(uploadsRoot, "staging"),
+    ]);
+    removeUnreferencedFilesInDir(uploadsRoot, keepUploadFiles, preserveDirs, uploadsRoot);
+  }
+
+  const skillsRoot = path.resolve(DATA_DIR, "skills");
+  if (fs.existsSync(skillsRoot)) {
+    const skillRows = db.prepare("SELECT id, dir_path FROM skills").all() as Array<{ id: string; dir_path: string | null }>;
+    const activeSkillIds = new Set(skillRows.map((s) => s.id));
+    const activeSkillDirs = new Set(
+      skillRows.filter((s) => s.dir_path).map((s) => path.resolve(s.dir_path!))
+    );
+    const entries = fs.readdirSync(skillsRoot, { withFileTypes: true });
+    for (const entry of entries) {
+      const absEntry = path.join(skillsRoot, entry.name);
+      const resolvedEntry = path.resolve(absEntry);
+      if (!isContainedPath(skillsRoot, resolvedEntry)) continue;
+      if (!activeSkillIds.has(entry.name) && !activeSkillDirs.has(resolvedEntry)) {
+        try {
+          fs.rmSync(absEntry, { recursive: true, force: true });
+        } catch { }
+      } else if (entry.isDirectory() && writtenSkillFiles.has(entry.name)) {
+        const expected = writtenSkillFiles.get(entry.name)!;
+        removeUnreferencedFilesInDir(absEntry, expected, new Set([resolvedEntry]), skillsRoot);
+      }
+    }
+  }
+}
 
 function maskObjectSecrets(obj: Record<string, string>): Record<string, string> {
   const masked: Record<string, string> = {};
@@ -47,13 +199,16 @@ function collectDirectoryFiles(rootDir: string, baseRel = ""): Array<{ relativeP
 
 export async function backupRoutes(app: FastifyInstance) {
   // GET /api/backup/export?includeSecrets=0&includeFiles=1
-  app.get<{ Querystring: { includeSecrets?: string; includeFiles?: string } }>(
-    "/api/backup/export",
-    async (req, reply) => {
-      const includeSecrets =
-        req.query.includeSecrets === "1" || req.query.includeSecrets === "true";
-      const includeFiles =
-        req.query.includeFiles !== "0" && req.query.includeFiles !== "false";
+  app.get("/api/backup/export", async (req, reply) => {
+    const query = parseWithSchema(backupExportQuerySchema, req.query ?? {}, reply, {
+      flatError: true,
+    });
+    if (!query) return;
+
+    const includeSecrets =
+      query.includeSecrets === "1" || query.includeSecrets === "true";
+    const includeFiles =
+      query.includeFiles !== "0" && query.includeFiles !== "false";
 
       const globalSettingsRow = db
         .prepare("SELECT * FROM global_settings WHERE id = 'default'")
@@ -110,18 +265,25 @@ export async function backupRoutes(app: FastifyInstance) {
       const messages = db.prepare("SELECT * FROM messages").all() as any[];
       const scratchpad = db.prepare("SELECT * FROM conversation_scratchpad").all() as any[];
       const checklists = db.prepare("SELECT * FROM conversation_checklists").all() as any[];
+      const compactions = db.prepare("SELECT * FROM conversation_compactions").all() as any[];
       const subagentRuns = db.prepare("SELECT * FROM subagent_runs").all() as any[];
 
       const artifacts = (db.prepare("SELECT * FROM artifacts").all() as any[]).map((art) => {
         let content: string | null = null;
+        let base64: string | null = null;
         if (includeFiles && art.disk_path && fs.existsSync(art.disk_path)) {
           try {
-            content = fs.readFileSync(art.disk_path, "utf-8");
+            const buf = fs.readFileSync(art.disk_path);
+            base64 = buf.toString("base64");
+            if (!isLikelyBinaryBuffer(buf)) {
+              content = buf.toString("utf-8");
+            }
           } catch { }
         }
         return {
           ...art,
           content,
+          base64,
         };
       });
 
@@ -164,6 +326,7 @@ export async function backupRoutes(app: FastifyInstance) {
           messages,
           scratchpad,
           checklists,
+          compactions,
           subagentRuns,
           artifacts,
           attachments,
@@ -181,22 +344,87 @@ export async function backupRoutes(app: FastifyInstance) {
   );
 
   // POST /api/backup/import
-  app.post<{ Body: { bundle: any; mode?: "merge" | "replace" } }>(
-    "/api/backup/import",
-    async (req, reply) => {
-      const { bundle, mode = "merge" } = req.body || {};
-      if (
-        !bundle ||
-        bundle.format !== "blombrain-backup" ||
-        typeof bundle.data !== "object" ||
-        !bundle.data
-      ) {
+  app.post("/api/backup/import", async (req, reply) => {
+    const parsed = parseWithSchema(backupImportBodySchema, req.body, reply, {
+      flatError: true,
+    });
+    if (!parsed) return;
+    const { bundle, mode } = parsed;
+
+    const d = bundle.data;
+      const referencedAssetIds = collectReferencedAssetIds(d);
+
+      try {
+        const skillsRoot = path.join(DATA_DIR, "skills");
+        const uploadsRoot = path.join(DATA_DIR, "uploads");
+
+        if (Array.isArray(d.conversations)) {
+          for (const c of d.conversations) {
+            if (!c || typeof c !== "object") continue;
+            if (c.id !== undefined && c.id !== null) {
+              assertSafeId(c.id, "conversation ID");
+            }
+          }
+        }
+
+        if (Array.isArray(d.skills)) {
+          for (const sk of d.skills) {
+            if (!sk || typeof sk !== "object") continue;
+            if (sk.id !== undefined && sk.id !== null) {
+              assertSafeId(sk.id, "skill ID");
+            }
+            if (Array.isArray(sk.embeddedFiles) && sk.embeddedFiles.length > 0) {
+              const skillId = assertSafeId(sk.id, "skill ID");
+              const managedDir = resolveContainedPath(skillsRoot, skillId);
+              for (const ef of sk.embeddedFiles) {
+                if (!ef || typeof ef !== "object" || !ef.relativePath) continue;
+                resolveContainedPath(managedDir, String(ef.relativePath));
+              }
+            }
+          }
+        }
+
+        if (Array.isArray(d.artifacts)) {
+          for (const art of d.artifacts) {
+            if (!art || typeof art !== "object") continue;
+            if (art.id !== undefined && art.id !== null) {
+              assertSafeId(art.id, "artifact ID");
+            }
+            if (art.conversation_id !== undefined && art.conversation_id !== null) {
+              assertSafeId(art.conversation_id, "artifact conversation_id");
+            }
+            if (art.id && art.conversation_id && art.filename) {
+              const safeFilename = path.basename(String(art.filename));
+              const artDir = resolveContainedPath(uploadsRoot, String(art.conversation_id), "artifacts");
+              resolveContainedPath(artDir, safeFilename);
+            }
+          }
+        }
+
+        if (Array.isArray(d.attachments)) {
+          for (const att of d.attachments) {
+            if (!att || typeof att !== "object") continue;
+            if (att.id !== undefined && att.id !== null) {
+              assertSafeId(att.id, "attachment ID");
+            }
+            if (att.conversation_id !== undefined && att.conversation_id !== null) {
+              assertSafeId(att.conversation_id, "attachment conversation_id");
+            }
+            if (att.id && att.original_name) {
+              const subFolder = resolveBackupAttachmentSubdir(att, referencedAssetIds);
+              const targetDir = resolveContainedPath(uploadsRoot, subFolder);
+              const rawExt = path.extname(path.basename(String(att.original_name)));
+              const ext = /^[.a-zA-Z0-9_-]{0,16}$/.test(rawExt) ? rawExt : "";
+              resolveContainedPath(targetDir, `${att.id}${ext}`);
+            }
+          }
+        }
+      } catch (err: any) {
         return reply.status(400).send({
-          error: "Invalid backup file format. Expected a valid Blombrain backup bundle.",
+          error: err?.message || "Invalid ID or file path in backup bundle.",
         });
       }
 
-      const d = bundle.data;
       const counts = {
         backends: 0,
         modelSettings: 0,
@@ -210,6 +438,8 @@ export async function backupRoutes(app: FastifyInstance) {
         artifacts: 0,
       };
 
+      const writtenSkillFiles = new Map<string, Set<string>>();
+
       db.pragma("foreign_keys = OFF");
       try {
         const tx = db.transaction(() => {
@@ -217,6 +447,7 @@ export async function backupRoutes(app: FastifyInstance) {
             db.exec(`
               DELETE FROM workspace_checkpoints;
               DELETE FROM subagent_runs;
+              DELETE FROM conversation_compactions;
               DELETE FROM conversation_checklists;
               DELETE FROM conversation_scratchpad;
               DELETE FROM artifacts;
@@ -225,6 +456,7 @@ export async function backupRoutes(app: FastifyInstance) {
               DELETE FROM conversations;
               DELETE FROM folders;
               DELETE FROM prompt_templates;
+              DELETE FROM command_approval_rules;
               DELETE FROM memories;
               DELETE FROM skills;
               DELETE FROM mcp_servers;
@@ -272,6 +504,9 @@ export async function backupRoutes(app: FastifyInstance) {
                   web_enabled = COALESCE(?, web_enabled),
                   web_host = COALESCE(?, web_host),
                   web_port = COALESCE(?, web_port),
+                  sandbox_provider = COALESCE(?, sandbox_provider),
+                  sandbox_docker_image = COALESCE(?, sandbox_docker_image),
+                  sandbox_allow_unsandboxed = COALESCE(?, sandbox_allow_unsandboxed),
                   subagents_enabled = COALESCE(?, subagents_enabled),
                   subagent_max_concurrent = COALESCE(?, subagent_max_concurrent),
                   subagent_max_tool_rounds = COALESCE(?, subagent_max_tool_rounds),
@@ -312,6 +547,15 @@ export async function backupRoutes(app: FastifyInstance) {
                 gs.web_enabled ?? null,
                 gs.web_host ?? null,
                 gs.web_port ?? null,
+                gs.sandbox_provider !== undefined && gs.sandbox_provider !== null
+                  ? normalizeSandboxProviderPreference(String(gs.sandbox_provider))
+                  : null,
+                gs.sandbox_docker_image !== undefined && gs.sandbox_docker_image !== null
+                  ? sanitizeDockerImage(String(gs.sandbox_docker_image))
+                  : null,
+                gs.sandbox_allow_unsandboxed !== undefined && gs.sandbox_allow_unsandboxed !== null
+                  ? (gs.sandbox_allow_unsandboxed ? 1 : 0)
+                  : null,
                 gs.subagents_enabled ?? null,
                 gs.subagent_max_concurrent ?? null,
                 gs.subagent_max_tool_rounds ?? null,
@@ -411,7 +655,7 @@ export async function backupRoutes(app: FastifyInstance) {
             }
           }
 
-          // 4. MCP Servers
+          // 4. MCP Servers (imported stdio servers start disabled until reviewed by user)
           if (Array.isArray(d.mcpServers)) {
             const stmt = db.prepare(
               `INSERT INTO mcp_servers (id, name, type, command_or_url, args, env, headers, is_enabled, summary, keywords)
@@ -428,15 +672,25 @@ export async function backupRoutes(app: FastifyInstance) {
             for (const s of d.mcpServers) {
               if (!s.id || !s.name || !s.command_or_url) continue;
               try {
+                const serverType =
+                  typeof s.type === "string" && s.type.trim().toLowerCase() === "http"
+                    ? "http"
+                    : "stdio";
+                const isEnabled =
+                  serverType === "stdio"
+                    ? 0
+                    : s.is_enabled !== undefined
+                      ? (s.is_enabled ? 1 : 0)
+                      : 1;
                 stmt.run(
                   s.id,
                   s.name,
-                  s.type || "stdio",
+                  serverType,
                   s.command_or_url,
                   s.args || "[]",
                   s.env || "{}",
                   s.headers || "{}",
-                  s.is_enabled !== undefined ? (s.is_enabled ? 1 : 0) : 1,
+                  isEnabled,
                   s.summary ?? null,
                   s.keywords ?? null
                 );
@@ -451,26 +705,27 @@ export async function backupRoutes(app: FastifyInstance) {
               `INSERT OR REPLACE INTO skills (id, name, description, instructions, dir_path, source_url, content_hash, is_enabled, created_at, summary, keywords)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
             );
+            const skillsRoot = path.join(DATA_DIR, "skills");
             for (const sk of d.skills) {
               if (!sk.id || !sk.name) continue;
+              const skillId = assertSafeId(sk.id, "skill ID");
               let targetDirPath = sk.dir_path ?? null;
               if (Array.isArray(sk.embeddedFiles) && sk.embeddedFiles.length > 0) {
-                const managedDir = path.join(DATA_DIR, "skills", sk.id);
+                const managedDir = resolveContainedPath(skillsRoot, skillId);
                 fs.mkdirSync(managedDir, { recursive: true });
+                const skillFilesSet = new Set<string>();
                 for (const ef of sk.embeddedFiles) {
                   if (!ef.relativePath || !ef.base64) continue;
-                  const safeRel = path
-                    .normalize(ef.relativePath)
-                    .replace(/^(\.\.(\/|\\|$))+/, "");
-                  const destPath = path.resolve(managedDir, safeRel);
-                  if (!destPath.startsWith(path.resolve(managedDir))) continue;
+                  const destPath = resolveContainedPath(managedDir, String(ef.relativePath));
                   fs.mkdirSync(path.dirname(destPath), { recursive: true });
                   fs.writeFileSync(destPath, Buffer.from(ef.base64, "base64"));
+                  skillFilesSet.add(path.resolve(destPath));
                 }
+                writtenSkillFiles.set(skillId, skillFilesSet);
                 targetDirPath = managedDir;
               }
               stmt.run(
-                sk.id,
+                skillId,
                 sk.name,
                 sk.description || "",
                 sk.instructions || "",
@@ -730,6 +985,32 @@ export async function backupRoutes(app: FastifyInstance) {
             }
           }
 
+          // 9d. Conversation compactions
+          const compactionsList = Array.isArray(d.compactions)
+            ? d.compactions
+            : Array.isArray(d.conversationCompactions)
+              ? d.conversationCompactions
+              : null;
+          if (compactionsList) {
+            const stmt = db.prepare(
+              `INSERT OR REPLACE INTO conversation_compactions (
+                 id, conversation_id, through_message_id, summary, original_tokens, summary_tokens, created_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+            );
+            for (const cc of compactionsList) {
+              if (!cc || !cc.id || !cc.conversation_id || !cc.through_message_id || typeof cc.summary !== "string") continue;
+              stmt.run(
+                cc.id,
+                cc.conversation_id,
+                cc.through_message_id,
+                cc.summary,
+                cc.original_tokens ?? 0,
+                cc.summary_tokens ?? 0,
+                cc.created_at || Date.now()
+              );
+            }
+          }
+
           // 10. Artifacts
           if (Array.isArray(d.artifacts)) {
             const stmt = db.prepare(
@@ -737,23 +1018,40 @@ export async function backupRoutes(app: FastifyInstance) {
                  id, conversation_id, filename, language, title, disk_path, size_bytes, created_at, updated_at
                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
             );
+            const uploadsRoot = path.join(DATA_DIR, "uploads");
             for (const art of d.artifacts) {
               if (!art.id || !art.conversation_id || !art.filename) continue;
-              const safeFilename = path.basename(art.filename);
-              const artDir = path.join(DATA_DIR, "uploads", art.conversation_id, "artifacts");
-              const diskPath = path.join(artDir, safeFilename);
-              if (typeof art.content === "string") {
+              const artId = assertSafeId(art.id, "artifact ID");
+              const convId = assertSafeId(art.conversation_id, "artifact conversation_id");
+              const safeFilename = path.basename(String(art.filename));
+              const artDir = resolveContainedPath(uploadsRoot, convId, "artifacts");
+              const diskPath = resolveContainedPath(artDir, safeFilename);
+              const rawBase64 =
+                typeof art.base64 === "string" && (art.base64.length > 0 || typeof art.content !== "string")
+                  ? art.base64
+                  : typeof art.contentBase64 === "string" && (art.contentBase64.length > 0 || typeof art.content !== "string")
+                    ? art.contentBase64
+                    : null;
+              let writtenBytes = 0;
+              if (rawBase64 !== null) {
+                const buf = Buffer.from(rawBase64, "base64");
                 fs.mkdirSync(artDir, { recursive: true });
-                fs.writeFileSync(diskPath, art.content, "utf-8");
+                fs.writeFileSync(diskPath, buf);
+                writtenBytes = buf.byteLength;
+              } else if (typeof art.content === "string") {
+                const buf = Buffer.from(art.content, "utf-8");
+                fs.mkdirSync(artDir, { recursive: true });
+                fs.writeFileSync(diskPath, buf);
+                writtenBytes = buf.byteLength;
               }
               stmt.run(
-                art.id,
-                art.conversation_id,
+                artId,
+                convId,
                 safeFilename,
                 art.language || "html",
                 art.title || safeFilename,
                 diskPath,
-                art.size_bytes ?? (typeof art.content === "string" ? Buffer.byteLength(art.content) : 0),
+                art.size_bytes ?? writtenBytes,
                 art.created_at || Date.now(),
                 art.updated_at || Date.now()
               );
@@ -768,20 +1066,27 @@ export async function backupRoutes(app: FastifyInstance) {
                  id, conversation_id, message_id, original_name, mime_type, disk_path, size_bytes, created_at, purpose
                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
             );
+            const uploadsRoot = path.join(DATA_DIR, "uploads");
             for (const att of d.attachments) {
               if (!att.id || !att.original_name) continue;
-              const subFolder = att.conversation_id || "staging";
-              const targetDir = path.join(DATA_DIR, "uploads", subFolder);
-              const ext = path.extname(att.original_name);
-              const diskPath = path.join(targetDir, `${att.id}${ext}`);
+              const attId = assertSafeId(att.id, "attachment ID");
+              const convId =
+                att.conversation_id !== undefined && att.conversation_id !== null
+                  ? assertSafeId(att.conversation_id, "attachment conversation_id")
+                  : null;
+              const subFolder = resolveBackupAttachmentSubdir(att, referencedAssetIds);
+              const targetDir = resolveContainedPath(uploadsRoot, subFolder);
+              const rawExt = path.extname(path.basename(String(att.original_name)));
+              const ext = /^[.a-zA-Z0-9_-]{0,16}$/.test(rawExt) ? rawExt : "";
+              const diskPath = resolveContainedPath(targetDir, `${attId}${ext}`);
               if (typeof att.base64 === "string" && att.base64) {
                 fs.mkdirSync(targetDir, { recursive: true });
                 fs.writeFileSync(diskPath, Buffer.from(att.base64, "base64"));
               }
               if (fs.existsSync(diskPath)) {
                 stmt.run(
-                  att.id,
-                  att.conversation_id ?? null,
+                  attId,
+                  convId,
                   att.message_id ?? null,
                   att.original_name,
                   att.mime_type || "application/octet-stream",
@@ -796,6 +1101,10 @@ export async function backupRoutes(app: FastifyInstance) {
         });
 
         tx();
+        clearSandboxDetectionCache();
+        if (mode === "replace") {
+          cleanupOrphanedBackupFilesAfterReplace(writtenSkillFiles);
+        }
         // A replace-import may have removed or disabled backends that have a live launch command.
         await backendProcessManager.reconcile();
         await webServerManager.applyFromDb();

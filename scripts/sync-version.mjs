@@ -10,7 +10,7 @@ const requested = process.argv[2]?.trim();
 const version = requested ? requested.replace(/^v/i, "") : String(rootPkg.version || "").trim();
 
 if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) {
-  console.error(`Invalid semver version: "${version}". Expected e.g. 0.8.6`);
+  console.error(`Invalid semver version: "${version}". Expected e.g. 0.9.0`);
   process.exit(1);
 }
 

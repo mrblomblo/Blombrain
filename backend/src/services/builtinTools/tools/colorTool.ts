@@ -23,17 +23,55 @@ function roundTo(value: number, digits = 3): number {
     return Math.round(value * factor) / factor;
 }
 
+function requireFiniteNumber(value: unknown, label: string): number {
+    if (
+        typeof value === "boolean" ||
+        value === null ||
+        value === undefined ||
+        (typeof value === "string" && value.trim() === "")
+    ) {
+        throw new Error(`Invalid numeric value for ${label}.`);
+    }
+    const num = Number(value);
+    if (!Number.isFinite(num)) {
+        throw new Error(`Invalid numeric value for ${label}.`);
+    }
+    return num;
+}
+
+function parseStrictFloat(
+    raw: string,
+    allowPercent: boolean,
+    label: string
+): { num: number; isPercent: boolean } {
+    const trimmed = raw.trim();
+    const isPercent = allowPercent && trimmed.endsWith("%");
+    const numPart = isPercent ? trimmed.slice(0, -1).trim() : trimmed;
+    if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(numPart)) {
+        throw new Error(`Invalid ${label} value '${raw}'.`);
+    }
+    const num = Number(numPart);
+    if (!Number.isFinite(num)) {
+        throw new Error(`Invalid ${label} value '${raw}'.`);
+    }
+    return { num, isPercent };
+}
+
 function normalizeRgba(
     r: unknown,
     g: unknown,
     b: unknown,
     a: unknown
 ): RGBA {
+    const nr = requireFiniteNumber(r, "r");
+    const ng = requireFiniteNumber(g, "g");
+    const nb = requireFiniteNumber(b, "b");
+    const na = a === undefined || a === null || a === "" ? 1 : requireFiniteNumber(a, "a");
     return {
-        r: clamp(Number(r), 0, 255),
-        g: clamp(Number(g), 0, 255),
-        b: clamp(Number(b), 0, 255),
-        a: clamp(a === undefined || a === null ? 1 : Number(a), 0, 1),
+        r: clamp(nr, 0, 255),
+        g: clamp(ng, 0, 255),
+        b: clamp(nb, 0, 255),
+        a: clamp(na, 0, 1),
     };
 }
 
@@ -43,11 +81,15 @@ function normalizeHsla(
     l: unknown,
     a: unknown
 ): HSLA {
+    const nh = requireFiniteNumber(h, "h");
+    const ns = requireFiniteNumber(s, "s");
+    const nl = requireFiniteNumber(l, "l");
+    const na = a === undefined || a === null || a === "" ? 1 : requireFiniteNumber(a, "a");
     return {
-        h: Number(h),
-        s: clamp(Number(s), 0, 100),
-        l: clamp(Number(l), 0, 100),
-        a: clamp(a === undefined || a === null ? 1 : Number(a), 0, 1),
+        h: nh,
+        s: clamp(ns, 0, 100),
+        l: clamp(nl, 0, 100),
+        a: clamp(na, 0, 1),
     };
 }
 
@@ -56,31 +98,24 @@ function parseAlpha(part: string | undefined): number {
         return 1;
     }
 
-    if (part.endsWith("%")) {
-        return clamp(Number.parseFloat(part) / 100, 0, 1);
-    }
-
-    return clamp(Number.parseFloat(part), 0, 1);
+    const { num, isPercent } = parseStrictFloat(part, true, "alpha");
+    return clamp(isPercent ? num / 100 : num, 0, 1);
 }
 
 function parseRgbComponent(part: string): number {
-    if (part.endsWith("%")) {
-        return clamp((Number.parseFloat(part) / 100) * 255, 0, 255);
-    }
-
-    return clamp(Number.parseFloat(part), 0, 255);
+    const { num, isPercent } = parseStrictFloat(part, true, "RGB component");
+    return clamp(isPercent ? (num / 100) * 255 : num, 0, 255);
 }
 
 function parseHslComponent(part: string): number {
-    if (part.endsWith("%")) {
-        return clamp(Number.parseFloat(part), 0, 100);
-    }
-
-    return clamp(Number.parseFloat(part), 0, 100);
+    const { num } = parseStrictFloat(part, true, "HSL component");
+    return clamp(num, 0, 100);
 }
 
 function parseHue(part: string): number {
-    return Number.parseFloat(part.replace(/deg/i, ""));
+    const stripped = part.trim().replace(/deg$/i, "").trim();
+    const { num } = parseStrictFloat(stripped, false, "hue");
+    return num;
 }
 
 function normalizeHex(hex: string): RGBA {

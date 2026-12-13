@@ -12,6 +12,7 @@
   } from "@lucide/svelte";
   import { chatStore } from "../stores/chat.svelte";
   import { artifactStore } from "../stores/artifact.svelte";
+  import { confirmStore } from "../stores/confirmStore.svelte";
   import ScrollFadeBox from "./ui/ScrollFadeBox.svelte";
 
   let expanded = $state(false);
@@ -53,10 +54,20 @@
     );
   }
 
-  function handleClear(e: MouseEvent) {
+  async function handleClear(e: MouseEvent) {
     e.stopPropagation();
+    const confirmed = await confirmStore.confirm({
+      title: "Clear Checklist",
+      message: "Remove the current task checklist from this conversation?",
+      confirmText: "Clear",
+      confirmStyle: "danger",
+      cancelText: "Cancel",
+      cancelStyle: "ghost",
+      cancelOutline: true,
+    });
+    if (!confirmed) return;
     expanded = false;
-    void chatStore.clearChecklist();
+    await chatStore.clearChecklist();
   }
 </script>
 

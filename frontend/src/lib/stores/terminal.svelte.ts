@@ -9,17 +9,30 @@ import type { TerminalMode, TerminalSessionInfo } from "../types";
 const HEIGHT_STORAGE_KEY = "blombrain_terminal_height_px";
 const DEFAULT_HEIGHT_PX = 260;
 const MIN_HEIGHT_PX = 160;
+const MAX_HEIGHT_PX = 900;
+
+function getMaxHeightPx(): number {
+  if (typeof window === "undefined") return 650;
+  return Math.max(
+    MIN_HEIGHT_PX,
+    Math.min(MAX_HEIGHT_PX, Math.floor(window.innerHeight * 0.7)),
+  );
+}
+
+function clampHeightPx(px: number): number {
+  return Math.max(MIN_HEIGHT_PX, Math.min(getMaxHeightPx(), Math.round(px)));
+}
 
 function loadSavedHeight(): number {
   if (typeof window === "undefined") return DEFAULT_HEIGHT_PX;
   try {
     const raw = window.localStorage.getItem(HEIGHT_STORAGE_KEY);
     const parsed = raw ? Number(raw) : NaN;
-    if (Number.isFinite(parsed) && parsed >= MIN_HEIGHT_PX && parsed <= 900) {
-      return Math.round(parsed);
+    if (Number.isFinite(parsed) && parsed >= MIN_HEIGHT_PX && parsed <= MAX_HEIGHT_PX) {
+      return clampHeightPx(parsed);
     }
   } catch { }
-  return DEFAULT_HEIGHT_PX;
+  return clampHeightPx(DEFAULT_HEIGHT_PX);
 }
 
 class TerminalStore {
@@ -29,6 +42,14 @@ class TerminalStore {
   activeTabIdByWorkspace = $state<Record<string, string | null>>({});
   isCreating = $state(false);
   errorMessage = $state<string | null>(null);
+
+  constructor() {
+    if (typeof window !== "undefined") {
+      window.addEventListener("resize", () => {
+        this.heightPx = clampHeightPx(this.heightPx);
+      });
+    }
+  }
 
   getWorkspaceKey(workspacePath?: string | null): string {
     const trimmed = workspacePath?.trim().replace(/\/+$/, "");
@@ -51,8 +72,7 @@ class TerminalStore {
   }
 
   setHeight(nextPx: number) {
-    const maxH = typeof window !== "undefined" ? Math.max(240, Math.floor(window.innerHeight * 0.72)) : 650;
-    const clamped = Math.max(MIN_HEIGHT_PX, Math.min(maxH, Math.round(nextPx)));
+    const clamped = clampHeightPx(nextPx);
     this.heightPx = clamped;
     if (typeof window !== "undefined") {
       try {
@@ -80,6 +100,7 @@ class TerminalStore {
   }
 
   async ensureOpen(workspacePath?: string | null, opts?: { readOnly?: boolean; allowNetwork?: boolean }) {
+    this.heightPx = clampHeightPx(this.heightPx);
     this.isOpen = true;
     this.errorMessage = null;
     const wsKey = this.getWorkspaceKey(workspacePath);

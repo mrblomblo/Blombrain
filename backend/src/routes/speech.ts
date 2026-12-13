@@ -4,6 +4,19 @@ import {
   synthesizeSpeech,
   speechResourceManager,
 } from "../services/speech.js";
+import { parseWithSchema, z } from "../utils/validation.js";
+
+const speechEjectBodySchema = z.object({
+  target: z.enum(["stt", "tts", "all"]).optional().default("all"),
+});
+
+const speechTranscribeQuerySchema = z.object({
+  model: z.string().optional(),
+});
+
+const speechSynthesizeBodySchema = z.object({
+  text: z.string().trim().min(1, "Text is required and must be a non-empty string for speech synthesis."),
+});
 
 export async function speechRoutes(app: FastifyInstance) {
   // GET /api/speech/status
@@ -12,17 +25,25 @@ export async function speechRoutes(app: FastifyInstance) {
   });
 
   // POST /api/speech/eject
-  app.post<{ Body: { target?: "stt" | "tts" | "all" } }>(
-    "/api/speech/eject",
-    async (req, reply) => {
-      const target = req.body?.target || "all";
-      const status = await speechResourceManager.eject(target);
-      return reply.send({ success: true, status });
-    }
-  );
+  app.post("/api/speech/eject", async (req, reply) => {
+    const body = parseWithSchema(
+      speechEjectBodySchema,
+      req.body === undefined ? {} : req.body,
+      reply,
+      { flatError: true }
+    );
+    if (!body) return;
+    const status = await speechResourceManager.eject(body.target);
+    return reply.send({ success: true, status });
+  });
 
   // POST /api/speech/transcribe (multipart file upload)
-  app.post<{ Querystring: { model?: string } }>("/api/speech/transcribe", async (req, reply) => {
+  app.post("/api/speech/transcribe", async (req, reply) => {
+    const query = parseWithSchema(speechTranscribeQuerySchema, req.query ?? {}, reply, {
+      flatError: true,
+    });
+    if (!query) return;
+
     const data = await req.file();
     if (!data) {
       return reply.status(400).send({ error: "No audio file uploaded." });
@@ -33,7 +54,7 @@ export async function speechRoutes(app: FastifyInstance) {
         buf,
         data.filename || "audio.wav",
         data.mimetype || "audio/wav",
-        req.query.model || null
+        query.model || null
       );
       return reply.send(result);
     } catch (err: any) {
@@ -44,14 +65,14 @@ export async function speechRoutes(app: FastifyInstance) {
   });
 
   // POST /api/speech/synthesize
-  app.post<{ Body: { text: string } }>("/api/speech/synthesize", async (req, reply) => {
-    const text = (req.body?.text ?? "").trim();
-    if (!text) {
-      return reply.status(400).send({ error: "Text is required for speech synthesis." });
-    }
+  app.post("/api/speech/synthesize", async (req, reply) => {
+    const body = parseWithSchema(speechSynthesizeBodySchema, req.body, reply, {
+      flatError: true,
+    });
+    if (!body) return;
 
     try {
-      const { audio, contentType } = await synthesizeSpeech(text);
+      const { audio, contentType } = await synthesizeSpeech(body.text);
       reply.header("Content-Type", contentType);
       reply.header("Cache-Control", "no-store");
       return reply.send(audio);

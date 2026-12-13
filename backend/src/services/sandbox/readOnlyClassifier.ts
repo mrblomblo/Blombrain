@@ -316,7 +316,9 @@ function isSafeReadOnlySegment(tokens: string[]): boolean {
     const sub = args[idx];
     if (!sub) return false;
     if (SAFE_GIT_READONLY_SUBCOMMANDS.has(sub)) {
-      return !args.slice(idx + 1).some((a) => a === "--ext-diff" || a.startsWith("--output="));
+      return !args
+        .slice(idx + 1)
+        .some((a) => a === "--ext-diff" || a === "--output" || a.startsWith("--output="));
     }
     if (sub === "branch") {
       const rest = args.slice(idx + 1);
@@ -325,7 +327,24 @@ function isSafeReadOnlySegment(tokens: string[]): boolean {
     }
     if (sub === "tag") {
       const rest = args.slice(idx + 1);
-      return rest.length === 0 || rest.includes("-l") || rest.includes("--list");
+      const hasMutatingFlag = rest.some(
+        (a) =>
+          /^-[a-zA-Z]*[dDfasmuF]/.test(a) ||
+          /^--(?:delete|force|annotate|sign|message|file|local-user|create-reflog)(?:=|$)/.test(a)
+      );
+      if (hasMutatingFlag) {
+        return false;
+      }
+      return (
+        rest.length === 0 ||
+        rest.some(
+          (a) =>
+            a === "-l" ||
+            a === "--list" ||
+            a.startsWith("--list=") ||
+            /^-[a-zA-Z]*l[a-zA-Z]*$/.test(a)
+        )
+      );
     }
     return false;
   }

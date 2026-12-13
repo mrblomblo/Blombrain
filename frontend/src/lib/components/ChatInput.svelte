@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, onDestroy } from "svelte";
   import {
     Send,
     Square,
@@ -8,10 +8,7 @@
     Mic,
     FileText,
     Wrench,
-    Sparkles,
-    Server,
     Clock,
-    Pencil,
     Brain,
     Check,
     ChevronUp,
@@ -20,26 +17,23 @@
     ShieldOff,
     Plus,
     SlidersHorizontal,
-    SkipForward,
+    Loader2,
   } from "@lucide/svelte";
   import { fade, fly } from "svelte/transition";
   import { chatStore } from "../stores/chat.svelte";
-  import { artifactStore } from "../stores/artifact.svelte";
   import { settingsStore } from "../stores/settings.svelte";
   import { triggerCatalogStore } from "../stores/triggerCatalog.svelte";
   import { desktopWindow } from "../stores/window.svelte";
+  import { VoiceRecorder } from "../stores/voiceRecorder.svelte";
   import Button from "./ui/Button.svelte";
   import {
-    serveUploadUrl,
     fetchModels,
-    transcribeAudioBlob,
     fetchBuiltInTools,
     fetchMcpServers,
     fetchMcpTools,
     fetchSkills,
     fetchPromptTemplates,
   } from "../api";
-  import { encodeToWav } from "../audio";
   import { createQuery } from "@tanstack/svelte-query";
   import type {
     PromptTemplateInfo,
@@ -51,10 +45,32 @@
     extractPrefixTokens,
     formatTriggerToken,
   } from "../utils/inputTriggers";
+  import {
+    APPROVAL_MODE_OPTIONS,
+    REASONING_CAPABLE_API_TYPES,
+    REASONING_OPTIONS,
+    formatReasoningLabel,
+    getReasoningShortLabel,
+    buildSlashCatalog,
+    triggerKeyOf,
+    filterAtItems,
+    filterSlashItems,
+    resolveActiveInjectedTools,
+    removeSlashSelectionFromText,
+    computeAllowedAccepts,
+    isFileAllowed,
+    getFileRejectionReason,
+    decodeBase64ToUint8Array,
+    type SlashCatalogItem,
+  } from "../utils/chatInputHelpers";
 
   import MarkdownInput, { type EditorTriggerState } from "./MarkdownInput.svelte";
   import ToolsPopover from "./ToolsPopover.svelte";
   import PromptTemplatesModal from "./PromptTemplatesModal.svelte";
+  import QueuedMessagesBar from "./chat-input/QueuedMessagesBar.svelte";
+  import PendingAttachmentsStrip from "./chat-input/PendingAttachmentsStrip.svelte";
+  import InputTriggerPopover from "./chat-input/InputTriggerPopover.svelte";
+  import StopSplitButton from "./chat-input/StopSplitButton.svelte";
 
   let promptTemplatesModalOpen = $state(false);
   let reasoningMenuOpen = $state(false);
@@ -62,38 +78,14 @@
   let mobileLeftMenuOpen = $state(false);
   let mobileRightMenuOpen = $state(false);
   let toolsPopoverRef: ToolsPopover | undefined = $state();
-
-  const APPROVAL_MODE_OPTIONS: ReadonlyArray<{
-    value: WorkspaceApprovalMode;
-    label: string;
-    shortLabel: string;
-    description: string;
-  }> = [
-    {
-      value: "ask",
-      label: "Always Ask",
-      shortLabel: "Ask",
-      description: "Confirm file edits and shell commands",
-    },
-    {
-      value: "auto",
-      label: "Ask for Commands",
-      shortLabel: "Commands",
-      description: "Auto-approve file edits; ask for commands",
-    },
-    {
-      value: "never",
-      label: "Auto-Approve All",
-      shortLabel: "Auto All",
-      description: "Skip approval prompts in this chat only",
-    },
-  ];
+  let triggerPopoverRef: InputTriggerPopover | undefined = $state();
 
   let activeApprovalMode = $derived<WorkspaceApprovalMode>(
     chatStore.effectiveWorkspaceApprovalMode ?? "auto",
   );
   let activeApprovalOption = $derived(
-    APPROVAL_MODE_OPTIONS.find((o) => o.value === activeApprovalMode) ?? APPROVAL_MODE_OPTIONS[1],
+    APPROVAL_MODE_OPTIONS.find((o) => o.value === activeApprovalMode) ??
+      APPROVAL_MODE_OPTIONS[1],
   );
 
   async function selectApprovalMode(mode: WorkspaceApprovalMode) {
@@ -103,25 +95,6 @@
     } catch (err) {
       console.warn("[ChatInput] failed to update per-chat approval mode:", err);
     }
-  }
-
-  const REASONING_CAPABLE_API_TYPES = new Set(["openai", "lmstudio", "ollama"]);
-  const REASONING_OPTIONS = [
-    { value: "", label: "Model Default", shortLabel: "" },
-    { value: "no", label: "Off", shortLabel: "Off" },
-    { value: "yes", label: "On", shortLabel: "On" },
-    { value: "low", label: "Low", shortLabel: "Low" },
-    { value: "medium", label: "Medium", shortLabel: "Med" },
-    { value: "high", label: "High", shortLabel: "High" },
-    { value: "xhigh", label: "Extra High", shortLabel: "XHigh" },
-  ] as const;
-
-  function formatReasoningLabel(val?: string | null): string {
-    if (!val) return "";
-    const lower = val.toLowerCase();
-    const found = REASONING_OPTIONS.find((o) => o.value === lower);
-    if (found) return found.label;
-    return val;
   }
 
   let fileInput: HTMLInputElement | undefined = $state();
@@ -152,24 +125,25 @@
 
   let { floating = false }: Props = $props();
 
-  let showStopMenu = $state(false);
-  let stopMenuEl = $state<HTMLDivElement | null>(null);
-
   $effect(() => {
-    if (!chatStore.isStreaming) {
-      showStopMenu = false;
+    if (
+      !mobileLeftMenuOpen &&
+      !mobileRightMenuOpen &&
+      !reasoningMenuOpen &&
+      !approvalMenuOpen
+    ) {
+      return;
     }
-  });
-
-  $effect(() => {
-    if (!showStopMenu) return;
-    const onDocClick = (e: MouseEvent) => {
-      if (stopMenuEl && !stopMenuEl.contains(e.target as Node)) {
-        showStopMenu = false;
-      }
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.stopPropagation();
+      mobileLeftMenuOpen = false;
+      mobileRightMenuOpen = false;
+      reasoningMenuOpen = false;
+      approvalMenuOpen = false;
     };
-    document.addEventListener("click", onDocClick);
-    return () => document.removeEventListener("click", onDocClick);
+    document.addEventListener("keydown", onEscape);
+    return () => document.removeEventListener("keydown", onEscape);
   });
 
   const modelsQuery = createQuery(() => ({
@@ -203,95 +177,23 @@
     queryFn: fetchPromptTemplates,
   }));
 
-  type SlashCatalogItem = {
-    key: string;
-    kind: SlashToolSelection["kind"];
-    id: string;
-    name: string;
-    badge: string;
-    description: string;
-    isDisabled: boolean;
-  };
-
   let sessionFiles = $derived(triggerCatalogStore.sessionFiles);
 
-  let slashCatalog = $derived.by((): SlashCatalogItem[] => {
-    const items: SlashCatalogItem[] = [];
-    const disabledBuiltIn = new Set(settingsStore.disabledBuiltInTools);
-
-    for (const tpl of promptTemplatesQuery.data ?? []) {
-      items.push({
-        key: `prompt:${tpl.id}`,
-        kind: "prompt_template",
-        id: tpl.id,
-        name: tpl.name,
-        badge: "Prompt",
-        description: tpl.description || tpl.content,
-        isDisabled: false,
-      });
-    }
-
-    for (const t of builtInToolsQuery.data ?? []) {
-      items.push({
-        key: `builtin:${t.name}`,
-        kind: "builtin_tool",
-        id: t.name,
-        name: t.name,
-        badge: "Tool",
-        description: t.description,
-        isDisabled:
-          !chatStore.conversationToolsEnabled ||
-          disabledBuiltIn.has(t.name) ||
-          (t.requiresNetwork && !settingsStore.networkToolsEnabled) ||
-          (t.name === "spawn_subagent" && !settingsStore.subagentsEnabled),
-      });
-    }
-
-    for (const s of skillsQuery.data ?? []) {
-      const isExcluded = chatStore.conversationExcludedSkills.includes(s.id);
-      items.push({
-        key: `skill:${s.id}`,
-        kind: "skill",
-        id: s.id,
-        name: s.name,
-        badge: "Skill",
-        description: s.summary || s.description || "Skill instructions",
-        isDisabled:
-          !chatStore.conversationToolsEnabled || !s.isEnabled || isExcluded,
-      });
-    }
-
-    const serverMap = new Map<string, boolean>();
-    for (const srv of mcpServersQuery.data ?? []) {
-      const isExcluded = chatStore.conversationExcludedMcps.includes(srv.id);
-      const isSrvDisabled =
-        !chatStore.conversationToolsEnabled || !srv.isEnabled || isExcluded;
-      serverMap.set(srv.id, isSrvDisabled);
-      items.push({
-        key: `mcp:${srv.id}`,
-        kind: "mcp_server",
-        id: srv.id,
-        name: srv.name,
-        badge: "MCP",
-        description: srv.summary || srv.commandOrUrl,
-        isDisabled: isSrvDisabled,
-      });
-    }
-
-    for (const mt of mcpToolsQuery.data ?? []) {
-      items.push({
-        key: `mcptool:${mt.name}`,
-        kind: "mcp_tool",
-        id: mt.name,
-        name: mt.name,
-        badge: mt.serverName,
-        description: mt.description || `MCP tool on ${mt.serverName}`,
-        isDisabled: serverMap.get(mt.serverId) ?? !chatStore.conversationToolsEnabled,
-      });
-    }
-
-    return items;
-  });
+  let slashCatalog = $derived.by((): SlashCatalogItem[] =>
+    buildSlashCatalog({
+      promptTemplates: promptTemplatesQuery.data,
+      builtInTools: builtInToolsQuery.data,
+      skills: skillsQuery.data,
+      mcpServers: mcpServersQuery.data,
+      mcpTools: mcpToolsQuery.data,
+      conversationToolsEnabled: chatStore.conversationToolsEnabled,
+      disabledBuiltInTools: settingsStore.disabledBuiltInTools,
+      networkToolsEnabled: settingsStore.networkToolsEnabled,
+      subagentsEnabled: settingsStore.subagentsEnabled,
+      conversationExcludedSkills: chatStore.conversationExcludedSkills,
+      conversationExcludedMcps: chatStore.conversationExcludedMcps,
+    }),
+  );
 
   $effect(() => {
     triggerCatalogStore.setSlashNames(slashCatalog.map((s) => s.name));
@@ -301,8 +203,8 @@
   let lastTriggerKey: string | null = null;
   let dismissedTriggerKey = $state<string | null>(null);
   let highlightedIndex = $state(0);
-  let popoverListEl: HTMLDivElement | undefined = $state();
   let prevDraftKey = chatStore.currentDraftKey;
+  let uploadError = $state<string | null>(null);
 
   $effect(() => {
     const nextKey = chatStore.currentDraftKey;
@@ -316,37 +218,19 @@
     }
   });
 
-  function triggerKeyOf(t: EditorTriggerState | null): string | null {
-    return t ? `${t.from}:${t.type}:${t.query}:${t.quoted}` : null;
-  }
-
   let isTriggerVisible = $derived(
-    Boolean(activeTrigger) && triggerKeyOf(activeTrigger) !== dismissedTriggerKey,
+    Boolean(activeTrigger) &&
+      triggerKeyOf(activeTrigger) !== dismissedTriggerKey,
   );
 
   let filteredAtItems = $derived.by(() => {
     if (!activeTrigger || activeTrigger.type !== "@") return [];
-    const q = activeTrigger.query.trim().toLowerCase();
-    if (!q) return sessionFiles.slice(0, 80);
-    return sessionFiles
-      .filter(
-        (f) =>
-          f.name.toLowerCase().includes(q) ||
-          f.subtitle.toLowerCase().includes(q),
-      )
-      .slice(0, 80);
+    return filterAtItems(sessionFiles, activeTrigger.query);
   });
 
   let filteredSlashItems = $derived.by(() => {
     if (!activeTrigger || activeTrigger.type !== "/") return [];
-    const q = activeTrigger.query.trim().toLowerCase();
-    if (!q) return slashCatalog;
-    return slashCatalog.filter(
-      (item) =>
-        item.name.toLowerCase().includes(q) ||
-        item.badge.toLowerCase().includes(q) ||
-        item.description.toLowerCase().includes(q),
-    );
+    return filterSlashItems(slashCatalog, activeTrigger.query);
   });
 
   let currentItemCount = $derived(
@@ -366,43 +250,13 @@
     }
   });
 
-  function scrollHighlightedIntoView() {
-    if (!popoverListEl) return;
-    const el = popoverListEl.querySelector<HTMLElement>(
-      `[data-trigger-index="${highlightedIndex}"]`,
-    );
-    el?.scrollIntoView({ block: "nearest" });
-  }
-
   let activeInjectedTools = $derived.by((): SlashToolSelection[] => {
     const tokens = extractPrefixTokens(chatStore.draftText, "/");
-    const tokenSet = new Set(tokens.map((t) => t.toLowerCase()));
-    const result: SlashToolSelection[] = [];
-    const seen = new Set<string>();
-
-    for (const sel of chatStore.draftSlashTools) {
-      if (tokenSet.has(sel.name.toLowerCase())) {
-        const key = `${sel.kind}:${sel.id}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          result.push(sel);
-        }
-      }
-    }
-
-    for (const tok of tokens) {
-      const lower = tok.toLowerCase();
-      const match = slashCatalog.find((item) => item.name.toLowerCase() === lower);
-      if (match) {
-        const key = `${match.kind}:${match.id}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          result.push({ kind: match.kind, id: match.id, name: match.name });
-        }
-      }
-    }
-
-    return result;
+    return resolveActiveInjectedTools(
+      tokens,
+      chatStore.draftSlashTools,
+      slashCatalog,
+    );
   });
 
   function handleTriggerChange(trigger: EditorTriggerState | null) {
@@ -424,7 +278,11 @@
   function selectAtItem(item: SessionFileItem) {
     if (!activeTrigger) return;
     const formatted = formatTriggerToken("@", item.name);
-    markdownInputRef?.replaceRange(activeTrigger.from, activeTrigger.to, formatted);
+    markdownInputRef?.replaceRange(
+      activeTrigger.from,
+      activeTrigger.to,
+      formatted,
+    );
     activeTrigger = null;
     lastTriggerKey = null;
   }
@@ -432,7 +290,11 @@
   function selectSlashItem(item: SlashCatalogItem) {
     if (!activeTrigger) return;
     const formatted = formatTriggerToken("/", item.name);
-    markdownInputRef?.replaceRange(activeTrigger.from, activeTrigger.to, formatted);
+    markdownInputRef?.replaceRange(
+      activeTrigger.from,
+      activeTrigger.to,
+      formatted,
+    );
     if (
       !chatStore.draftSlashTools.some(
         (s) => s.kind === item.kind && s.id === item.id,
@@ -451,14 +313,10 @@
     chatStore.draftSlashTools = chatStore.draftSlashTools.filter(
       (s) => !(s.kind === sel.kind && s.id === sel.id),
     );
-    const escaped = sel.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const quotedRe = new RegExp(`(^|\\s)\\/"${escaped}"\\s?`, "gi");
-    const plainRe = new RegExp(`(^|\\s)\\/${escaped}(?=\\s|$)\\s?`, "gi");
-    chatStore.draftText = chatStore.draftText
-      .replace(quotedRe, "$1")
-      .replace(plainRe, "$1")
-      .replace(/[ \t]{2,}/g, " ")
-      .trimStart();
+    chatStore.draftText = removeSlashSelectionFromText(
+      chatStore.draftText,
+      sel.name,
+    );
   }
 
   function handleTriggerKeydown(key: string): boolean {
@@ -475,13 +333,14 @@
 
     if (key === "ArrowDown") {
       highlightedIndex = (highlightedIndex + 1) % currentItemCount;
-      queueMicrotask(scrollHighlightedIntoView);
+      queueMicrotask(() => triggerPopoverRef?.scrollHighlightedIntoView());
       return true;
     }
 
     if (key === "ArrowUp") {
-      highlightedIndex = (highlightedIndex - 1 + currentItemCount) % currentItemCount;
-      queueMicrotask(scrollHighlightedIntoView);
+      highlightedIndex =
+        (highlightedIndex - 1 + currentItemCount) % currentItemCount;
+      queueMicrotask(() => triggerPopoverRef?.scrollHighlightedIntoView());
       return true;
     }
 
@@ -516,11 +375,9 @@
     chatStore.conversationSamplingOverrides?.reasoningEffort ?? "",
   );
 
-  let activeReasoningShortLabel = $derived.by(() => {
-    const val = (activeReasoningOverride || "").toLowerCase();
-    const found = REASONING_OPTIONS.find((o) => o.value === val);
-    return found?.shortLabel ?? "";
-  });
+  let activeReasoningShortLabel = $derived(
+    getReasoningShortLabel(activeReasoningOverride),
+  );
 
   function selectReasoningEffort(val: string) {
     reasoningMenuOpen = false;
@@ -532,36 +389,7 @@
     });
   }
 
-  let allowedAccepts = $derived.by(() => {
-    const types: string[] = [
-      ".txt",
-      ".md",
-      ".pdf",
-      ".py",
-      ".ts",
-      ".js",
-      ".svelte",
-      ".html",
-      ".css",
-      ".json",
-      ".csv",
-      ".c",
-      ".cpp",
-      ".rs",
-      ".go",
-      ".java",
-      ".sh",
-      ".yaml",
-      ".yml",
-      ".xml",
-      ".doc",
-      ".docx",
-    ];
-    if (selectedModelInfo?.canImage) types.push("image/*");
-    if (selectedModelInfo?.canAudio) types.push("audio/*");
-    if (selectedModelInfo?.canVideo) types.push("video/*");
-    return types.join(",");
-  });
+  let allowedAccepts = $derived(computeAllowedAccepts(selectedModelInfo));
 
   async function handleSend() {
     if (
@@ -584,39 +412,6 @@
 
   let isDragging = $state(false);
   let dragCounter = 0;
-  let uploadError = $state<string | null>(null);
-
-  function getFileRejectionReason(file: File): string {
-    const mimeType = file.type.toLowerCase();
-    if (mimeType.startsWith("image/") && !selectedModelInfo?.canImage) {
-      return `"${file.name}" rejected (image input is not enabled for the selected model).`;
-    }
-    if (mimeType.startsWith("audio/") && !selectedModelInfo?.canAudio) {
-      return `"${file.name}" rejected (audio input is not enabled for the selected model).`;
-    }
-    if (mimeType.startsWith("video/") && !selectedModelInfo?.canVideo) {
-      return `"${file.name}" rejected (video input is not enabled for the selected model).`;
-    }
-    return `"${file.name}" has an unsupported file type.`;
-  }
-
-  function isFileAllowed(file: File): boolean {
-    if (!allowedAccepts) return false;
-    const rules = allowedAccepts.split(",").map((r) => r.trim().toLowerCase());
-    const fileName = file.name.toLowerCase();
-    const mimeType = file.type.toLowerCase();
-
-    return rules.some((rule) => {
-      if (rule.endsWith("/*")) {
-        const prefix = rule.slice(0, -1);
-        return mimeType.startsWith(prefix);
-      } else if (rule.startsWith(".")) {
-        return fileName.endsWith(rule);
-      } else {
-        return mimeType === rule;
-      }
-    });
-  }
 
   function isFileDragEvent(e: DragEvent): boolean {
     const types = e.dataTransfer?.types;
@@ -659,10 +454,10 @@
     const allowed: File[] = [];
     const rejectedReasons: string[] = [];
     for (const file of allFiles) {
-      if (isFileAllowed(file)) {
+      if (isFileAllowed(file, allowedAccepts)) {
         allowed.push(file);
       } else {
-        rejectedReasons.push(getFileRejectionReason(file));
+        rejectedReasons.push(getFileRejectionReason(file, selectedModelInfo));
       }
     }
 
@@ -696,15 +491,6 @@
     await processFilesForUpload(Array.from(e.dataTransfer.files));
   }
 
-  function decodeBase64ToUint8Array(b64: string): Uint8Array {
-    const bin = atob(b64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) {
-      bytes[i] = bin.charCodeAt(i);
-    }
-    return bytes;
-  }
-
   onMount(() => {
     if (!desktopWindow.isTauri) return;
     const win = window as any;
@@ -729,9 +515,13 @@
         }>;
         const files = (items || []).map(
           (item) =>
-            new File([decodeBase64ToUint8Array(item.base64) as BlobPart], item.name, {
-              type: item.mimeType || "application/octet-stream",
-            }),
+            new File(
+              [decodeBase64ToUint8Array(item.base64) as BlobPart],
+              item.name,
+              {
+                type: item.mimeType || "application/octet-stream",
+              },
+            ),
         );
         await processFilesForUpload(files);
       } catch (err) {
@@ -755,187 +545,20 @@
     input.value = "";
   }
 
-  // Voice recording (STT) state
-  let isRecording = $state(false);
-  let isTranscribing = $state(false);
-  let activeRecorder: MediaRecorder | null = null;
-  let activeStream: MediaStream | null = null;
-  let activeBrowserRec: any = null;
-  let nativeRecordingActive = false;
-  let recordingDraftKey: string | null = null;
+  const voiceRecorder = new VoiceRecorder({
+    getCurrentDraftKey: () => chatStore.currentDraftKey,
+    getSelectedModel: () => chatStore.selectedModel,
+    appendDraftText: (key, text) => chatStore.appendDraftText(key, text),
+    getSttProvider: () => settingsStore.sttProvider,
+    isTauri: () => desktopWindow.isTauri,
+    onError: (msg) => {
+      uploadError = msg;
+    },
+  });
 
-  async function toggleVoiceRecording() {
-    if (isTranscribing) return;
-
-    if (isRecording) {
-      isRecording = false;
-      if (nativeRecordingActive) {
-        nativeRecordingActive = false;
-        const targetKey = recordingDraftKey ?? chatStore.currentDraftKey;
-        recordingDraftKey = null;
-        isTranscribing = true;
-        try {
-          const invoke = (window as any).__TAURI_INTERNALS__?.invoke;
-          const b64 = (await invoke("stop_audio_recording", {})) as string;
-          const wavBytes = decodeBase64ToUint8Array(b64);
-          const wavFile = new File([wavBytes as BlobPart], "recording.wav", {
-            type: "audio/wav",
-          });
-          const { text } = await transcribeAudioBlob(
-            wavFile,
-            wavFile.name,
-            chatStore.selectedModel,
-          );
-          if (text.trim()) {
-            chatStore.appendDraftText(targetKey, text);
-          }
-        } catch (err: any) {
-          uploadError = `Voice recording failed: ${err?.message || "Check microphone and Speech settings."}`;
-        } finally {
-          isTranscribing = false;
-        }
-        return;
-      }
-      if (activeBrowserRec) {
-        try { activeBrowserRec.stop(); } catch { }
-        activeBrowserRec = null;
-      }
-      if (activeRecorder && activeRecorder.state !== "inactive") {
-        activeRecorder.stop();
-      }
-      return;
-    }
-
-    uploadError = null;
-    const SpeechRec =
-      typeof window !== "undefined"
-        ? (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition
-        : null;
-
-    if (settingsStore.sttProvider === "browser" && !SpeechRec) {
-      uploadError =
-        "Browser Web Speech API is unavailable in this environment. Configure a Local CLI or OpenAI-compatible STT provider in Settings -> Speech.";
-      return;
-    }
-
-    if (settingsStore.sttProvider === "browser" && SpeechRec) {
-      try {
-        const targetKey = chatStore.currentDraftKey;
-        const rec = new SpeechRec();
-        rec.continuous = true;
-        rec.interimResults = false;
-        rec.onresult = (event: any) => {
-          let transcript = "";
-          for (let i = event.resultIndex; i < event.results.length; i++) {
-            if (event.results[i].isFinal) {
-              transcript += event.results[i][0].transcript + " ";
-            }
-          }
-          if (transcript.trim()) {
-            chatStore.appendDraftText(targetKey, transcript);
-          }
-        };
-        rec.onerror = (ev: any) => {
-          isRecording = false;
-          activeBrowserRec = null;
-          if (ev?.error && ev.error !== "aborted") {
-            uploadError = `Voice input error: ${ev.error}`;
-          }
-        };
-        rec.onend = () => {
-          isRecording = false;
-          activeBrowserRec = null;
-        };
-        activeBrowserRec = rec;
-        isRecording = true;
-        rec.start();
-        return;
-      } catch (err: any) {
-        uploadError = `Browser speech recognition unavailable: ${err?.message || "Unknown error"}`;
-        return;
-      }
-    }
-
-    // In Tauri desktop on Linux, use native PipeWire/ALSA recording directly to 16kHz WAV
-    // (avoids WebKitGTK's broken GStreamer getUserMedia constraints).
-    if (desktopWindow.isTauri) {
-      try {
-        const invoke = (window as any).__TAURI_INTERNALS__?.invoke;
-        recordingDraftKey = chatStore.currentDraftKey;
-        await invoke("start_audio_recording", {});
-        nativeRecordingActive = true;
-        isRecording = true;
-      } catch (err: any) {
-        uploadError = `Microphone access denied or unavailable: ${err?.message || "Unknown error"}`;
-        nativeRecordingActive = false;
-        recordingDraftKey = null;
-        isRecording = false;
-      }
-      return;
-    }
-
-    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
-      uploadError =
-        "Microphone recording requires HTTPS or localhost (browsers disable navigator.mediaDevices on insecure HTTP origins).";
-      return;
-    }
-
-    // MediaRecorder -> WAV -> Backend /api/speech/transcribe
-    try {
-      const targetKey = chatStore.currentDraftKey;
-      let stream: MediaStream;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      } catch (firstErr: any) {
-        const msg = String(firstErr?.message || "");
-        if (firstErr?.name === "OverconstrainedError" || /invalid constraint/i.test(msg)) {
-          stream = await navigator.mediaDevices.getUserMedia({ audio: {} });
-        } else {
-          throw firstErr;
-        }
-      }
-      activeStream = stream;
-      const chunks: BlobPart[] = [];
-      const recorder = new MediaRecorder(stream);
-      activeRecorder = recorder;
-
-      recorder.ondataavailable = (ev) => {
-        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
-      };
-      recorder.onstop = async () => {
-        stream.getTracks().forEach((t) => t.stop());
-        activeStream = null;
-        activeRecorder = null;
-        isRecording = false;
-
-        if (chunks.length === 0) return;
-        isTranscribing = true;
-        try {
-          const rawBlob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
-          const rawFile = new File([rawBlob], "recording.webm", { type: rawBlob.type });
-          const wavFile = await encodeToWav(rawFile);
-          const { text } = await transcribeAudioBlob(
-            wavFile,
-            wavFile.name,
-            chatStore.selectedModel,
-          );
-          if (text.trim()) {
-            chatStore.appendDraftText(targetKey, text);
-          }
-        } catch (err: any) {
-          uploadError = `Transcription failed: ${err?.message || "Check Speech settings."}`;
-        } finally {
-          isTranscribing = false;
-        }
-      };
-
-      isRecording = true;
-      recorder.start();
-    } catch (err: any) {
-      uploadError = `Microphone access denied or unavailable: ${err?.message || "Unknown error"}`;
-      isRecording = false;
-    }
-  }
+  onDestroy(() => {
+    voiceRecorder.destroy();
+  });
 </script>
 
 <div class="relative {floating ? 'w-full sm:px-6' : 'sm:px-6 sm:pb-3'}">
@@ -965,140 +588,21 @@
     {/if}
 
     <!-- Queued Follow-Up Messages -->
-    {#if chatStore.queuedMessages.length > 0}
-      <div class="flex flex-col gap-1 px-1">
-        {#if chatStore.queuedMessages.length > 2}
-          <div class="flex items-center justify-between px-1 text-[10px] font-medium text-fg-subtle">
-            <span>Queued follow-ups ({chatStore.queuedMessages.length})</span>
-            <button
-              type="button"
-              onclick={() => chatStore.clearQueuedMessages()}
-              class="text-fg-muted hover:text-danger transition-colors cursor-pointer"
-            >
-              Clear all
-            </button>
-          </div>
-        {/if}
-        <div class="flex max-h-32 flex-col gap-1 overflow-y-auto overscroll-contain pr-0.5">
-          {#each chatStore.queuedMessages as qm, qIdx (qm.id)}
-            <div
-              transition:fade={{ duration: 120 }}
-              class="flex shrink-0 items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs transition-colors {qm.isEditing
-                ? 'border-accent bg-accent/20'
-                : 'border-accent/35 bg-accent/10'}"
-            >
-              <div class="flex items-center gap-2 min-w-0">
-                <Clock size={12} class="shrink-0 text-accent" />
-                <span class="shrink-0 text-[10px] font-semibold uppercase tracking-wider text-accent">
-                  {qm.isEditing ? "Editing" : "Queued"}{chatStore.queuedMessages.length > 1 ? ` #${qIdx + 1}` : ""}
-                </span>
-                <span class="truncate text-fg">
-                  {qm.text || `${qm.attachments.length} attachment(s)`}
-                </span>
-                {#if qm.text && qm.attachments.length > 0}
-                  <span class="shrink-0 rounded bg-bg-elevated px-1.5 py-0.5 text-[10px] text-fg-muted border border-line">
-                    +{qm.attachments.length} file{qm.attachments.length === 1 ? "" : "s"}
-                  </span>
-                {/if}
-              </div>
-              <div class="flex items-center gap-1 shrink-0">
-                {#if qm.isEditing}
-                  <button
-                    type="button"
-                    onclick={() => chatStore.cancelEditQueuedMessage()}
-                    aria-label="Cancel editing queued message"
-                    title="Cancel edit"
-                    class="rounded px-1.5 py-0.5 text-[10px] font-medium text-fg-muted hover:bg-bg-elevated hover:text-fg cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                {:else}
-                  <button
-                    type="button"
-                    onclick={() => chatStore.editQueuedMessage(qm.id)}
-                    aria-label="Edit queued message"
-                    title="Edit queued message"
-                    class="rounded p-1 text-fg-muted hover:bg-bg-elevated hover:text-fg cursor-pointer"
-                  >
-                    <Pencil size={11} />
-                  </button>
-                {/if}
-                <button
-                  type="button"
-                  onclick={() => chatStore.removeQueuedMessage(qm.id)}
-                  aria-label="Cancel queued message"
-                  title="Cancel queued message"
-                  class="rounded p-1 text-fg-muted hover:bg-danger/15 hover:text-danger cursor-pointer"
-                >
-                  <X size={11} />
-                </button>
-              </div>
-            </div>
-          {/each}
-        </div>
-      </div>
-    {/if}
+    <QueuedMessagesBar
+      queuedMessages={chatStore.queuedMessages}
+      onClearAll={() => chatStore.clearQueuedMessages()}
+      onCancelEdit={() => chatStore.cancelEditQueuedMessage()}
+      onEdit={(id) => chatStore.editQueuedMessage(id)}
+      onRemove={(id) => chatStore.removeQueuedMessage(id)}
+    />
 
     <!-- Attachment Thumbnails -->
-    {#if chatStore.pendingAttachments.length > 0 || isUploading}
-      <div class="flex flex-wrap gap-2 px-1">
-        {#each chatStore.pendingAttachments as att (att.id)}
-          <div
-            class="group relative flex h-14 w-14 items-center justify-center rounded-lg border border-line bg-bg-elevated overflow-hidden shadow-xs"
-          >
-            <!-- svelte-ignore a11y_click_events_have_key_events -->
-            <!-- svelte-ignore a11y_no_static_element_interactions -->
-            <div
-              onclick={() => (chatStore.selectedAttachment = att)}
-              class="h-full w-full flex items-center justify-center cursor-pointer hover:opacity-90 transition-opacity"
-            >
-              {#if att.mimeType.startsWith("image/")}
-                <img
-                  src={serveUploadUrl(att.id)}
-                  alt={att.originalName}
-                  class="h-full w-full object-cover"
-                />
-              {:else if att.mimeType.startsWith("video/")}
-                <!-- svelte-ignore a11y_media_has_caption -->
-                <video
-                  src={serveUploadUrl(att.id)}
-                  class="h-full w-full object-cover pointer-events-none"
-                  muted
-                  preload="metadata"
-                ></video>
-              {:else if att.mimeType.startsWith("audio/")}
-                <div class="text-[9px] text-fg-subtle font-mono">Audio</div>
-              {:else}
-                <div
-                  class="text-[9px] text-fg-subtle truncate max-w-full px-1 font-mono"
-                >
-                  {att.originalName}
-                </div>
-              {/if}
-            </div>
-            <button
-              type="button"
-              onclick={(e) => {
-                e.stopPropagation();
-                chatStore.removeAttachment(att.id);
-              }}
-              class="absolute right-0.5 top-0.5 flex h-5 w-5 items-center justify-center rounded-full bg-bg-inset/90 text-fg opacity-0 transition-all duration-150 group-hover:opacity-100 [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:opacity-100 hover:bg-danger hover:text-danger-fg z-10 cursor-pointer shadow-xs"
-              aria-label="Remove attachment"
-              title="Remove attachment"
-            >
-              <X size={11} />
-            </button>
-          </div>
-        {/each}
-        {#if isUploading}
-          <div
-            class="flex h-14 w-14 items-center justify-center rounded-lg border border-line bg-bg-elevated"
-          >
-            <span class="animate-spin text-fg-subtle text-xs">⟳</span>
-          </div>
-        {/if}
-      </div>
-    {/if}
+    <PendingAttachmentsStrip
+      attachments={chatStore.pendingAttachments}
+      {isUploading}
+      onSelect={(att) => (chatStore.selectedAttachment = att)}
+      onRemove={(id) => chatStore.removeAttachment(id)}
+    />
 
     <!-- Main Input Box -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -1129,7 +633,7 @@
           aria-label="Input controls"
           data-input-right-overflow-menu
           transition:fly={{ y: 6, duration: 140 }}
-          class="absolute bottom-full left-2 right-2 mb-2 z-50 max-h-[65vh] overflow-y-auto rounded-xl border border-line bg-bg-elevated p-2.5 shadow-2xl space-y-2.5 text-xs @[460px]:hidden"
+          class="absolute bottom-full left-2 right-2 mb-2 z-50 max-h-[65dvh] overflow-y-auto rounded-xl border border-line bg-bg-elevated p-2.5 shadow-2xl space-y-2.5 text-xs @[460px]:hidden"
         >
           {#if supportsOnFlyReasoning}
             <div class="space-y-1.5">
@@ -1200,153 +704,38 @@
           <button
             type="button"
             role="menuitem"
-            disabled={isTranscribing}
+            disabled={voiceRecorder.isTranscribing}
             onclick={() => {
               mobileRightMenuOpen = false;
-              void toggleVoiceRecording();
+              void voiceRecorder.toggle();
             }}
-            class="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left transition-colors cursor-pointer {isRecording
+            class="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left transition-colors cursor-pointer {voiceRecorder.isRecording
               ? 'bg-danger/15 text-danger font-medium'
               : 'text-fg hover:bg-bg-hover'} disabled:opacity-40"
           >
-            {#if isRecording}
+            {#if voiceRecorder.isRecording}
               <Square size={13} class="shrink-0" />
               <span>Stop voice recording</span>
             {:else}
               <Mic size={14} class="shrink-0 text-fg-muted" />
-              <span>{isTranscribing ? "Transcribing..." : "Voice input (STT)"}</span>
+              <span>{voiceRecorder.isTranscribing ? "Transcribing..." : "Voice input (STT)"}</span>
             {/if}
           </button>
         </div>
       {/if}
       {#if isTriggerVisible && activeTrigger}
-        <div
-          bind:this={popoverListEl}
-          class="absolute bottom-full left-0 right-0 z-40 mb-2 max-h-64 overflow-y-auto rounded-xl border border-line bg-bg-elevated p-1.5 shadow-xl"
-          role="listbox"
-          aria-label={activeTrigger.type === "@"
-            ? "Session files"
-            : "Tools, skills, and MCP servers"}
-        >
-          <div class="flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
-            <span>
-              {activeTrigger.type === "@"
-                ? "Session Files"
-                : "Prompts, Tools, Skills & MCPs"}
-            </span>
-            <div class="flex items-center gap-2">
-              {#if activeTrigger.type === "/"}
-                <button
-                  type="button"
-                  onmousedown={(e) => {
-                    e.preventDefault();
-                    promptTemplatesModalOpen = true;
-                  }}
-                  class="font-semibold normal-case text-accent hover:underline cursor-pointer"
-                >
-                  Manage Prompts
-                </button>
-              {/if}
-              <span class="font-normal normal-case text-fg-subtle">
-                {#if activeTrigger.quoted}
-                  Quoted search (close with ")
-                {:else}
-                  Use {activeTrigger.type}"..." for spaces
-                {/if}
-              </span>
-            </div>
-          </div>
-
-          {#if activeTrigger.type === "@"}
-            {#if filteredAtItems.length === 0}
-              <div class="px-2.5 py-2 text-xs text-fg-subtle">
-                {sessionFiles.length === 0
-                  ? "No files in this session yet."
-                  : `No session files matching "${activeTrigger.query}"`}
-              </div>
-            {:else}
-              {#each filteredAtItems as item, idx (item.id + ":" + item.name)}
-                <button
-                  type="button"
-                  role="option"
-                  aria-selected={idx === highlightedIndex}
-                  data-trigger-index={idx}
-                  onmousedown={(e) => {
-                    e.preventDefault();
-                    selectAtItem(item);
-                  }}
-                  onmouseenter={() => (highlightedIndex = idx)}
-                  class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer {idx ===
-                  highlightedIndex
-                    ? 'bg-accent/15 text-fg'
-                    : 'text-fg-muted hover:bg-bg-inset'}"
-                >
-                  <div class="flex min-w-0 items-center gap-2">
-                    <FileText size={13} class="shrink-0 text-accent" />
-                    <span class="truncate font-medium text-fg">{item.name}</span>
-                  </div>
-                  <span class="shrink-0 rounded-sm bg-bg-inset px-1.5 py-0.5 text-[10px] text-fg-subtle">
-                    {item.subtitle}
-                  </span>
-                </button>
-              {/each}
-            {/if}
-          {:else if activeTrigger.type === "/"}
-            {#if filteredSlashItems.length === 0}
-              <div class="px-2.5 py-2 text-xs text-fg-subtle">
-                No tools, skills, or MCP servers matching "{activeTrigger.query}"
-              </div>
-            {:else}
-              {#each filteredSlashItems as item, idx (item.key)}
-                <button
-                  type="button"
-                  role="option"
-                  aria-selected={idx === highlightedIndex}
-                  data-trigger-index={idx}
-                  onmousedown={(e) => {
-                    e.preventDefault();
-                    selectSlashItem(item);
-                  }}
-                  onmouseenter={() => (highlightedIndex = idx)}
-                  class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer {idx ===
-                  highlightedIndex
-                    ? 'bg-accent/15 text-fg'
-                    : 'text-fg-muted hover:bg-bg-inset'}"
-                >
-                  <div class="flex min-w-0 flex-1 items-center gap-2">
-                    {#if item.kind === "prompt_template"}
-                      <FileText size={13} class="shrink-0 text-accent" />
-                    {:else if item.kind === "skill"}
-                      <Sparkles size={13} class="shrink-0 text-accent" />
-                    {:else if item.kind === "mcp_server"}
-                      <Server size={13} class="shrink-0 text-accent" />
-                    {:else}
-                      <Wrench size={13} class="shrink-0 text-accent" />
-                    {/if}
-                    <div class="min-w-0 flex-1">
-                      <div class="flex items-center gap-1.5">
-                        <span class="truncate font-medium text-fg">{item.name}</span>
-                        {#if item.isDisabled}
-                          <span class="shrink-0 rounded-sm bg-bg-inset px-1 py-0.5 text-[9px] text-fg-subtle">
-                            off - will force-inject
-                          </span>
-                        {/if}
-                      </div>
-                      {#if item.description}
-                        <p class="truncate text-[10px] text-fg-subtle">
-                          {item.description}
-                        </p>
-                      {/if}
-                    </div>
-                  </div>
-                  <span class="shrink-0 rounded-sm bg-bg-inset px-1.5 py-0.5 text-[10px] font-medium text-fg-subtle">
-                    {item.badge}
-                  </span>
-                </button>
-              {/each}
-            {/if}
-          {/if}
-        </div>
+        <InputTriggerPopover
+          bind:this={triggerPopoverRef}
+          trigger={activeTrigger}
+          {filteredAtItems}
+          {filteredSlashItems}
+          sessionFilesCount={sessionFiles.length}
+          {highlightedIndex}
+          onHoverIndex={(idx) => (highlightedIndex = idx)}
+          onSelectAt={selectAtItem}
+          onSelectSlash={selectSlashItem}
+          onManagePrompts={() => (promptTemplatesModalOpen = true)}
+        />
       {/if}
 
       {#if activeInjectedTools.length > 0}
@@ -1483,7 +872,7 @@
                       <span class="truncate">Tools &amp; Skills</span>
                     </span>
                     {#if !chatStore.conversationToolsEnabled}
-                      <span class="rounded bg-bg-inset px-1.5 py-0.2 text-[10px] text-fg-subtle">Off</span>
+                      <span class="rounded bg-bg-inset px-1.5 py-0.5 text-[10px] text-fg-subtle">Off</span>
                     {/if}
                   </button>
                   <button
@@ -1570,12 +959,12 @@
               </button>
             </div>
 
-            {#if isRecording}
+            {#if voiceRecorder.isRecording}
               <div class="inline-flex @[460px]:hidden">
                 <Button
                   variant="danger"
                   size="icon"
-                  onclick={toggleVoiceRecording}
+                  onclick={() => void voiceRecorder.toggle()}
                   aria-label="Stop voice input"
                   title="Stop voice recording"
                 >
@@ -1755,21 +1144,21 @@
                 {/if}
               </div>
               <Button
-                variant={isRecording ? "danger" : "default"}
-                outline={!isRecording}
+                variant={voiceRecorder.isRecording ? "danger" : "default"}
+                outline={!voiceRecorder.isRecording}
                 size="icon"
-                onclick={toggleVoiceRecording}
-                disabled={isTranscribing}
-                aria-label={isRecording ? "Stop voice input" : "Start voice input (STT)"}
-                title={isRecording
+                onclick={() => void voiceRecorder.toggle()}
+                disabled={voiceRecorder.isTranscribing}
+                aria-label={voiceRecorder.isRecording ? "Stop voice input" : "Start voice input (STT)"}
+                title={voiceRecorder.isRecording
                   ? "Stop voice recording"
-                  : isTranscribing
+                  : voiceRecorder.isTranscribing
                     ? "Transcribing voice input..."
                     : "Voice input (STT)"}
               >
-                {#if isTranscribing}
-                  <span class="animate-spin text-xs">⟳</span>
-                {:else if isRecording}
+                {#if voiceRecorder.isTranscribing}
+                  <Loader2 size={14} class="animate-spin" />
+                {:else if voiceRecorder.isRecording}
                   <Square size={13} />
                 {:else}
                   <Mic size={15} />
@@ -1797,57 +1186,11 @@
               >
                 Save #{editingItem.index + 1}
               </Button>
-              {#if chatStore.isStreaming}
-                <div class="relative inline-flex shrink-0" bind:this={stopMenuEl}>
-                  <div class="inline-flex h-8 items-stretch rounded-lg overflow-hidden bg-danger text-bg">
-                    <button
-                      type="button"
-                      onclick={() => {
-                        showStopMenu = false;
-                        chatStore.stop();
-                      }}
-                      aria-label="Stop generating"
-                      class="inline-flex items-center gap-1.5 px-3 text-xs font-semibold hover:bg-danger/90 transition-colors cursor-pointer"
-                    >
-                      <Square size={13} />
-                      <span>Stop</span>
-                    </button>
-                    <button
-                      type="button"
-                      data-stop-menu-toggle
-                      onclick={(e) => {
-                        e.stopPropagation();
-                        showStopMenu = !showStopMenu;
-                      }}
-                      aria-label="More stop options"
-                      aria-expanded={showStopMenu}
-                      class="inline-flex items-center justify-center border-l border-bg/20 px-1.5 hover:bg-danger/90 transition-colors cursor-pointer"
-                    >
-                      <ChevronUp size={13} />
-                    </button>
-                  </div>
-                  {#if showStopMenu}
-                    <div
-                      transition:fly={{ y: 4, duration: 120 }}
-                      class="absolute bottom-full right-0 mb-1.5 z-50 min-w-[150px] rounded-lg border border-line bg-bg-elevated p-1 shadow-xl"
-                    >
-                      <button
-                        type="button"
-                        data-interrupt-loop-btn
-                        onclick={() => {
-                          showStopMenu = false;
-                          void chatStore.interruptLoop();
-                        }}
-                        title="Clear the current stuck pass and restart it cleanly"
-                        class="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-fg hover:bg-bg-hover transition-colors cursor-pointer"
-                      >
-                        <SkipForward size={13} class="text-fg-muted shrink-0" />
-                        <span>Break loop</span>
-                      </button>
-                    </div>
-                  {/if}
-                </div>
-              {/if}
+              <StopSplitButton
+                isStreaming={chatStore.isStreaming}
+                onStop={() => chatStore.stop()}
+                onInterruptLoop={() => void chatStore.interruptLoop()}
+              />
             {:else if chatStore.isStreaming}
               {#if chatStore.draftText.trim() || chatStore.pendingAttachments.length > 0}
                 <Button
@@ -1863,55 +1206,11 @@
                   Queue
                 </Button>
               {/if}
-              <div class="relative inline-flex shrink-0" bind:this={stopMenuEl}>
-                <div class="inline-flex h-8 items-stretch rounded-lg overflow-hidden bg-danger text-bg">
-                  <button
-                    type="button"
-                    onclick={() => {
-                      showStopMenu = false;
-                      chatStore.stop();
-                    }}
-                    aria-label="Stop generating"
-                    class="inline-flex items-center gap-1.5 px-3 text-xs font-semibold hover:bg-danger/90 transition-colors cursor-pointer"
-                  >
-                    <Square size={13} />
-                    <span>Stop</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-stop-menu-toggle
-                    onclick={(e) => {
-                      e.stopPropagation();
-                      showStopMenu = !showStopMenu;
-                    }}
-                    aria-label="More stop options"
-                    aria-expanded={showStopMenu}
-                    class="inline-flex items-center justify-center border-l border-bg/20 px-1.5 hover:bg-danger/90 transition-colors cursor-pointer"
-                  >
-                    <ChevronUp size={13} />
-                  </button>
-                </div>
-                {#if showStopMenu}
-                  <div
-                    transition:fly={{ y: 4, duration: 120 }}
-                    class="absolute bottom-full right-0 mb-1.5 z-50 min-w-[150px] rounded-lg border border-line bg-bg-elevated p-1 shadow-xl"
-                  >
-                    <button
-                      type="button"
-                      data-interrupt-loop-btn
-                      onclick={() => {
-                        showStopMenu = false;
-                        void chatStore.interruptLoop();
-                      }}
-                      title="Clear the current stuck pass and restart it cleanly"
-                      class="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-fg hover:bg-bg-hover transition-colors cursor-pointer"
-                    >
-                      <SkipForward size={13} class="text-fg-muted shrink-0" />
-                      <span>Break loop</span>
-                    </button>
-                  </div>
-                {/if}
-              </div>
+              <StopSplitButton
+                isStreaming={chatStore.isStreaming}
+                onStop={() => chatStore.stop()}
+                onInterruptLoop={() => void chatStore.interruptLoop()}
+              />
             {:else}
               <Button
                 variant="accent"

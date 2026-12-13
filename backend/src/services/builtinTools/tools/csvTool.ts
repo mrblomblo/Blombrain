@@ -1,4 +1,5 @@
 import type { BuiltInToolDefinition } from "../types.js";
+import { parseBooleanArg } from "./argParsers.js";
 
 const MAX_CSV_INPUT = 200_000;
 const MAX_CSV_ROWS = 20_000;
@@ -24,6 +25,7 @@ function parseCsv(text: string, delimiter: string): string[][] {
     let row: string[] = [];
     let field = "";
     let inQuotes = false;
+    let atFieldStart = true;
 
     for (let i = 0; i < text.length; i++) {
         const ch = text[i];
@@ -44,13 +46,19 @@ function parseCsv(text: string, delimiter: string): string[][] {
         }
 
         if (ch === '"') {
-            inQuotes = true;
+            if (atFieldStart) {
+                inQuotes = true;
+                atFieldStart = false;
+            } else {
+                field += '"';
+            }
             continue;
         }
 
         if (ch === delimiter) {
             row.push(field);
             field = "";
+            atFieldStart = true;
             continue;
         }
 
@@ -59,6 +67,7 @@ function parseCsv(text: string, delimiter: string): string[][] {
             field = "";
             rows.push(row);
             row = [];
+            atFieldStart = true;
             continue;
         }
 
@@ -67,6 +76,7 @@ function parseCsv(text: string, delimiter: string): string[][] {
             field = "";
             rows.push(row);
             row = [];
+            atFieldStart = true;
 
             if (text[i + 1] === "\n") {
                 i++;
@@ -76,9 +86,14 @@ function parseCsv(text: string, delimiter: string): string[][] {
         }
 
         field += ch;
+        atFieldStart = false;
     }
 
-    if (field.length > 0 || row.length > 0) {
+    if (inQuotes) {
+        throw new Error("Malformed CSV: unclosed quoted field.");
+    }
+
+    if (!atFieldStart || field.length > 0 || row.length > 0) {
         row.push(field);
         rows.push(row);
     }
@@ -168,7 +183,13 @@ function toCsv(
         if (Array.isArray(row)) {
             lines.push(row.map((value) => escapeCsvField(value, delimiter)).join(delimiter));
         } else if (row && typeof row === "object") {
-            lines.push(cols.map((column) => escapeCsvField(row[column], delimiter)).join(delimiter));
+            lines.push(
+                cols
+                    .map((column) =>
+                        escapeCsvField(Object.hasOwn(row, column) ? row[column] : undefined, delimiter)
+                    )
+                    .join(delimiter)
+            );
         } else {
             lines.push(escapeCsvField(row, delimiter));
         }
@@ -265,7 +286,7 @@ export const csvTool: BuiltInToolDefinition = {
                     };
                 }
 
-                const hasHeader = args.header === undefined ? true : Boolean(args.header);
+                const hasHeader = parseBooleanArg(args.header, true);
 
                 if (!hasHeader) {
                     return {
@@ -394,12 +415,8 @@ export const csvTool: BuiltInToolDefinition = {
 
                 const firstIsArray = data.length > 0 && Array.isArray(data[0]);
 
-                const includeHeader =
-                    typeof args.header === "boolean"
-                        ? args.header
-                        : columns
-                            ? true
-                            : !firstIsArray;
+                const defaultIncludeHeader = columns ? true : !firstIsArray;
+                const includeHeader = parseBooleanArg(args.header, defaultIncludeHeader);
 
                 const csv = toCsv(data, columns, delimiter, includeHeader);
 

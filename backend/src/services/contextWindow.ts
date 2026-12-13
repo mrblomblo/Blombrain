@@ -65,9 +65,19 @@ export function estimateTokens(content: any): number {
           const url = item.image_url?.url ?? "";
           if (url.startsWith("data:image/")) {
             tokens += 510; // midpoint of typical 1-2 tile case
+          } else if (url.startsWith("data:video/")) {
+            tokens += Math.min(4096, Math.max(1024, Math.ceil(url.length / 1024)));
           } else {
             tokens += 765; // unknown remote; assume 3 tiles
           }
+        } else if (item.type === "video_url" || item.video_url) {
+          const url = typeof item.video_url === "string" ? item.video_url : (item.video_url?.url ?? "");
+          tokens += url.startsWith("data:")
+            ? Math.min(4096, Math.max(1024, Math.ceil(url.length / 1024)))
+            : 2048;
+        } else if (item.type === "input_audio" || item.input_audio) {
+          const dataLen = typeof item.input_audio?.data === "string" ? item.input_audio.data.length : 0;
+          tokens += Math.min(4096, Math.max(256, Math.ceil(dataLen / 512)));
         } else if (item.type === "text" && typeof item.text === "string") {
           tokens += Math.ceil(item.text.length / 4);
         } else {

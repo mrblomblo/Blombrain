@@ -264,7 +264,7 @@
     {/if}
 
     {#if !isWorking && workSummary.errorCount > 0}
-      <span class="shrink-0 rounded bg-danger/10 border border-danger/25 px-1.5 py-0.2 text-[10px] font-medium text-danger">
+      <span class="shrink-0 rounded bg-danger/10 border border-danger/25 px-1.5 py-0.5 text-[10px] font-medium text-danger">
         {workSummary.errorCount} {workSummary.errorCount === 1 ? "error" : "errors"}
       </span>
     {/if}

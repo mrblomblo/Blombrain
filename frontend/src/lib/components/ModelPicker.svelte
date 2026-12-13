@@ -5,6 +5,7 @@
   import { fetchModels } from "../api";
   import { chatStore } from "../stores/chat.svelte";
   import { desktopWindow } from "../stores/window.svelte";
+  import { toastStore } from "../stores/toast.svelte";
   import type { ModelInfo } from "../types";
 
   const modelsQuery = createQuery(() => ({
@@ -42,15 +43,27 @@
     );
   });
 
-  // Auto-select default model when starting or if selected model becomes unavailable
+  // Auto-select default model only when unset or when the model no longer exists in modelsQuery.data.
+  // Keep selectedModel intact if its backend is transiently offline.
   $effect(() => {
-    if (
-      visibleModels.length > 0 &&
-      (!chatStore.selectedModel ||
-        !visibleModels.some((m) => m.id === chatStore.selectedModel))
-    ) {
+    const allModels = modelsQuery.data;
+    if (!allModels || visibleModels.length === 0) return;
+
+    const currentId = chatStore.selectedModel;
+    if (!currentId) {
       const defaultModel = visibleModels.find((m) => m.isDefault);
       chatStore.setModel(defaultModel ? defaultModel.id : visibleModels[0].id);
+      return;
+    }
+
+    const stillExists = allModels.some((m) => m.id === currentId);
+    if (!stillExists) {
+      const defaultModel = visibleModels.find((m) => m.isDefault);
+      const nextModel = defaultModel ?? visibleModels[0];
+      chatStore.setModel(nextModel.id);
+      toastStore.info(
+        `Model "${currentId}" is no longer available. Switched to ${nextModel.name || nextModel.id}.`,
+      );
     }
   });
 
@@ -85,6 +98,7 @@
     if (!isOpen) return;
     if (e.key === "Escape") {
       e.preventDefault();
+      e.stopPropagation();
       isOpen = false;
     } else if (e.key === "ArrowDown") {
       e.preventDefault();
@@ -108,19 +122,25 @@
     }
   }
 
+  $effect(() => {
+    if (!isOpen || typeof document === "undefined") return;
+    document.addEventListener("keydown", handleKeydown);
+    return () => document.removeEventListener("keydown", handleKeydown);
+  });
+
   function focusInput(node: HTMLInputElement) {
     node.focus();
   }
 </script>
 
-<svelte:window onclick={handleWindowClick} onkeydown={handleKeydown} />
+<svelte:window onclick={handleWindowClick} />
 
 <div class="model-picker-container relative z-50 w-full max-w-full min-w-0">
   {#if modelsQuery.isLoading}
     <span class="text-xs text-fg-muted truncate block">Loading models…</span>
   {:else if modelsQuery.isError}
     <span class="text-xs text-danger font-medium truncate block">Failed to load models</span>
-  {:else if visibleModels.length === 0}
+  {:else if visibleModels.length === 0 && !selectedModel}
     <span class="text-xs text-fg-muted truncate block">No models available</span>
   {:else}
     <!-- Trigger Button -->
@@ -150,6 +170,12 @@
         {selectedModel?.name || selectedModel?.id || "Select model"}
       </span>
 
+      {#if selectedModel?.isOffline}
+        <span class="rounded bg-warning/15 px-1 py-0.5 font-mono text-[9px] font-semibold text-warning shrink-0">
+          Offline
+        </span>
+      {/if}
+
       {#if selectedModel?.isDefault}
         <Star size={11} class="text-warning fill-warning shrink-0" />
       {/if}
@@ -167,7 +193,7 @@
       <div
         data-tauri-drag-region={desktopWindow.isTauri ? "false" : undefined}
         transition:fly={{ y: -6, duration: 150 }}
-        class="absolute left-0 top-full z-[100] mt-1 w-72 sm:w-80 rounded-xl border border-line bg-bg shadow-2xl overflow-hidden"
+        class="fixed inset-x-2 top-15 z-[100] w-auto sm:absolute sm:inset-x-auto sm:left-0 sm:top-full sm:mt-1 sm:w-80 max-w-[calc(100vw-1rem)] max-h-[calc(100dvh-5rem)] rounded-xl border border-line bg-bg shadow-2xl overflow-hidden"
       >
         <!-- Search Bar (shown when visible models count > 10) -->
         {#if visibleModels.length > 10}
@@ -230,7 +256,7 @@
                       <span class="truncate">{model.name || model.id}</span>
                       {#if model.isPreset}
                         <span
-                          class="rounded bg-accent/20 px-1 py-0.2 text-[9px] font-mono text-accent shrink-0"
+                          class="rounded bg-accent/20 px-1 py-0.5 text-[9px] font-mono text-accent shrink-0"
                           >Preset</span
                         >
                       {/if}

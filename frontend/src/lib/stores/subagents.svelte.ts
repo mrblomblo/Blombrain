@@ -509,6 +509,24 @@ class SubagentStore {
             this.streamControllers.delete(run.id);
           }
         },
+        onError: (message) => {
+          if (this.streamControllers.get(run.id) === ac) {
+            this.streamControllers.delete(run.id);
+          }
+          if (this.loadVersion !== capturedVersion || this.conversationId !== capturedConvId) {
+            return;
+          }
+          const target = this.runs.find((r) => r.id === run.id);
+          if (!target) return;
+          target.error = message;
+          if (isActiveStatus(target.status)) {
+            target.status = "error";
+            target.finishedAt = target.finishedAt ?? Date.now();
+            target.activeToolExecutions = [];
+            target.lastActivity = "";
+            this.pendingApprovals = this.pendingApprovals.filter((a) => a.subagentId !== run.id);
+          }
+        },
       });
     }
   }
