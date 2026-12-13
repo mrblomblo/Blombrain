@@ -1136,11 +1136,27 @@ export async function chatRoutes(app: FastifyInstance) {
     //   3. Add a short reminder of the user's original request just before their
     //      message so the model cannot lose track of the actual task across tool rounds.
     if (activeSkills.length > 0) {
-      const { getSkillScripts } = await import("../services/skills.js");
+      const { getSkillFiles, getSkillScripts } = await import("../services/skills.js");
 
       const skillsBlock = activeSkills.map((s) =>
         `### Skill: ${s.name}\n${s.description}\n\nInstructions:\n${s.instructions}`
       ).join("\n\n---\n\n");
+
+      let skillFilesInstructions = "";
+      const activeSkillsWithFiles = activeSkills.filter(s => getSkillFiles(s.dirPath).length > 0);
+      if (activeSkillsWithFiles.length > 0) {
+        const filesBlock = activeSkillsWithFiles.map(s => {
+          const files = getSkillFiles(s.dirPath).map(f => `- ${f}`).join("\n");
+          return `Skill Name: "${s.name}" companion files:\n${files}`;
+        }).join("\n\n");
+
+        skillFilesInstructions =
+          `\n\nAVAILABLE SKILL FILES:\n` +
+          `If a skill references companion files (such as \`references/*.md\`, templates, examples, or scripts), call the \`read_skill_file\` tool natively with:\n` +
+          `- skill_name: "${activeSkillsWithFiles[0].name}"\n` +
+          `- path: Relative path listed below (e.g., "${getSkillFiles(activeSkillsWithFiles[0].dirPath)[0]}")\n\n` +
+          `${filesBlock}`;
+      }
 
       let scriptInstructions = "";
       const activeSkillsWithScripts = activeSkills.filter(s => getSkillScripts(s.dirPath).length > 0);
@@ -1154,7 +1170,7 @@ export async function chatRoutes(app: FastifyInstance) {
           `\n\nAVAILABLE SKILL SCRIPTS:\n` +
           `If a skill instruction directs you to run a script (such as \`scripts/init-artifact.sh <project-name>\` or \`scripts/bundle-artifact.sh\`), you MUST call the \`execute_skill_script\` tool function with:\n` +
           `- skill_name: The name of the skill (e.g., "${activeSkillsWithScripts[0].name}")\n` +
-          `- script_name: The script filename (e.g., "init-artifact.sh")\n` +
+          `- script_name: The script filename (e.g., "${getSkillScripts(activeSkillsWithScripts[0].dirPath)[0]}")\n` +
           `- cwd: (Optional) Subdirectory to run the script in, relative to the workspace root. Useful for running scripts inside generated projects.\n` +
           `- args: Array of string arguments (e.g., ["my-project"])\n\n` +
           `DO NOT output text commands or XML tags like "<execute_skill_script />". Call the tool function natively.\n\n${scriptsBlock}`;
@@ -1164,6 +1180,7 @@ export async function chatRoutes(app: FastifyInstance) {
         `ACTIVE SKILLS -- apply these instructions directly in your response.\n` +
         `CRITICAL INSTRUCTION: Skills themselves are procedural references, NOT tools or function calls. ` +
         `DO NOT attempt to call them. Follow their instructions and incorporate the behavior directly into your output.` +
+        skillFilesInstructions +
         scriptInstructions + `\n\n` +
         skillsBlock;
 
@@ -1682,6 +1699,7 @@ export async function chatRoutes(app: FastifyInstance) {
           workspaceApprovalMode: effectiveWorkspace.approvalMode,
           workspaceSource: effectiveWorkspace.source,
           mcpTools,
+          activeSkills,
           overflowBehavior: settingRow?.ctx_overflow_behavior || globalSettingsRow?.ctx_overflow_behavior || "truncate_middle",
           samplingOverrides: convSamplingOverrides,
           parentAbortSignal: abortController.signal,
@@ -1718,6 +1736,20 @@ export async function chatRoutes(app: FastifyInstance) {
       toolsEnabled || slashInjections.hasInjections
         ? builtInTools.filter((t) => (t.isAvailable ? t.isAvailable(builtInCtx) : true))
         : [];
+
+    if (activeSkills.length > 0) {
+      for (const skillToolName of ["read_skill_file", "execute_skill_script"]) {
+        const skillTool = builtInToolRegistry.getTool(skillToolName);
+        if (
+          skillTool &&
+          !disabledBuiltInSet.has(skillTool.name) &&
+          (!skillTool.isAvailable || skillTool.isAvailable(builtInCtx)) &&
+          !availableBuiltInTools.some((t) => t.name.trim() === skillTool.name.trim())
+        ) {
+          availableBuiltInTools.push(skillTool);
+        }
+      }
+    }
 
     if (toolsEnabled) {
       // Force-include any available non-disabled artifact tools the router might have dropped

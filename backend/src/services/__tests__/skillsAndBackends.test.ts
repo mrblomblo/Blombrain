@@ -11,6 +11,17 @@ const { parseSkillMarkdown } = await import("../../utils/skillFrontmatter.js");
 const { backendRegistry } = await import("../../registry.js");
 const { backendProcessManager } = await import("../backendProcesses.js");
 const { createBlombrainApp } = await import("../../appFactory.js");
+const {
+  getSkillFiles,
+  getSkillScripts,
+  resolveSkillFilePath,
+  resolveSkillScriptPath,
+  upsertSkill,
+  getSkillById,
+} = await import("../skills.js");
+const { builtInToolRegistry } = await import("../builtinTools/index.js");
+const { filterBuiltInToolsForSubagent } = await import("../builtinTools/tools/subagentTools.js");
+const { resolveSlashInjections } = await import("../toolRouter.js");
 
 after(async () => {
   try {
@@ -208,6 +219,255 @@ describe("Backend stopCommand lifecycle", () => {
     } finally {
       await app.close();
       fs.rmSync(markerDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Skill companion files, scripts, subagent access, and folder upload", () => {
+  it("discovers, reads, and executes nested and flattened skill files safely", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "blombrain-skill-files-"));
+    try {
+      // 1. Standard nested skill directory
+      const nestedDir = path.join(tmpRoot, "ideogram-4-6");
+      fs.mkdirSync(path.join(nestedDir, "references"), { recursive: true });
+      fs.mkdirSync(path.join(nestedDir, "scripts"), { recursive: true });
+      fs.mkdirSync(path.join(nestedDir, "node_modules", "ignored-pkg"), { recursive: true });
+      fs.writeFileSync(
+        path.join(nestedDir, "SKILL.md"),
+        "---\nname: ideogram-4-6\ndescription: Image prompt helper\n---\nRead references/text-to-image-system-prompt.md and run caption_tool.py.",
+        "utf-8"
+      );
+      fs.writeFileSync(
+        path.join(nestedDir, "references", "text-to-image-system-prompt.md"),
+        "Line 1: System rules\nLine 2: Keep descriptions vivid\nLine 3: Always specify lighting\n",
+        "utf-8"
+      );
+      fs.writeFileSync(
+        path.join(nestedDir, "scripts", "caption_tool.py"),
+        "import os, sys\nprint('SKILL_DIR=' + os.environ.get('SKILL_DIR', ''))\nprint('ARGS=' + ','.join(sys.argv[1:]))\n",
+        "utf-8"
+      );
+      fs.writeFileSync(path.join(nestedDir, ".hidden-secret.txt"), "do not expose", "utf-8");
+      fs.writeFileSync(path.join(nestedDir, "node_modules", "ignored-pkg", "index.js"), "ignored", "utf-8");
+
+      const outsideFile = path.join(tmpRoot, "outside.txt");
+      fs.writeFileSync(outsideFile, "outside secret", "utf-8");
+      fs.symlinkSync(outsideFile, path.join(nestedDir, "references", "escape-link.md"));
+
+      const nestedFiles = getSkillFiles(nestedDir);
+      assert.deepEqual(nestedFiles, [
+        "references/text-to-image-system-prompt.md",
+        "scripts/caption_tool.py",
+      ]);
+      assert.deepEqual(getSkillScripts(nestedDir), ["caption_tool.py"]);
+
+      // 2. Flattened legacy upload directory (no references/ or scripts/ subdirs)
+      const flatDir = path.join(tmpRoot, "legacy-flat");
+      fs.mkdirSync(flatDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(flatDir, "SKILL.md"),
+        "---\nname: legacy-flat\ndescription: Flattened skill\n---\nLegacy instructions.",
+        "utf-8"
+      );
+      fs.writeFileSync(path.join(flatDir, "guide.md"), "Flattened guide content", "utf-8");
+      fs.writeFileSync(
+        path.join(flatDir, "helper.js"),
+        "console.log('FLAT_OK:' + process.env.SKILL_DIR);",
+        "utf-8"
+      );
+
+      assert.deepEqual(getSkillFiles(flatDir), ["guide.md", "helper.js"]);
+      assert.deepEqual(getSkillScripts(flatDir), ["helper.js"]);
+
+      const nestedSkill = upsertSkill({
+        name: "ideogram-4-6",
+        description: "Image prompt helper",
+        instructions: "Read references/text-to-image-system-prompt.md and run caption_tool.py.",
+        dirPath: nestedDir,
+        isEnabled: true,
+      });
+      const flatSkill = upsertSkill({
+        name: "legacy-flat",
+        description: "Flattened skill",
+        instructions: "Legacy instructions.",
+        dirPath: flatDir,
+        isEnabled: true,
+      });
+
+      const activeSkills = [nestedSkill, flatSkill];
+
+      // Path resolution tests (including guessed prefixes and legacy basename fallback)
+      assert.equal(
+        resolveSkillFilePath(activeSkills, "references/text-to-image-system-prompt.md", "ideogram-4-6")?.relPath,
+        "references/text-to-image-system-prompt.md"
+      );
+      assert.equal(
+        resolveSkillFilePath(activeSkills, "ideogram-4-6/references/text-to-image-system-prompt.md")?.relPath,
+        "references/text-to-image-system-prompt.md"
+      );
+      assert.equal(
+        resolveSkillFilePath(activeSkills, "/skills/ideogram-4-6/references/text-to-image-system-prompt.md")?.relPath,
+        "references/text-to-image-system-prompt.md"
+      );
+      assert.equal(
+        resolveSkillFilePath(activeSkills, "references/guide.md", "legacy-flat")?.relPath,
+        "guide.md"
+      );
+
+      // Traversal and symlink rejections
+      assert.equal(resolveSkillFilePath(activeSkills, "../outside.txt"), null);
+      assert.equal(resolveSkillFilePath(activeSkills, "references/escape-link.md", "ideogram-4-6"), null);
+      assert.equal(resolveSkillScriptPath(nestedDir, "../outside.txt"), null);
+      assert.equal(resolveSkillScriptPath(nestedDir, "scripts/caption_tool.py")?.relPath, "caption_tool.py");
+      assert.equal(resolveSkillScriptPath(flatDir, "scripts/helper.js")?.relPath, "helper.js");
+
+      const ctx: any = {
+        conversationId: "11111111-1111-4111-8111-111111111111",
+        activeSkillIds: activeSkills.map((s) => s.id),
+        activeSkills,
+      };
+
+      // Tool availability & read_skill_file execution
+      const readSkillTool = builtInToolRegistry.getTool("read_skill_file")!;
+      assert.ok(readSkillTool);
+      assert.equal(readSkillTool.isAvailable?.(ctx), true);
+
+      const directRes = await readSkillTool.execute(
+        {
+          skill_name: "ideogram-4-6",
+          path: "references/text-to-image-system-prompt.md",
+          start_line: 2,
+          end_line: 3,
+        },
+        ctx
+      );
+      assert.equal(directRes.isError, undefined);
+      assert.ok(directRes.content.includes("ideogram-4-6/references/text-to-image-system-prompt.md"));
+      assert.ok(directRes.content.includes("Keep descriptions vivid"));
+      assert.ok(!directRes.content.includes("Line 1: System rules"));
+
+      const prefixedRes = await readSkillTool.execute(
+        { path: "/skills/ideogram-4-6/references/text-to-image-system-prompt.md" },
+        ctx
+      );
+      assert.equal(prefixedRes.isError, undefined);
+      assert.ok(prefixedRes.content.includes("Line 1: System rules"));
+
+      const traversalRes = await readSkillTool.execute({ path: "../outside.txt" }, ctx);
+      assert.equal(traversalRes.isError, true);
+
+      // read_file and list_files fallback support for active skill companion files
+      const readFileTool = builtInToolRegistry.getTool("read_file")!;
+      const readFileFallback = await readFileTool.execute(
+        { filename: "ideogram-4-6/references/text-to-image-system-prompt.md" },
+        ctx
+      );
+      assert.equal(readFileFallback.isError, undefined);
+      assert.ok(readFileFallback.content.includes("Always specify lighting"));
+
+      const listFilesTool = builtInToolRegistry.getTool("list_files")!;
+      const listRes = await listFilesTool.execute({}, ctx);
+      assert.ok(listRes.content.includes("ideogram-4-6/references/text-to-image-system-prompt.md"));
+      assert.ok(listRes.content.includes("legacy-flat/guide.md"));
+
+      // execute_skill_script works for both nested scripts/ and flattened root scripts
+      const execScriptTool = builtInToolRegistry.getTool("execute_skill_script")!;
+      const nestedScriptRes = await execScriptTool.execute(
+        { skill_name: "ideogram-4-6", script_name: "scripts/caption_tool.py", args: ["cat", "iss"] },
+        ctx
+      );
+      assert.equal(nestedScriptRes.isError, false, nestedScriptRes.content);
+      assert.ok(nestedScriptRes.content.includes(`SKILL_DIR=${nestedDir}`));
+      assert.ok(nestedScriptRes.content.includes("ARGS=cat,iss"));
+
+      const flatScriptRes = await execScriptTool.execute(
+        { skill_name: "legacy-flat", script_name: "scripts/helper.js" },
+        ctx
+      );
+      assert.equal(flatScriptRes.isError, false, flatScriptRes.content);
+      assert.ok(flatScriptRes.content.includes(`FLAT_OK:${flatDir}`));
+
+      // Slash injection auto-includes read_skill_file and execute_skill_script
+      const slashResult = await resolveSlashInjections([], "/ideogram-4-6 draw a cat");
+      assert.equal(slashResult.hasInjections, true);
+      assert.ok(slashResult.selectedSkills.some((s) => s.id === nestedSkill.id));
+      assert.ok(slashResult.selectedBuiltInTools.some((t) => t.name === "read_skill_file"));
+      assert.ok(slashResult.selectedBuiltInTools.some((t) => t.name === "execute_skill_script"));
+
+      // Subagents (both read-only and read-write) receive read_skill_file and execute_skill_script
+      const roSubagentTools = filterBuiltInToolsForSubagent(
+        builtInToolRegistry.getAllTools(),
+        { ...ctx, isSubagent: true },
+        { allowWrites: false, allowNetwork: false }
+      ).map((t) => t.name);
+      assert.ok(roSubagentTools.includes("read_skill_file"));
+      assert.ok(roSubagentTools.includes("execute_skill_script"));
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves nested subdirectories on POST /api/skills/upload", async () => {
+    const app = await createBlombrainApp({
+      port: 0,
+      host: "127.0.0.1",
+      logLevel: "silent",
+      trustProxy: false,
+    });
+
+    try {
+      const boundary = "----BlombrainSkillUploadTestBoundary";
+      const parts: string[] = [];
+      const addField = (name: string, value: string) => {
+        parts.push(
+          `--${boundary}\r\n` +
+            `Content-Disposition: form-data; name="${name}"\r\n\r\n` +
+            `${value}\r\n`
+        );
+      };
+      const addFile = (filename: string, content: string) => {
+        parts.push(
+          `--${boundary}\r\n` +
+            `Content-Disposition: form-data; name="files"; filename="${filename}"\r\n` +
+            `Content-Type: text/plain\r\n\r\n` +
+            `${content}\r\n`
+        );
+      };
+
+      addField("paths", "my-uploaded-skill/SKILL.md");
+      addFile(
+        "SKILL.md",
+        "---\nname: my-uploaded-skill\ndescription: Uploaded nested skill\n---\nUse references/prompt.md."
+      );
+      addField("paths", "my-uploaded-skill/references/prompt.md");
+      addFile("prompt.md", "# Nested Prompt Reference\nHello from references/");
+      addField("paths", "my-uploaded-skill/scripts/run_me.py");
+      addFile("run_me.py", "print('uploaded script ok')");
+      parts.push(`--${boundary}--\r\n`);
+
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/skills/upload",
+        headers: {
+          "content-type": `multipart/form-data; boundary=${boundary}`,
+        },
+        payload: parts.join(""),
+      });
+
+      assert.equal(res.statusCode, 200, res.body);
+      const uploaded = res.json();
+      assert.equal(uploaded.name, "my-uploaded-skill");
+      assert.ok(uploaded.dirPath);
+
+      const savedSkill = getSkillById(uploaded.id);
+      assert.ok(savedSkill?.dirPath);
+      assert.deepEqual(getSkillFiles(savedSkill.dirPath), [
+        "references/prompt.md",
+        "scripts/run_me.py",
+      ]);
+      assert.deepEqual(getSkillScripts(savedSkill.dirPath), ["run_me.py"]);
+    } finally {
+      await app.close();
     }
   });
 });

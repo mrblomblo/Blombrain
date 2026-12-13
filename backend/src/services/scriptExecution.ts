@@ -2,7 +2,7 @@ import path from "node:path";
 import fs from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { DATA_DIR } from "../db.js";
-import { getSkillById, resolveSkillScriptsDir } from "./skills.js";
+import { getSkillById, resolveSkillScriptPath } from "./skills.js";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_OUTPUT_BYTES = 100_000;
@@ -53,13 +53,27 @@ export async function executeSkillScriptTool(
     // 3. Resolve Skill
     let activeSkillId = skillId;
     if (!activeSkillId && skillName) {
-      // Find skill id by name if skill_id wasn't provided directly
+      // Find skill id by name if skill_id wasn't provided directly (case-insensitive)
+      const normTarget = skillName.trim().toLowerCase();
       for (const id of ctx.activeSkillIds) {
         const s = getSkillById(id);
-        if (s && (s.name === skillName || s.id === skillName)) {
+        if (s && (s.name === skillName || s.id === skillName || s.name.trim().toLowerCase() === normTarget)) {
           activeSkillId = s.id;
           break;
         }
+      }
+    }
+    if (!activeSkillId && scriptName) {
+      // Fallback: if skill_name was omitted, resolve uniquely by script path across active skills
+      const matchingIds: string[] = [];
+      for (const id of ctx.activeSkillIds) {
+        const s = getSkillById(id);
+        if (s?.dirPath && resolveSkillScriptPath(s.dirPath, scriptName)) {
+          matchingIds.push(s.id);
+        }
+      }
+      if (matchingIds.length === 1) {
+        activeSkillId = matchingIds[0];
       }
     }
 
@@ -76,14 +90,7 @@ export async function executeSkillScriptTool(
       throw new Error(`Failed to load skill directory for skill ${activeSkillId}.`);
     }
 
-    // 4. Resolve and Validate Script Path
-    const resolvedScriptsDir = resolveSkillScriptsDir(skill.dirPath);
-    if (!resolvedScriptsDir) {
-      throw new Error(`No scripts/ directory found for skill '${skill.name}'.`);
-    }
-    const scriptsDir = path.resolve(resolvedScriptsDir);
-    
-    // Normalize and prevent traversal
+    // 4. Resolve and Validate Script Path (supports scripts/<file>, <file> inside scripts/, or root-level skill scripts)
     const normalizedScriptName = path.normalize(scriptName);
     if (
       path.isAbsolute(normalizedScriptName) ||
@@ -94,25 +101,11 @@ export async function executeSkillScriptTool(
       throw new Error("Invalid script name: path traversal is not allowed.");
     }
 
-    const scriptPath = path.resolve(scriptsDir, normalizedScriptName);
-    const relative = path.relative(scriptsDir, scriptPath);
-
-    if (relative.startsWith("..") || path.isAbsolute(relative)) {
-      throw new Error("Script path escapes the scripts directory.");
+    const resolvedScript = resolveSkillScriptPath(skill.dirPath, scriptName);
+    if (!resolvedScript) {
+      throw new Error(`Script not found in skill '${skill.name}': ${scriptName}`);
     }
-
-    const stat = await fs.stat(scriptPath).catch(() => null);
-    if (!stat) {
-      throw new Error(`Script not found: ${normalizedScriptName}`);
-    }
-    if (!stat.isFile()) {
-      throw new Error(`Script is not a regular file: ${normalizedScriptName}`);
-    }
-
-    const lstat = await fs.lstat(scriptPath);
-    if (lstat.isSymbolicLink()) {
-      throw new Error(`Script symlinks are not allowed.`);
-    }
+    const scriptPath = resolvedScript.absPath;
 
     // 5. Interpreter Routing
     const ext = path.extname(scriptPath).toLowerCase();
@@ -174,7 +167,8 @@ export async function executeSkillScriptTool(
       CONVERSATION_ID: ctx.conversationId,
       SKILL_ID: skill.id,
       SKILL_NAME: skill.name,
-      SCRIPT_NAME: normalizedScriptName,
+      SKILL_DIR: skill.dirPath,
+      SCRIPT_NAME: resolvedScript.relPath,
       LANG: "C.UTF-8",
       LC_ALL: "C.UTF-8",
     };

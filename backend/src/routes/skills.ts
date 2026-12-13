@@ -31,17 +31,26 @@ export async function skillRoutes(app: FastifyInstance) {
   });
 
   app.post("/api/skills/upload", async (req: FastifyRequest, reply: FastifyReply) => {
-    const parts = req.files();
+    const parts = req.parts({ preservePath: true });
     const id = crypto.randomUUID();
     const destDir = path.join(DATA_DIR, "skills", id);
 
     let fileCount = 0;
+    let pendingRelPath: string | null = null;
     try {
       for await (const part of parts) {
+        if (part.type === "field") {
+          if (part.fieldname === "paths" && typeof part.value === "string") {
+            pendingRelPath = part.value;
+          }
+          continue;
+        }
         if (part.type !== "file") continue;
 
-        const relPath = part.filename.replace(/\\/g, "/").replace(/^\/+/, "");
-        if (!relPath) {
+        const rawRel = pendingRelPath || part.filename;
+        pendingRelPath = null;
+        const relPath = rawRel.replace(/\\/g, "/").replace(/^\/+/, "");
+        if (!relPath || relPath.includes("..")) {
           part.file.resume();
           continue;
         }
@@ -58,7 +67,9 @@ export async function skillRoutes(app: FastifyInstance) {
         }
 
         const targetFilePath = path.join(destDir, relPath);
-        if (!path.resolve(targetFilePath).startsWith(path.resolve(destDir))) {
+        const resolvedDest = path.resolve(destDir);
+        const resolvedTarget = path.resolve(targetFilePath);
+        if (!resolvedTarget.startsWith(resolvedDest + path.sep)) {
           part.file.resume();
           continue;
         }

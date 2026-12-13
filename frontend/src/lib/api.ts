@@ -297,7 +297,9 @@ export async function importSkill(dirPath: string): Promise<SkillInfo> {
 export async function uploadSkillFiles(items: { file: File; relativePath: string }[]): Promise<SkillInfo> {
   const formData = new FormData();
   for (const item of items) {
-    formData.append("files", item.file, item.relativePath || item.file.name);
+    const rel = item.relativePath || item.file.name;
+    formData.append("paths", rel);
+    formData.append("files", item.file, rel);
   }
   const res = await apiFetch("/api/skills/upload", { method: "POST", body: formData });
   return jsonOrThrow<SkillInfo>(res);

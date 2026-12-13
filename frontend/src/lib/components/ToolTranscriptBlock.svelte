@@ -257,6 +257,11 @@
       const sc = typeof args.script === "string" ? args.script : typeof args.script_name === "string" ? args.script_name : "";
       return { verb: active ? "Running script" : "Ran script", detail: sc, isCode: Boolean(sc) };
     }
+    if (name === "read_skill_file") {
+      const p = typeof args.path === "string" ? args.path : typeof args.filename === "string" ? args.filename : "";
+      const detail = typeof args.skill_name === "string" && args.skill_name && p ? `${args.skill_name}/${p}` : p || "skill file";
+      return { verb: active ? "Reading skill file" : "Read skill file", detail, isCode: Boolean(p) };
+    }
     if (name === "context_compaction") {
       const rawMsg = typeof execution?.message === "string" ? execution.message.trim() : "";
       if (active) {

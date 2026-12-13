@@ -151,6 +151,9 @@
       if (name === "workspace_read" && typeof ex.args?.path === "string") {
         return `Reading ${ex.args.path}`;
       }
+      if (name === "read_skill_file" && typeof ex.args?.path === "string") {
+        return `Reading skill file ${ex.args.path}`;
+      }
       if ((name === "workspace_edit" || name === "workspace_write") && typeof ex.args?.path === "string") {
         return `${name === "workspace_edit" ? "Editing" : "Writing"} ${ex.args.path}`;
       }

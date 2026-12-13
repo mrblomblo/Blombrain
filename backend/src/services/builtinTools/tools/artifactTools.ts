@@ -7,6 +7,7 @@ import type { ArtifactRow, AttachmentRow } from "../../../types.js";
 import { resolveSandboxedPath } from "./artifactUtils.js";
 import { resolveWorkspacePath, upsertWorkspaceFileArtifact } from "./workspaceUtils.js";
 import { extractDocumentTextAsync } from "../../documentExtractor.js";
+import { getSkillFiles, resolveSkillFilePath } from "../../skills.js";
 
 function getLanguageFromFilename(filename: string): string {
   const ext = path.extname(filename).toLowerCase();
@@ -39,7 +40,7 @@ function getConvUploadsDir(ctx: BuiltInToolContext): string {
   return resolveSandboxedPath(baseDir, convId);
 }
 
-function resolveFile(convId: string, filename: string, ctx: BuiltInToolContext): { type: "artifact" | "attachment"; diskPath: string; artifactRow?: ArtifactRow; attachmentRow?: AttachmentRow } | null {
+function resolveFile(convId: string, filename: string, ctx: BuiltInToolContext): { type: "artifact" | "attachment" | "skill"; diskPath: string; artifactRow?: ArtifactRow; attachmentRow?: AttachmentRow; skillLabel?: string } | null {
   const convDir = getConvUploadsDir(ctx);
 
   const artifactRow = db.prepare<[string, string], ArtifactRow>(
@@ -62,6 +63,18 @@ function resolveFile(convId: string, filename: string, ctx: BuiltInToolContext):
       return { type: "artifact", diskPath: artifactDiskPath };
     }
   } catch { }
+
+  // Fallback: resolve companion files belonging to active skills (read-only)
+  if (ctx.activeSkills && ctx.activeSkills.length > 0) {
+    const skillMatch = resolveSkillFilePath(ctx.activeSkills, filename);
+    if (skillMatch) {
+      return {
+        type: "skill",
+        diskPath: skillMatch.absPath,
+        skillLabel: `${skillMatch.skill.name}/${skillMatch.relPath}`,
+      };
+    }
+  }
 
   return null;
 }
@@ -248,7 +261,20 @@ export const listFilesToolDef: BuiltInToolDefinition = {
       result += "\nUser Uploads (read-only):\n";
       for (const a of attachments) result += `- ${a.original_name} (${a.mime_type}, ${a.size_bytes} bytes)\n`;
     }
-    if (artifacts.length === 0 && attachments.length === 0) result += "(No chat artifacts or uploads)";
+    const activeSkillFileLines: string[] = [];
+    for (const s of ctx.activeSkills ?? []) {
+      const files = getSkillFiles(s.dirPath);
+      for (const f of files) {
+        activeSkillFileLines.push(`- ${s.name}/${f}`);
+      }
+    }
+    if (activeSkillFileLines.length > 0) {
+      result += "\nActive Skill Companion Files (read-only, readable with read_skill_file or read_file):\n";
+      result += activeSkillFileLines.join("\n") + "\n";
+    }
+    if (artifacts.length === 0 && attachments.length === 0 && activeSkillFileLines.length === 0) {
+      result += "(No chat artifacts, uploads, or skill files)";
+    }
 
     return { content: result };
   },

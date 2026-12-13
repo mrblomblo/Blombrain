@@ -63,6 +63,7 @@ export interface SubagentParentContext {
   workspaceApprovalMode: WorkspaceApprovalMode;
   workspaceSource?: "conversation" | "folder" | null;
   mcpTools: McpToolDefinition[];
+  activeSkills?: any[];
   overflowBehavior: string;
   samplingOverrides?: {
     temperature?: number | null;
@@ -461,13 +462,15 @@ export class SubagentManager {
         video: Boolean(resolvedModel.settingRow?.can_video),
       };
 
+      const inheritedSkills = Array.isArray(parentCtx.activeSkills) ? parentCtx.activeSkills : [];
+
       const subagentBuiltInCtx: BuiltInToolContext = {
         conversationId: parentCtx.conversationId,
         folderId: parentCtx.folderId ?? null,
         folderName: parentCtx.folderName ?? null,
         uploadsDir: parentCtx.uploadsDir,
-        activeSkillIds: [],
-        activeSkills: [],
+        activeSkillIds: inheritedSkills.map((s: any) => s.id).filter(Boolean),
+        activeSkills: inheritedSkills,
         memoryEnabled: parentCtx.memoryEnabled,
         crossChatRecallEnabled: parentCtx.crossChatRecallEnabled,
         crossChatIncludeArchived: parentCtx.crossChatIncludeArchived,
@@ -529,6 +532,7 @@ export class SubagentManager {
         workspaceWriteEnabled: effectiveWorkspaceWriteEnabled,
         workspaceApprovalMode: parentCtx.workspaceApprovalMode,
         workspaceSource: parentCtx.workspaceSource,
+        activeSkills: inheritedSkills,
       });
 
       const initialMessages = [

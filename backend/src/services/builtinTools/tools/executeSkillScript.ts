@@ -26,7 +26,7 @@ export function getExecuteSkillScriptParameters(ctx?: BuiltInToolContext): Recor
       script_name: {
         type: "string",
         description:
-          "The script filename inside the skill's scripts/ directory (e.g. 'init-artifact.sh'). Do not include paths or '..'.",
+          "The script filename or relative path inside the skill (e.g. 'caption_tool.py' or 'scripts/init-artifact.sh'). Do not use '..'.",
       },
       cwd: {
         type: "string",

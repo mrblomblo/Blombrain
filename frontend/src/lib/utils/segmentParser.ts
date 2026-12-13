@@ -663,7 +663,7 @@ export function summarizeWorkItems(items: MessageSegment[]): {
         subagents++;
       } else if (name === "workspace_run" || name === "execute_skill_script") {
         commands++;
-      } else if (name === "workspace_read" || name === "read_file") {
+      } else if (name === "workspace_read" || name === "read_file" || name === "read_skill_file") {
         if (succeededOrRunning) {
           const key =
             normalizeWorkFilePath(name === "read_file" ? args.filename ?? args.path : args.path) ??

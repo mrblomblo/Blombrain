@@ -1,4 +1,5 @@
 import type { WorkspaceApprovalMode } from "../../types.js";
+import { getSkillFiles, getSkillScripts } from "../skills.js";
 
 export function buildToolUseGuidance(opts: {
   hasAttachedWorkspace: boolean;
@@ -81,6 +82,7 @@ export function buildSubagentSystemPrompt(opts: {
   workspaceWriteEnabled: boolean;
   workspaceApprovalMode: WorkspaceApprovalMode;
   workspaceSource?: "conversation" | "folder" | null;
+  activeSkills?: Array<{ id: string; name: string; dirPath?: string | null }>;
 }): string {
   const blocks: string[] = [
     `You are a subagent working for a coordinating AI assistant, not directly for the user.\n` +
@@ -127,6 +129,32 @@ export function buildSubagentSystemPrompt(opts: {
       `CHAT ARTIFACT FILES:\n` +
         `- You may inspect existing chat artifacts and attachments with \`list_files\`, \`read_file\`, and \`find_in_file\`, and create or edit artifacts with \`create_artifact\`, \`write_file\`, and \`edit_file\`. Report exact filenames created or modified.`
     );
+  }
+
+  const activeSkills = opts.activeSkills ?? [];
+  if (activeSkills.length > 0) {
+    const fileLines: string[] = [];
+    const scriptLines: string[] = [];
+    for (const s of activeSkills) {
+      const files = getSkillFiles(s.dirPath ?? null);
+      if (files.length > 0) {
+        fileLines.push(`Skill "${s.name}" files: ${files.join(", ")}`);
+      }
+      const scripts = getSkillScripts(s.dirPath ?? null);
+      if (scripts.length > 0) {
+        scriptLines.push(`Skill "${s.name}" scripts: ${scripts.join(", ")}`);
+      }
+    }
+    if (fileLines.length > 0 || scriptLines.length > 0) {
+      const parts: string[] = ["ACTIVE SKILL RESOURCES:"];
+      if (fileLines.length > 0) {
+        parts.push(`- Read companion skill files using \`read_skill_file\` (with \`skill_name\` and \`path\`):\n  ${fileLines.join("\n  ")}`);
+      }
+      if (scriptLines.length > 0) {
+        parts.push(`- Execute skill scripts using \`execute_skill_script\` (with \`skill_name\`, \`script_name\`, and \`args\`):\n  ${scriptLines.join("\n  ")}`);
+      }
+      blocks.push(parts.join("\n"));
+    }
   }
 
   return blocks.join("\n\n");

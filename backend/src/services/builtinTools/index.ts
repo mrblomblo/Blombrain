@@ -1,6 +1,7 @@
 import type { BuiltInToolDefinition, BuiltInToolContext, ToolVisibilityOptions } from "./types.js";
 import { getCurrentTimeTool } from "./tools/getCurrentTime.js";
 import { executeSkillScriptToolDef } from "./tools/executeSkillScript.js";
+import { readSkillFileToolDef } from "./tools/readSkillFile.js";
 import { getRandomValueTool } from "./tools/getRandomValue.js";
 import { encodeDecodeTool } from "./tools/encodeDecode.js";
 import { jsonUtilsTool } from "./tools/jsonUtils.js";
@@ -63,6 +64,7 @@ class BuiltInToolRegistry {
   constructor() {
     this.register(getCurrentTimeTool);
     this.register(executeSkillScriptToolDef);
+    this.register(readSkillFileToolDef);
     this.register(getRandomValueTool);
     this.register(encodeDecodeTool);
     this.register(jsonUtilsTool);

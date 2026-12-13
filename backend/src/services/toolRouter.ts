@@ -1,5 +1,5 @@
 import { mcpManager, type McpToolDefinition } from "./mcp.js";
-import { getAllSkills, getSkillScripts } from "./skills.js";
+import { getAllSkills, getSkillFiles, getSkillScripts } from "./skills.js";
 import type { SkillOut, SlashToolSelection } from "../types.js";
 import db from "../db.js";
 import { backendRegistry } from "../registry.js";
@@ -313,13 +313,20 @@ export function applyPostRoutingSafeguards(params: {
     }
   }
 
-  // Safeguard 3: Runnable skill scripts always get execute_skill_script if available.
+  // Safeguard 3: Runnable skill scripts and companion skill files always get their tools if available.
   const selectedSkillsArr = Array.from(selectedSkillSet.values());
   if (selectedSkillsArr.some((s) => getSkillScripts(s.dirPath).length > 0)) {
     const execScriptTool = allBuiltInTools.find((t) => t.name === "execute_skill_script");
     if (execScriptTool && !selectedBuiltInSet.has(execScriptTool.name)) {
       selectedBuiltInSet.set(execScriptTool.name, execScriptTool);
       autoExpandedNotes.push("Added execute_skill_script for selected skill");
+    }
+  }
+  if (selectedSkillsArr.some((s) => getSkillFiles(s.dirPath).length > 0)) {
+    const readSkillTool = allBuiltInTools.find((t) => t.name === "read_skill_file");
+    if (readSkillTool && !selectedBuiltInSet.has(readSkillTool.name)) {
+      selectedBuiltInSet.set(readSkillTool.name, readSkillTool);
+      autoExpandedNotes.push("Added read_skill_file for selected skill");
     }
   }
 
@@ -973,11 +980,15 @@ export async function resolveSlashInjections(
     }
   }
 
-  // If any injected skill has runnable scripts, automatically provide execute_skill_script
+  // If any injected skill has runnable scripts or companion files, automatically provide those tools
   const selectedSkills = Array.from(skillMap.values());
   if (selectedSkills.some((s) => getSkillScripts(s.dirPath).length > 0)) {
     const execScriptTool = allBuiltIn.find((t) => t.name.trim() === "execute_skill_script");
     if (execScriptTool) addBuiltIn(execScriptTool);
+  }
+  if (selectedSkills.some((s) => getSkillFiles(s.dirPath).length > 0)) {
+    const readSkillTool = allBuiltIn.find((t) => t.name.trim() === "read_skill_file");
+    if (readSkillTool) addBuiltIn(readSkillTool);
   }
 
   let mcpTools: McpToolDefinition[] = [];
