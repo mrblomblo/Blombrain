@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from "svelte";
   import type { Snippet } from "svelte";
+  import { shouldUnmountVirtualizedMessage } from "../utils/virtualizedMessage";
 
   interface Props {
     children: Snippet;
@@ -11,6 +12,7 @@
   let el: HTMLDivElement;
   let isVisible = $state(true);
   let isRendered = $state(true);
+  let isIntersecting = $state(true);
   let height = $state(0);
   let observer: IntersectionObserver | null = null;
   let rafId: number | null = null;
@@ -27,6 +29,11 @@
       cancelPendingRaf();
       isVisible = true;
       isRendered = true;
+    }
+    if (shouldUnmountVirtualizedMessage(keepMounted, isIntersecting)) {
+      cancelPendingRaf();
+      isVisible = false;
+      isRendered = false;
     }
   });
 
@@ -47,6 +54,7 @@
     observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
+          isIntersecting = entry.isIntersecting;
           if (entry.isIntersecting) {
             if (!isVisible) {
               isVisible = true;
@@ -59,11 +67,11 @@
               });
             }
           } else {
+            if (el) {
+              height = el.getBoundingClientRect().height;
+            }
             if (isVisible && !keepMounted) {
               cancelPendingRaf();
-              if (el) {
-                height = el.getBoundingClientRect().height;
-              }
               isVisible = false;
               isRendered = false;
             }

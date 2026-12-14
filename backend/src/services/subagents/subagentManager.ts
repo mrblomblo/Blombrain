@@ -392,7 +392,7 @@ export class SubagentManager {
   }
 
   private acquireSlot(maxConcurrent: number, signal: AbortSignal): Promise<void> {
-    const cap = Math.max(1, Math.min(10, Math.floor(maxConcurrent) || 2));
+    const cap = Math.max(1, Math.floor(maxConcurrent) || 2);
     if (signal.aborted) {
       const err = new Error("Aborted before acquiring concurrency slot");
       err.name = "AbortError";

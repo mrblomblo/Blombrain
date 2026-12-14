@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   parseMessageSegments,
+  parseMessageSegmentsForRole,
   groupMessageSegments,
   summarizeWorkItems,
   formatWorkDuration,
@@ -55,6 +56,34 @@ test("does not duplicate a completed tool execution that is already present in r
   const toolSegs = segments.filter((s) => s.type === "tool");
   assert.equal(toolSegs.length, 1);
   assert.equal(toolSegs[0].execution?.callId, "call_unique_1");
+});
+
+test("user messages remain literal text instead of parsing assistant transcript tags", () => {
+  const raw =
+    "<think>Literal example</think>\n" +
+    '<tool_execution>{"callId":"literal","toolName":"workspace_list","args":{},"status":"completed"}</tool_execution>';
+
+  const segments = parseMessageSegmentsForRole("user", raw);
+
+  assert.deepEqual(segments, [
+    { id: "text_user", type: "text", content: raw },
+  ]);
+});
+
+test("parses backend tool_execution transcript payloads as tool rows", () => {
+  const raw = [
+    "<think>Planning the edit</think>",
+    '<tool_execution>{"type":"tool_execution","callId":"call_cc36d9a5daf243f5af25cc78","toolName":"workspace_list","args":{},"cacheable":false,"result":"Workspace entries in .","durationMs":26,"status":"completed"}</tool_execution>',
+    "The workspace is ready.",
+  ].join("\n");
+
+  const segments = parseMessageSegments(raw);
+  const toolSegments = segments.filter((segment) => segment.type === "tool");
+
+  assert.equal(toolSegments.length, 1);
+  assert.equal(toolSegments[0].execution?.callId, "call_cc36d9a5daf243f5af25cc78");
+  assert.equal(toolSegments[0].execution?.toolName, "workspace_list");
+  assert.equal(toolSegments[0].execution?.status, "completed");
 });
 
 test("does not swallow final response into Thought process on stray </think> after tool calls", () => {

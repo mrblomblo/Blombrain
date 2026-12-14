@@ -1,4 +1,5 @@
 import type { ChatMessage, ToolExecutionEvent } from "../types.js";
+import { computeCodeRanges, isPosInsideRanges } from "./segmentParser.ts";
 
 export const THINK_TAG_NAMES = ["think", "thought", "reason", "reasoning"] as const;
 const OPEN_TAGS = THINK_TAG_NAMES.map((t) => `<${t}>`);
@@ -31,6 +32,7 @@ export function parseThinking(
 
   const thinkBlocks: string[] = [];
   const contentParts: string[] = [];
+  const codeRanges = computeCodeRanges(sanitizedRaw);
   let currentlyThinking = false;
   let currentThinkStart = -1;
   let pos = 0;
@@ -38,9 +40,17 @@ export function parseThinking(
   const findNextOpen = (startPos: number) => {
     let earliest: { pos: number; len: number } | null = null;
     for (const open of OPEN_TAGS) {
-      const p = sanitizedRaw.indexOf(open, startPos);
-      if (p !== -1 && (!earliest || p < earliest.pos)) {
-        earliest = { pos: p, len: open.length };
+      let searchFrom = startPos;
+      while (searchFrom < sanitizedRaw.length) {
+        const p = sanitizedRaw.indexOf(open, searchFrom);
+        if (p === -1) break;
+        if (!isPosInsideRanges(p, codeRanges)) {
+          if (!earliest || p < earliest.pos) {
+            earliest = { pos: p, len: open.length };
+          }
+          break;
+        }
+        searchFrom = p + open.length;
       }
     }
     return earliest;
@@ -49,9 +59,17 @@ export function parseThinking(
   const findNextClose = (startPos: number) => {
     let earliest: { pos: number; len: number } | null = null;
     for (const close of CLOSE_TAGS) {
-      const p = sanitizedRaw.indexOf(close, startPos);
-      if (p !== -1 && (!earliest || p < earliest.pos)) {
-        earliest = { pos: p, len: close.length };
+      let searchFrom = startPos;
+      while (searchFrom < sanitizedRaw.length) {
+        const p = sanitizedRaw.indexOf(close, searchFrom);
+        if (p === -1) break;
+        if (!isPosInsideRanges(p, codeRanges)) {
+          if (!earliest || p < earliest.pos) {
+            earliest = { pos: p, len: close.length };
+          }
+          break;
+        }
+        searchFrom = p + close.length;
       }
     }
     return earliest;

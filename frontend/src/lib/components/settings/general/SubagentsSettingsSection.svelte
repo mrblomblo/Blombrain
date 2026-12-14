@@ -97,7 +97,6 @@
             id="subagent-max-concurrent"
             type="number"
             min="1"
-            max="5"
             value={settingsStore.subagentMaxConcurrent}
             onchange={(e) => {
               const { subagentMaxConcurrent } = clampSubagentNumericSettings({
@@ -108,7 +107,7 @@
             class="h-9 rounded-lg border border-line bg-bg px-2.5 text-xs text-fg focus:border-accent focus:outline-none"
           />
           <span class="text-[10px] text-fg-subtle">
-            1 to 5. Keep low (1-2) on single local GPUs.
+            Minimum 1. Keep low (1-2) on single local GPUs.
           </span>
         </div>
 

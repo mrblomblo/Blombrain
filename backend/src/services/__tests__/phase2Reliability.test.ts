@@ -426,6 +426,24 @@ describe("Phase 2.1: Adapters & Model Sync (openai, lmstudio, ollama, modelSync)
 });
 
 describe("Phase 2.2: generationPass.ts Text Tool Extraction", () => {
+  it("extractTextToolCalls parses standard JSON tool-call tags", () => {
+    const input = [
+      "Before call.",
+      '<tool_call>{"name":"workspace_list","arguments":{"path":"."}}</tool_call>',
+      "After call.",
+    ].join("\n");
+
+    const { cleanContent, toolCalls } = extractTextToolCalls(
+      input,
+      new Set(["workspace_list"]),
+    );
+
+    assert.equal(toolCalls.length, 1);
+    assert.equal(toolCalls[0].name, "workspace_list");
+    assert.deepEqual(toolCalls[0].arguments, { path: "." });
+    assert.equal(cleanContent, "Before call.\n\nAfter call.");
+  });
+
   it("extractTextToolCalls parses array attributes and preserves $&, $$, $`, $' in restored code blocks", () => {
     const codeFence = [
       "```js",

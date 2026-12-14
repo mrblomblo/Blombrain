@@ -132,7 +132,7 @@ function rowToSettings(row: GlobalSettingsRow): GlobalSettingsOut {
     sandboxDockerImage: sanitizeDockerImage(row.sandbox_docker_image),
     sandboxAllowUnsandboxed: !!row.sandbox_allow_unsandboxed,
     subagentsEnabled: !!row.subagents_enabled,
-    subagentMaxConcurrent: Math.max(1, Math.min(5, Number(row.subagent_max_concurrent ?? 2) || 2)),
+    subagentMaxConcurrent: Math.max(1, Number(row.subagent_max_concurrent ?? 2) || 2),
     subagentMaxToolRounds: Math.max(5, Math.min(MAIN_MODEL_MAX_TOOL_ROUNDS, Number(row.subagent_max_tool_rounds ?? 60) || 60)),
     mainModelMaxToolRounds: MAIN_MODEL_MAX_TOOL_ROUNDS,
     subagentTimeoutSec: Math.max(0, Math.min(86400, Number(row.subagent_timeout_sec ?? 0) || 0)),
@@ -386,7 +386,7 @@ export async function settingsRoutes(app: FastifyInstance) {
         : (current.subagents_enabled ?? 0);
     const subagentMaxConcurrent =
       body.subagentMaxConcurrent !== undefined
-        ? Math.max(1, Math.min(5, Math.round(Number(body.subagentMaxConcurrent) || 2)))
+        ? Math.max(1, Math.round(Number(body.subagentMaxConcurrent) || 2))
         : (current.subagent_max_concurrent ?? 2);
     const subagentMaxToolRounds =
       body.subagentMaxToolRounds !== undefined

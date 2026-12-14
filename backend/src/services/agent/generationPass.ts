@@ -97,7 +97,55 @@ export function extractTextToolCalls(
     return match;
   });
 
-  // 2. Match raw tool call tags like <|tool_call>call:func{...}<tool_call|> or <|tool_call|>call:func{...}<|tool_call|>
+  // 2. Match standard JSON tool-call blocks emitted by providers as text.
+  const jsonToolRegex = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi;
+  cleanContent = cleanContent.replace(jsonToolRegex, (match: string, jsonText: string) => {
+    const trimmedJson = jsonText.trim();
+    if (!trimmedJson.startsWith("{") && !trimmedJson.startsWith("[")) {
+      return match;
+    }
+    try {
+      const parsed = JSON.parse(trimmedJson);
+      const functionCall =
+        parsed?.function && typeof parsed.function === "object"
+          ? parsed.function
+          : parsed;
+      const toolName =
+        (typeof functionCall?.name === "string" && functionCall.name) ||
+        (typeof functionCall?.tool === "string" && functionCall.tool) ||
+        (typeof functionCall?.tool_name === "string" && functionCall.tool_name) ||
+        (typeof parsed?.tool === "string" && parsed.tool) ||
+        (typeof parsed?.tool_name === "string" && parsed.tool_name);
+      if (!toolName || (allowedToolNames && !allowedToolNames.has(toolName))) {
+        return match;
+      }
+
+      const rawArgs =
+        functionCall?.arguments ??
+        functionCall?.args ??
+        functionCall?.parameters ??
+        parsed?.arguments ??
+        parsed?.args ??
+        parsed?.parameters ??
+        {};
+      const args = typeof rawArgs === "string" ? JSON.parse(rawArgs) : rawArgs;
+      if (!args || typeof args !== "object" || Array.isArray(args)) {
+        return match;
+      }
+
+      toolCalls.push({
+        id: `fallback_json_${Date.now()}_${toolCalls.length}`,
+        name: toolName,
+        arguments: args,
+      });
+      return "";
+    } catch (e) {
+      console.warn("[chat] Failed to parse JSON <tool_call> tag:", e);
+    }
+    return match;
+  });
+
+  // 3. Match raw tool call tags like <|tool_call>call:func{...}<tool_call|> or <|tool_call|>call:func{...}<|tool_call|>
   const rawTagRegex = /<\|?tool_call\|?>\s*call:([a-zA-Z0-9_-]+)\s*(\{[\s\S]*?\})\s*<\|?\/?tool_call\|?>?(?:<\|?tool_response\|?>?)?/gi;
   cleanContent = cleanContent.replace(rawTagRegex, (match: string, toolName: string, jsonArgs: string) => {
     try {
@@ -137,7 +185,7 @@ export function extractTextToolCalls(
     return match;
   });
 
-  // 3. Match Qwen-style XML tool calls: <tool_call><function=name><parameter=k>v</parameter></function></tool_call>
+  // 4. Match Qwen-style XML tool calls: <tool_call><function=name><parameter=k>v</parameter></function></tool_call>
   const qwenXmlToolRegex = /<tool_call>\s*<function=([a-zA-Z0-9_-]+)>([\s\S]*?)<\/function>\s*<\/tool_call>/gi;
   cleanContent = cleanContent.replace(qwenXmlToolRegex, (match: string, toolName: string, body: string) => {
     try {

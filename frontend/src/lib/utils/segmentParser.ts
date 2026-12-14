@@ -23,15 +23,22 @@ const CLOSE_TAGS = THINK_TAG_NAMES.map((t) => `</${t}>`);
 /**
  * Computes [start, end) ranges of CLOSED fenced code blocks and same-line inline code spans
  * so literal think tags in markdown code are ignored.
- * Skips structured transcript tags (<tool_execution>, <router_execution>, <context_notice>)
- * completely so backticks inside tool outputs can never swallow subsequent <think> blocks.
+ * Protects structured transcript tags and raw tool-call payloads so backticks inside
+ * their output can never swallow subsequent <think> blocks.
  */
-function computeCodeRanges(str: string): Array<[number, number]> {
+export function computeCodeRanges(
+  str: string,
+  includeStructuredRanges = true,
+): Array<[number, number]> {
   const ranges: Array<[number, number]> = [];
   const structuredTags = [
     ["<tool_execution>", "</tool_execution>"],
     ["<router_execution>", "</router_execution>"],
     ["<context_notice>", "</context_notice>"],
+    ["<tool_call>", "</tool_call>"],
+    ["<|tool_call|>", "<|tool_call|>"],
+    ["<|tool_call>", "<tool_call|>"],
+    ["<|tool_call|>", "<|/tool_call|>"],
   ] as const;
 
   let i = 0;
@@ -42,7 +49,11 @@ function computeCodeRanges(str: string): Array<[number, number]> {
       for (const [open, close] of structuredTags) {
         if (str.startsWith(open, i)) {
           const endIdx = str.indexOf(close, i + open.length);
-          i = endIdx === -1 ? len : endIdx + close.length;
+          const end = endIdx === -1 ? len : endIdx + close.length;
+          if (includeStructuredRanges) {
+            ranges.push([i, end]);
+          }
+          i = end;
           skipped = true;
           break;
         }
@@ -97,7 +108,7 @@ function computeCodeRanges(str: string): Array<[number, number]> {
   return ranges;
 }
 
-function isPosInsideRanges(pos: number, ranges: Array<[number, number]>): boolean {
+export function isPosInsideRanges(pos: number, ranges: Array<[number, number]>): boolean {
   for (const [s, e] of ranges) {
     if (pos < s) return false;
     if (pos >= s && pos < e) return true;
@@ -374,6 +385,39 @@ export function parseMessageSegments(
   }
 
   return dedupedSegments;
+}
+
+export function parseMessageSegmentsForRole(
+  role: "user" | "assistant" | "system" | "tool",
+  rawContent: string,
+  loadedThinkingContent?: string,
+  activeToolExecutions?: ToolExecutionEvent[],
+): MessageSegment[] {
+  if (role !== "assistant") {
+    return rawContent
+      ? [{ id: "text_user", type: "text", content: rawContent }]
+      : [];
+  }
+  return parseMessageSegments(
+    rawContent,
+    loadedThinkingContent,
+    activeToolExecutions,
+  );
+}
+
+export function contextNoticeToToolExecution(
+  id: string,
+  kind: MessageSegment["noticeKind"],
+  message: string,
+): ToolExecutionEvent {
+  return {
+    callId: `context_notice_${id}`,
+    toolName: "context_notice",
+    args: { kind: kind ?? "trimmed" },
+    message,
+    status: "completed",
+    cacheable: false,
+  };
 }
 
 export type DisplayItem =
@@ -815,7 +859,7 @@ function findClosingStructuredTag(str: string, closeTag: string, startPos: numbe
 
 function tokenizeRawContentForEdit(raw: string): RawContentToken[] {
   if (!raw) return [];
-  const codeRanges = computeCodeRanges(raw);
+  const codeRanges = computeCodeRanges(raw, false);
   const tokens: RawContentToken[] = [];
   const allOpenTags = [
     "<context_notice>",

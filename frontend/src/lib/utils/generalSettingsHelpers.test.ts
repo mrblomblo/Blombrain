@@ -115,7 +115,7 @@ test("clampSubagentNumericSettings enforces bounds, rounding, and fallback defau
     },
   );
 
-  // Upper bounds
+  // Max concurrent has no upper bound
   assert.deepEqual(
     clampSubagentNumericSettings({
       maxConcurrent: "99",
@@ -124,7 +124,7 @@ test("clampSubagentNumericSettings enforces bounds, rounding, and fallback defau
       mainModelMaxToolRounds: 250,
     }),
     {
-      subagentMaxConcurrent: 5,
+      subagentMaxConcurrent: 99,
       subagentMaxToolRounds: 250,
       subagentTimeoutSec: 1440 * 60,
     },

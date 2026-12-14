@@ -273,6 +273,20 @@ test("parseThinking preserves $&, $$, $`, and $' sequences inside <tool_executio
   assert.equal(parsedAlias.content, "");
 });
 
+test("parseThinking ignores think tags inside code and raw tool-call payloads", () => {
+  const codeOnly =
+    "```xml\n<think>example</think>\n```\nDone";
+  const codeParsed = parseThinking(codeOnly);
+  assert.equal(codeParsed.content, codeOnly);
+  assert.equal(codeParsed.thinkingContent, undefined);
+
+  const toolCall =
+    '<tool_call><function=example><parameter=prompt><think>not reasoning</think></parameter></function></tool_call>\nDone';
+  const toolParsed = parseThinking(toolCall);
+  assert.equal(toolParsed.content, toolCall);
+  assert.equal(toolParsed.thinkingContent, undefined);
+});
+
 test("remapBranchSelectionsForUserMeta and remapBranchSelectionsForAssistantMeta update branch selections cleanly", () => {
   const initialSelections: Record<string, string> = {
     ROOT: "temp_u1",

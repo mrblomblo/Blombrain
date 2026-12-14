@@ -117,7 +117,7 @@ export function clampSubagentNumericSettings(
 
   const subagentMaxConcurrent = Math.max(
     1,
-    Math.min(5, Math.round(Number(input.maxConcurrent) || 2)),
+    Math.round(Number(input.maxConcurrent) || 2),
   );
   const subagentMaxToolRounds = Math.max(
     5,

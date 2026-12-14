@@ -520,7 +520,7 @@ export async function assembleChatSystemPromptsAndTools(opts: {
   const { MAIN_MODEL_MAX_TOOL_ROUNDS } = await import("../../types.js");
   const subagentSettings = {
     enabled: Boolean(globalSettingsRow?.subagents_enabled) && !disabledBuiltInSet.has("spawn_subagent"),
-    maxConcurrent: Math.max(1, Math.min(5, Number(globalSettingsRow?.subagent_max_concurrent ?? 2) || 2)),
+    maxConcurrent: Math.max(1, Number(globalSettingsRow?.subagent_max_concurrent ?? 2) || 2),
     maxToolRounds: Math.max(
       5,
       Math.min(MAIN_MODEL_MAX_TOOL_ROUNDS, Number(globalSettingsRow?.subagent_max_tool_rounds ?? 60) || 60),

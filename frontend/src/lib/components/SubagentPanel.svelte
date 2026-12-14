@@ -1,7 +1,6 @@
 <script lang="ts">
   import { createQuery } from "@tanstack/svelte-query";
   import {
-    AlertTriangle,
     ArrowLeft,
     Bot,
     Check,
@@ -14,8 +13,6 @@
     Loader2,
     Maximize2,
     Minimize2,
-    RotateCcw,
-    Scissors,
     ShieldAlert,
     SkipForward,
     Square,
@@ -38,7 +35,11 @@
   import type { SubagentFileChange, SubagentStatus } from "../types";
   import { copyToClipboard } from "../utils/clipboard";
   import { detectClientMediaFile } from "../utils/mediaTypes";
-  import { groupMessageSegments, parseMessageSegments } from "../utils/segmentParser";
+  import {
+    contextNoticeToToolExecution,
+    groupMessageSegments,
+    parseMessageSegments,
+  } from "../utils/segmentParser";
   import Markdown from "./Markdown.svelte";
   import SidePanelHeaderSwitch from "./SidePanelHeaderSwitch.svelte";
   import ThinkingBlock from "./ThinkingBlock.svelte";
@@ -995,21 +996,13 @@
                 {:else if item.segment.type === "tool" && item.segment.execution}
                   <ToolTranscriptBlock execution={item.segment.execution} />
                 {:else if item.segment.type === "notice" && item.segment.content}
-                  <div
-                    data-context-notice={item.segment.noticeKind || "trimmed"}
-                    class="my-1 flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs select-none {item.segment.noticeKind === 'tools_pruned' || item.segment.noticeKind === 'loop_stopped'
-                      ? 'border-warning/35 bg-warning/10 text-warning'
-                      : 'border-line/70 bg-bg-inset/70 text-fg-muted'}"
-                  >
-                    {#if item.segment.noticeKind === "tools_pruned" || item.segment.noticeKind === "loop_stopped"}
-                      <AlertTriangle size={12} class="shrink-0" />
-                    {:else if item.segment.noticeKind === "loop_recovered"}
-                      <RotateCcw size={12} class="shrink-0" />
-                    {:else}
-                      <Scissors size={12} class="shrink-0" />
-                    {/if}
-                    <span>{item.segment.content}</span>
-                  </div>
+                  <ToolTranscriptBlock
+                    execution={contextNoticeToToolExecution(
+                      item.id,
+                      item.segment.noticeKind,
+                      item.segment.content,
+                    )}
+                  />
                 {:else if item.segment.type === "text" && item.segment.content}
                   <Markdown content={item.segment.content} streaming={isSelectedRunning} />
                 {/if}

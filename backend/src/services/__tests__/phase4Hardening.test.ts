@@ -1106,7 +1106,7 @@ describe("Phase 4.2: Zod v4 Route Boundary Validation (HTTP 400 vs 500)", () => 
         payload: { subagentMaxConcurrent: 9, subagentMaxToolRounds: 1500, theme: "autumn" },
       });
       assert.equal(validSettings.statusCode, 200);
-      assert.equal(validSettings.json().subagentMaxConcurrent, 5);
+      assert.equal(validSettings.json().subagentMaxConcurrent, 9);
       assert.equal(validSettings.json().subagentMaxToolRounds, 1000);
 
       // 2. backends.ts

@@ -103,28 +103,36 @@ describe("SubagentManager", () => {
     });
 
     const { ctx, events } = makeParentCtx(convId);
-    const results = await Promise.all([
-      manager.spawn({ title: "Task A", instructions: "A", allowWrites: false }, ctx),
-      manager.spawn({ title: "Task B", instructions: "B", allowWrites: false }, ctx),
-      manager.spawn({ title: "Task C", instructions: "C", allowWrites: false, model: "mock:fast-model" }, ctx),
-      manager.spawn({ title: "Task D", instructions: "D", allowWrites: false }, ctx),
-    ]);
+    ctx.settings.maxConcurrent = 11;
+    const results = await Promise.all(
+      Array.from({ length: 12 }, (_, i) =>
+        manager.spawn(
+          {
+            title: `Task ${i}`,
+            instructions: `${i}`,
+            allowWrites: false,
+            ...(i === 2 ? { model: "mock:fast-model" } : {}),
+          },
+          ctx,
+        ),
+      ),
+    );
 
-    assert.equal(peakInFlight, 2);
-    assert.equal(results.length, 4);
+    assert.equal(peakInFlight, 11);
+    assert.equal(results.length, 12);
     assert.ok(results.every((r) => r.status === "completed"));
     assert.equal(results[2].model, "mock:fast-model");
     assert.equal(results[0].model, "mock:parent-model");
 
     const listed = manager.listByConversation(convId);
-    assert.equal(listed.length, 4);
+    assert.equal(listed.length, 12);
     assert.ok(listed.every((r) => r.status === "completed"));
 
     const detail = manager.getById(results[0].runId);
     assert.ok(detail);
-    assert.equal(detail!.transcript, "Working on Task A");
-    assert.ok(events.filter((e) => e.type === "subagent_started").length === 4);
-    assert.ok(events.filter((e) => e.type === "subagent_finished").length === 4);
+    assert.equal(detail!.transcript, "Working on Task 0");
+    assert.ok(events.filter((e) => e.type === "subagent_started").length === 12);
+    assert.ok(events.filter((e) => e.type === "subagent_finished").length === 12);
   });
 
   it("stops only the targeted subagent on stop(runId) while letting siblings complete", async () => {
@@ -361,7 +369,7 @@ describe("SubagentManager", () => {
       assert.equal(patchRes.statusCode, 200);
       const patched = patchRes.json();
       assert.equal(patched.subagentsEnabled, true);
-      assert.equal(patched.subagentMaxConcurrent, 5);
+      assert.equal(patched.subagentMaxConcurrent, 9);
       assert.equal(patched.subagentMaxToolRounds, 45);
       assert.equal(patched.subagentTimeoutSec, 600);
       assert.deepEqual(patched.subagentAllowedModels, ["lm:a", "lm:b"]);

@@ -5,7 +5,7 @@
   import { encodeToWav } from "../audio";
   import { chatStore } from "../stores/chat.svelte";
   import { settingsStore } from "../stores/settings.svelte";
-  import { Paperclip, Check, Send as SendIcon, X, Info, Scissors, AlertTriangle, RotateCcw, Loader2 } from "@lucide/svelte";
+  import { Paperclip, Check, Send as SendIcon, X, Info, Loader2 } from "@lucide/svelte";
   import ThinkingBlock from "./ThinkingBlock.svelte";
   import ToolTranscriptBlock from "./ToolTranscriptBlock.svelte";
   import WorkActivityGroup from "./WorkActivityGroup.svelte";
@@ -17,9 +17,10 @@
   import { fly } from "svelte/transition";
   import type { AttachmentOut } from "../types";
   import {
-    parseMessageSegments,
+    parseMessageSegmentsForRole,
     groupMessageSegments,
     getCleanVisibleText,
+    contextNoticeToToolExecution,
   } from "../utils/segmentParser";
   import { copyToClipboard } from "../utils/clipboard";
 
@@ -53,7 +54,8 @@
   });
 
   let parsedSegments = $derived(
-    parseMessageSegments(
+    parseMessageSegmentsForRole(
+      message.role,
       message.content,
       message.thinkingContent,
       message.toolExecutions,
@@ -696,21 +698,13 @@
                 routerOutput={item.segment.content ?? message.routerOutput}
               />
             {:else if item.segment.type === "notice" && item.segment.content}
-              <div
-                data-context-notice={item.segment.noticeKind || "trimmed"}
-                class="mb-2 flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs select-none {item.segment.noticeKind === 'tools_pruned' || item.segment.noticeKind === 'loop_stopped'
-                  ? 'border-warning/35 bg-warning/10 text-warning'
-                  : 'border-line/70 bg-bg-inset/70 text-fg-muted'}"
-              >
-                {#if item.segment.noticeKind === "tools_pruned" || item.segment.noticeKind === "loop_stopped"}
-                  <AlertTriangle size={12} class="shrink-0" />
-                {:else if item.segment.noticeKind === "loop_recovered"}
-                  <RotateCcw size={12} class="shrink-0" />
-                {:else}
-                  <Scissors size={12} class="shrink-0" />
-                {/if}
-                <span>{item.segment.content}</span>
-              </div>
+              <ToolTranscriptBlock
+                execution={contextNoticeToToolExecution(
+                  item.id,
+                  item.segment.noticeKind,
+                  item.segment.content,
+                )}
+              />
             {:else if item.segment.type === "think"}
               <ThinkingBlock
                 thinkingContent={item.segment.content}

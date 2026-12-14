@@ -187,6 +187,28 @@
       execution?.status === "executing" ||
       execution?.status === "polling" ||
       execution?.status === "awaiting_approval";
+    if (name === "context_notice") {
+      const kind = typeof args.kind === "string" ? args.kind : "trimmed";
+      const rawMsg = typeof execution?.message === "string" ? execution.message.trim() : "";
+      switch (kind) {
+        case "loop_recovered":
+          return {
+            verb: "Tool loop detected",
+            detail: rawMsg.replace(/^Tool loop detected(?:\s*)/i, ""),
+          };
+        case "loop_stopped":
+          return {
+            verb: "Tool use stopped",
+            detail: rawMsg.replace(/^Tool use stopped(?:\s*)/i, ""),
+          };
+        case "tools_pruned":
+          return { verb: "Tool outputs pruned", detail: rawMsg };
+        case "compacted":
+          return { verb: "Compacted", detail: rawMsg };
+        default:
+          return { verb: "Context trimmed", detail: rawMsg };
+      }
+    }
 
     if (name === "spawn_subagent") {
       const title =
@@ -596,7 +618,7 @@
             : ''}"
         />
         <div class="flex items-center gap-1.5 min-w-0">
-          {#if displayName === "context_compaction"}
+          {#if displayName === "context_compaction" || displayName === "context_notice"}
             <Minimize2
               size={13}
               class="shrink-0 {execution.status === 'polling' ||
