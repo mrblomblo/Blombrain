@@ -219,9 +219,6 @@
     class="fixed inset-0 z-50 flex items-center justify-center bg-overlay backdrop-blur-sm focus:outline-hidden {desktopWindow.isTauri
       ? 'pt-14 sm:p-4 sm:pt-14'
       : 'sm:p-4'}"
-    onclick={(e) => {
-      if (e.target === e.currentTarget) onClose();
-    }}
     onkeydown={handleKeydown}
   >
     <div

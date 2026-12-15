@@ -29,7 +29,7 @@
     highlightTriggers = false,
   }: Props = $props();
 
-  let html = $derived(renderMarkdown(content, { isArtifactPreview, isStreaming: streaming }));
+  let lastRenderAt = 0;
 
   // Tooltip state for inline code snippets
   let tooltip = $state<{
@@ -99,44 +99,53 @@
 
   /** Update container DOM incrementally using morphdom */
   $effect(() => {
-    const currentHtml = html;
+    const currentContent = content;
+    const currentStreaming = streaming;
+    const currentIsArtifactPreview = isArtifactPreview;
     const activeTheme = themeStore.current;
     const validAt = highlightTriggers ? triggerCatalogStore.validAtSet : null;
     const validSlash = highlightTriggers ? triggerCatalogStore.validSlashSet : null;
     if (!containerEl) return;
 
-    const tempDiv = document.createElement("div");
-    tempDiv.className = containerEl.className;
-    tempDiv.innerHTML = currentHtml;
+    let frameId: number | null = null;
 
-    // Synchronously apply any already-cached Mermaid SVGs to prevent flicker
-    tempDiv.querySelectorAll<HTMLElement>(".mermaid-diagram-slot").forEach((slot) => {
-      const hash = slot.getAttribute("data-mermaid-hash");
-      if (!hash) return;
-      const cachedSvg = getCachedMermaidSvg(hash, activeTheme);
-      if (cachedSvg) {
-        slot.innerHTML = cachedSvg;
-        slot.setAttribute("data-rendered-hash", hash);
-        slot.setAttribute("data-rendered-theme", activeTheme);
-        const expandBtn = slot
-          .closest(".mermaid-block-wrapper")
-          ?.querySelector<HTMLElement>(".expand-mermaid-btn");
-        if (expandBtn && !isArtifactPreview) {
-          expandBtn.classList.remove("hidden");
-          expandBtn.classList.add("flex");
+    const render = () => {
+      const currentHtml = renderMarkdown(currentContent, {
+        isArtifactPreview: currentIsArtifactPreview,
+        isStreaming: currentStreaming,
+      });
+      const tempDiv = document.createElement("div");
+      tempDiv.className = containerEl!.className;
+      tempDiv.innerHTML = currentHtml;
+
+      // Synchronously apply any already-cached Mermaid SVGs to prevent flicker
+      tempDiv.querySelectorAll<HTMLElement>(".mermaid-diagram-slot").forEach((slot) => {
+        const hash = slot.getAttribute("data-mermaid-hash");
+        if (!hash) return;
+        const cachedSvg = getCachedMermaidSvg(hash, activeTheme);
+        if (cachedSvg) {
+          slot.innerHTML = cachedSvg;
+          slot.setAttribute("data-rendered-hash", hash);
+          slot.setAttribute("data-rendered-theme", activeTheme);
+          const expandBtn = slot
+            .closest(".mermaid-block-wrapper")
+            ?.querySelector<HTMLElement>(".expand-mermaid-btn");
+          if (expandBtn && !currentIsArtifactPreview) {
+            expandBtn.classList.remove("hidden");
+            expandBtn.classList.add("flex");
+          }
         }
+      });
+
+      if (highlightTriggers && validAt && validSlash) {
+        decorateTriggerTokensInElement(tempDiv, validAt, validSlash);
       }
-    });
 
-    if (highlightTriggers && validAt && validSlash) {
-      decorateTriggerTokensInElement(tempDiv, validAt, validSlash);
-    }
-
-    morphdom(containerEl, tempDiv, {
+      morphdom(containerEl!, tempDiv, {
       onNodeAdded: (node) => {
         if (node.nodeType === Node.ELEMENT_NODE) {
           const el = node as HTMLElement;
-          if (streaming && !el.closest(".code-block-wrapper, .mermaid-block-wrapper")) {
+          if (currentStreaming && !el.closest(".code-block-wrapper, .mermaid-block-wrapper")) {
             el.classList.add("fade-in-node");
           }
           // Observe any new sentinels
@@ -175,7 +184,7 @@
             return false;
           }
           // During streaming, keep the last good diagram rather than flashing "Rendering diagram..."
-          if (streaming && fromEl.querySelector("svg") && !toEl.querySelector("svg")) {
+          if (currentStreaming && fromEl.querySelector("svg") && !toEl.querySelector("svg")) {
             toEl.innerHTML = fromEl.innerHTML;
             if (renderedHash) toEl.setAttribute("data-rendered-hash", renderedHash);
             if (renderedTheme) toEl.setAttribute("data-rendered-theme", renderedTheme);
@@ -183,7 +192,7 @@
           }
         }
 
-        if (!streaming) return true;
+        if (!currentStreaming) return true;
 
         if (fromEl.classList.contains("mermaid-block-wrapper")) {
           const view = fromEl.getAttribute("data-view");
@@ -296,14 +305,31 @@
           }
         }
 
-        return true;
-      },
-    });
+          return true;
+        },
+      });
+    };
+
+    const schedule = () => {
+      frameId = null;
+      const now = performance.now();
+      if (lastRenderAt > 0 && now - lastRenderAt < 32) {
+        frameId = requestAnimationFrame(schedule);
+        return;
+      }
+      lastRenderAt = now;
+      render();
+    };
+
+    frameId = requestAnimationFrame(schedule);
+    return () => {
+      if (frameId !== null) cancelAnimationFrame(frameId);
+    };
   });
 
   /** Lazy-render Mermaid diagram blocks asynchronously (debounced while streaming) */
   $effect(() => {
-    void html;
+    void content;
     const activeTheme = themeStore.current;
     const isCurrentlyStreaming = streaming;
     if (!containerEl) return;

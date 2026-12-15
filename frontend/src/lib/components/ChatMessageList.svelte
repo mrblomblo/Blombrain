@@ -352,10 +352,6 @@
 
     bottomPadding;
     activeMessages.length;
-    for (const m of activeMessages) {
-      m.content;
-      m.thinkingContent;
-    }
 
     requestAnimationFrame(() => {
       if (!scrollEl) return;

@@ -1430,6 +1430,40 @@ class ChatStore {
       host,
     });
 
+    let flushHandle: number | ReturnType<typeof setTimeout> | null = null;
+    let flushIsRaf = false;
+    const cancelScheduledFlush = () => {
+      if (flushHandle === null) return;
+      if (flushIsRaf && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(flushHandle as number);
+      } else {
+        clearTimeout(flushHandle as ReturnType<typeof setTimeout>);
+      }
+      flushHandle = null;
+    };
+    const flushTokenBuffer = () => {
+      cancelScheduledFlush();
+      if (!isCurrentStream()) return;
+      const msg = this.messages.find((m) => m.id === ids.currentAsstId);
+      if (!msg) return;
+      msg.content = rawBuffer;
+      const parsed = parseThinking(rawBuffer);
+      msg.thinkingContent = parsed.thinkingContent;
+      msg.thinkingDone = parsed.thinkingDone;
+    };
+    const scheduleTokenFlush = () => {
+      if (flushHandle !== null) return;
+      const len = rawBuffer.length;
+      if (len < 8000 && typeof requestAnimationFrame === "function") {
+        flushIsRaf = true;
+        flushHandle = requestAnimationFrame(flushTokenBuffer);
+      } else {
+        flushIsRaf = false;
+        const delay = len > 25000 ? 150 : 80;
+        flushHandle = setTimeout(flushTokenBuffer, delay);
+      }
+    };
+
     try {
       await streamChatCompletion({
         model: this.selectedModel,
@@ -1450,17 +1484,26 @@ class ChatStore {
         samplingOverrides: this.conversationSamplingOverrides,
         signal: this.abortController.signal,
         ...sharedCallbacks,
+        onToolExecution: (evt) => {
+          flushTokenBuffer();
+          sharedCallbacks.onToolExecution?.(evt);
+        },
+        onDone: () => {
+          flushTokenBuffer();
+          sharedCallbacks.onDone?.();
+        },
+        onError: (errMsg) => {
+          flushTokenBuffer();
+          sharedCallbacks.onError?.(errMsg);
+        },
+        onContextOverflow: (evt) => {
+          flushTokenBuffer();
+          sharedCallbacks.onContextOverflow?.(evt);
+        },
         onToken: (delta) => {
           if (!isCurrentStream()) return;
-          const msg = this.messages.find((m) => m.id === ids.currentAsstId);
-          if (!msg) return;
           rawBuffer += delta;
-          msg.content = rawBuffer;
-
-          // Legacy parseThinking for thinkingContent/thinkingDone
-          const parsed = parseThinking(rawBuffer);
-          msg.thinkingContent = parsed.thinkingContent;
-          msg.thinkingDone = parsed.thinkingDone;
+          scheduleTokenFlush();
         },
         onRouterToken: (text) => {
           if (!isCurrentStream()) return;
@@ -1469,7 +1512,7 @@ class ChatStore {
           msg.routerOutput = (msg.routerOutput || "") + text;
           const routerBlock = `<router_execution>${msg.routerOutput}</router_execution>\n`;
           rawBuffer = routerBlock + (options?.isContinue ? initialContent : "");
-          msg.content = rawBuffer;
+          scheduleTokenFlush();
         },
         onMeta: (meta) => {
           if (!isCurrentStream()) return;
@@ -1480,6 +1523,7 @@ class ChatStore {
         },
       });
     } finally {
+      cancelScheduledFlush();
       stopApprovalPoll();
     }
   }
